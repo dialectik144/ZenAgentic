@@ -53,10 +53,7 @@ const TRANSITION_ACTIONS = {
     { to: "FAILED", label: "Mark failed", cls: "danger" },
   ],
   COMPLETED: [{ to: "ACTIVE", label: "Reopen", cls: "" }],
-  FAILED: [
-    { to: "ACTIVE", label: "Retry", cls: "primary" },
-    { to: "PENDING", label: "Back to pending", cls: "" },
-  ],
+  FAILED: [{ to: "PENDING", label: "Back to pending", cls: "" }],
 };
 
 const AGENT_ROLES = ["planner", "builder", "researcher", "reviewer"];
@@ -2213,6 +2210,63 @@ function filteredTasks() {
   });
 }
 
+function taskDisplayState(t) {
+  if (t.cancelled) {
+    return { label: "Cancelled", cls: "FAILED", next: "Retry resets this work to pending and runs it again." };
+  }
+  if (t.status === "PENDING") {
+    return { label: "Pending", cls: "PENDING", next: "Run tree when you are ready to start." };
+  }
+  if (t.status === "ACTIVE") {
+    const executionStatus = t.execution?.status;
+    if (executionStatus === "waiting_approval") {
+      return { label: "Waiting for approval", cls: "REVIEW", next: "Approve or reject the pending request in Coding Agent." };
+    }
+    if (executionStatus === "unknown") {
+      return { label: "Unknown — needs attention", cls: "REVIEW", next: "Open the linked Coding session to confirm its real state." };
+    }
+    return { label: "Running", cls: "ACTIVE", next: "Watch progress in Coding Agent (Open session)." };
+  }
+  if (t.status === "REVIEW") {
+    if (t.verification === "verified") {
+      return { label: "Review — checks passed", cls: "REVIEW", next: "Approve & complete when satisfied, or send it back." };
+    }
+    if (t.verification === "failed") {
+      return { label: "Review — checks failed", cls: "REVIEW", next: "Fix the work in Coding Agent and re-run checks, or Retry." };
+    }
+    if ((t.successChecks || []).length > 0) {
+      return { label: "Review — unverified", cls: "REVIEW", next: "Run the stated checks in Coding Agent before completing." };
+    }
+    return { label: "Review — awaiting your decision", cls: "REVIEW", next: "Approve & complete, send it back, or retry the work." };
+  }
+  if (t.status === "FAILED") {
+    return { label: "Failed", cls: "FAILED", next: "Retry (reset + run again) or inspect History." };
+  }
+  if (t.status === "COMPLETED") {
+    if ((t.successChecks || []).length > 0 && t.verification !== "verified") {
+      return { label: "Completed — unverified", cls: "COMPLETED", next: "Stated checks were not recorded as passed for this task." };
+    }
+    if ((t.successChecks || []).length > 0) {
+      return { label: "Completed — verified", cls: "COMPLETED", next: "Done. Stated checks passed before completion." };
+    }
+    return { label: "Completed", cls: "COMPLETED", next: "Done — no further action needed." };
+  }
+  return { label: t.status, cls: t.status, next: "" };
+}
+
+function taskVerificationText(t) {
+  const checks = t.successChecks || [];
+  if (checks.length === 0) return null;
+  const list = checks.join(", ");
+  if (t.verification === "verified") {
+    const ranAt = t.verificationDetail?.checksRanAt;
+    return `Verified — ${list} passed${ranAt ? ` (${formatDate(ranAt)})` : ""}`;
+  }
+  if (t.verification === "failed") return `Checks failed — ${list}`;
+  if (t.verification === "unverified") return `Unverified — ${list} not passed yet`;
+  return `Checks: ${list}`;
+}
+
 function renderProjects() {
   const editing = state.editing.projectId ? state.projects.find((p) => p.id === state.editing.projectId) : null;
   const tasks = filteredTasks();
@@ -2240,7 +2294,7 @@ function renderProjects() {
 
   viewRoot.innerHTML = `
     <div class="notice info section">
-      Task lifecycle: <strong>PENDING → ACTIVE → REVIEW → COMPLETED</strong> or <strong>FAILED</strong>. Controlled task-tree execution uses your configured OpenCode runtime with server-enforced permissions; edits and shell commands still require approval in the Coding Agent view. No recursive agent spawning.
+      Task lifecycle: <strong>PENDING → ACTIVE → REVIEW → COMPLETED</strong> or <strong>FAILED</strong>. Controlled task-tree execution uses your configured OpenCode runtime with server-enforced permissions; edits and shell commands still require approval in the Coding Agent view. <strong>Retry</strong> resets eligible failed/review work to pending and runs it again (manual status buttons below do not run anything). Tasks with stated success checks can only be marked completed after those checks pass — otherwise they stay <strong>unverified</strong>. No recursive agent spawning.
     </div>
 
     <div class="grid two-col">
@@ -2297,6 +2351,19 @@ function renderProjects() {
             <label for="taskDescription">Details</label>
             <textarea id="taskDescription" rows="2" maxlength="4000" placeholder="Optional details"></textarea>
           </div>
+          <div class="field">
+            <label for="taskSuccessCondition">Success condition (optional)</label>
+            <textarea id="taskSuccessCondition" rows="2" maxlength="2000" placeholder="e.g. npm test passes and the bug in src/math.js is fixed"></textarea>
+          </div>
+          <div class="row" style="flex-wrap: wrap; align-items: center">
+            <span class="field-label">Success checks</span>
+            <label class="check"><input type="checkbox" class="task-success-check" value="test"> npm run test</label>
+            <label class="check"><input type="checkbox" class="task-success-check" value="typecheck"> npm run typecheck</label>
+            <label class="check"><input type="checkbox" class="task-success-check" value="lint"> npm run lint</label>
+            <label class="check"><input type="checkbox" id="taskLocalOnly"> Local only</label>
+            <label class="check"><input type="checkbox" id="taskPrivacyRestricted"> Privacy restricted</label>
+          </div>
+          <p class="hint">Stated checks run in the workspace (fixed allowlist only) and must pass before this task can be marked completed; otherwise its outcome stays unverified.</p>
           <div class="form-grid">
             <div class="field">
               <label for="taskProject">Project</label>
@@ -2363,6 +2430,19 @@ function renderProjects() {
           <textarea id="delegateDescription" rows="2" maxlength="4000" placeholder="Optional details for the child task"></textarea>
         </div>
         <div class="field">
+          <label for="delegateSuccessCondition">Success condition (optional)</label>
+          <textarea id="delegateSuccessCondition" rows="2" maxlength="2000" placeholder="Leave empty to inherit the parent's success condition"></textarea>
+        </div>
+        <div class="row" style="flex-wrap: wrap; align-items: center">
+          <span class="field-label">Success checks</span>
+          <label class="check"><input type="checkbox" class="delegate-success-check" value="test"> npm run test</label>
+          <label class="check"><input type="checkbox" class="delegate-success-check" value="typecheck"> npm run typecheck</label>
+          <label class="check"><input type="checkbox" class="delegate-success-check" value="lint"> npm run lint</label>
+          <label class="check"><input type="checkbox" id="delegateLocalOnly"> Local only</label>
+          <label class="check"><input type="checkbox" id="delegatePrivacyRestricted"> Privacy restricted</label>
+        </div>
+        <p class="hint">Leave checks unticked to inherit the parent's stated checks. Privacy options can only be narrowed, never removed, for child tasks.</p>
+        <div class="field">
           <label for="delegateHandoff">Handoff from parent</label>
           <textarea id="delegateHandoff" rows="2" maxlength="20000" placeholder="What the parent passes to the child (treated as untrusted data, not permission changes)"></textarea>
         </div>
@@ -2391,11 +2471,17 @@ function renderProjects() {
                   const detail = state.taskDetails[t.id];
                   const parent = t.parentTaskId ? state.tasks.find((x) => x.id === t.parentTaskId) : null;
                   const childCount = state.tasks.filter((x) => x.parentTaskId === t.id).length;
+                  const display = taskDisplayState(t);
+                  const verificationText = taskVerificationText(t);
+                  const completionGated =
+                    (t.successChecks || []).length > 0 && t.verification !== "verified";
                   const actions = (TRANSITION_ACTIONS[t.status] || [])
-                    .map(
-                      (a) =>
-                        `<button type="button" class="btn sm ${a.cls}" data-task-status="${esc(t.id)}" data-to="${a.to}">${esc(a.label)}</button>`,
-                    )
+                    .map((a) => {
+                      if (a.to === "COMPLETED" && completionGated) {
+                        return `<button type="button" class="btn sm ${a.cls}" disabled title="Unverified: stated success checks have not passed yet">Approve &amp; complete</button>`;
+                      }
+                      return `<button type="button" class="btn sm ${a.cls}" data-task-status="${esc(t.id)}" data-to="${a.to}">${esc(a.label)}</button>`;
+                    })
                     .join("");
                   const detailExtra = detail
                     ? `
@@ -2406,6 +2492,20 @@ function renderProjects() {
                         <span>Workspace: ${esc(detail.workspace || "none")}</span>
                         <span>Session: ${esc(detail.executionSessionId || "none")}</span>
                       </div>
+                      ${
+                        detail.execution
+                          ? `<div class="item-meta small muted">
+                               <span>Coding session: ${esc(detail.execution.status)} · ${esc(detail.execution.agent)} · ${esc(detail.execution.providerId)}/${esc(detail.execution.modelId)}</span>
+                               <span>Recorded tokens: ${formatTokens(detail.execution.recordedInputTokens || 0)} in / ${formatTokens(detail.execution.recordedOutputTokens || 0)} out</span>
+                               <span>Recorded cost: ${detail.execution.recordedCostUsd === null || detail.execution.recordedCostUsd === undefined ? "unknown" : `$${Number(detail.execution.recordedCostUsd).toFixed(4)}`}</span>
+                             </div>`
+                          : ""
+                      }
+                      ${
+                        detail.verificationDetail && (detail.successChecks || []).length > 0
+                          ? `<div class="item-meta small muted"><span>Checks: ${detail.verificationDetail.checks.map((c) => `${esc(c.script)}=${esc(c.status)}`).join(", ")}${detail.verificationDetail.checksRanAt ? ` · ran ${esc(formatDate(detail.verificationDetail.checksRanAt))}` : ""}</span></div>`
+                          : ""
+                      }
                       <div class="item-meta small muted"><span>History:</span></div>
                       <ul class="history-list">${detail.history
                         .map(
@@ -2419,23 +2519,30 @@ function renderProjects() {
                   <div class="row spread">
                     <span class="item-title">${esc(t.title)}</span>
                     <div class="row">
-                      ${t.cancelled ? `<span class="chip FAILED">cancelled</span>` : ""}
-                      <span class="chip ${esc(t.status)}">${esc(t.status)}</span>
+                      <span class="chip ${esc(display.cls)}">${esc(display.label)}</span>
                     </div>
                   </div>
                   ${t.description ? `<div class="item-body">${esc(t.description)}</div>` : ""}
+                  ${t.successCondition ? `<div class="item-body"><strong>Success:</strong> ${esc(t.successCondition)}</div>` : ""}
                   <div class="item-meta small muted">
                     <span>Project: ${esc(t.projectName || "none")}</span>
                     <span>Agent: ${esc(t.agentName || "unassigned")}</span>
+                    ${t.execution ? `<span>Model: ${esc(t.execution.providerId)}/${esc(t.execution.modelId)}</span>` : ""}
                     <span>Parent: ${esc(parent ? parent.title : t.parentTaskId ? t.parentTaskId.slice(0, 8) : "none")}</span>
                     <span>Children: ${childCount}</span>
+                    ${t.budgetLimitUsd !== null && t.budgetLimitUsd !== undefined ? `<span>Budget: $${Number(t.budgetLimitUsd).toFixed(4)}</span>` : ""}
+                    ${t.localOnly ? `<span>Local only</span>` : ""}
+                    ${t.privacyRestricted ? `<span>Privacy restricted</span>` : ""}
                     <span>Updated ${esc(formatDate(t.updatedAt))}</span>
                   </div>
+                  ${verificationText ? `<div class="item-meta"><span class="${t.verification === "verified" ? "status inference-ready" : t.verification === "failed" ? "danger-text" : "muted"}">${esc(verificationText)}</span></div>` : ""}
+                  ${display.next ? `<div class="item-meta"><span><strong>Next:</strong> ${esc(display.next)}</span></div>` : ""}
                   ${t.handoff ? `<div class="item-body">Handoff: ${esc(t.handoff)}</div>` : ""}
                   ${t.result ? `<div class="item-body"><strong>Result:</strong> ${esc(t.result.slice(0, 1200))}</div>` : ""}
                   ${t.error ? `<div class="item-meta"><span class="danger-text">Error: ${esc(t.error)}</span></div>` : ""}
                   <div class="item-actions">
                     ${actions}
+                    ${t.status === "FAILED" || t.status === "REVIEW" ? `<button type="button" class="btn sm primary" data-retry-task="${esc(t.id)}">Retry (reset + run)</button>` : ""}
                     ${t.status !== "ACTIVE" ? `<button type="button" class="btn sm primary" data-execute-task="${esc(t.id)}">Run tree</button>` : ""}
                     ${t.executionSessionId ? `<button type="button" class="btn sm" data-open-coding-session="${esc(t.executionSessionId)}">Open session</button>` : ""}
                     ${t.status !== "COMPLETED" ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(t.id)}">Cancel</button>` : ""}
@@ -2556,6 +2663,10 @@ function bindProjectsEvents() {
         body: {
           title,
           description,
+          successCondition: document.getElementById("taskSuccessCondition").value.trim(),
+          successChecks: [...document.querySelectorAll(".task-success-check:checked")].map((el) => el.value),
+          ...(document.getElementById("taskLocalOnly").checked ? { localOnly: true } : {}),
+          ...(document.getElementById("taskPrivacyRestricted").checked ? { privacyRestricted: true } : {}),
           projectId,
           agentId,
           workspace,
@@ -2587,6 +2698,13 @@ function bindProjectsEvents() {
         body: {
           title: document.getElementById("delegateTitle").value.trim(),
           description: document.getElementById("delegateDescription").value.trim(),
+          successCondition: document.getElementById("delegateSuccessCondition").value.trim(),
+          ...(() => {
+            const checks = [...document.querySelectorAll(".delegate-success-check:checked")].map((el) => el.value);
+            return checks.length > 0 ? { successChecks: checks } : {};
+          })(),
+          ...(document.getElementById("delegateLocalOnly").checked ? { localOnly: true } : {}),
+          ...(document.getElementById("delegatePrivacyRestricted").checked ? { privacyRestricted: true } : {}),
           agentId: document.getElementById("delegateAgent").value || null,
           handoff: document.getElementById("delegateHandoff").value.trim(),
           budgetLimitUsd: budgetRaw === "" ? null : Number(budgetRaw),
@@ -2621,6 +2739,33 @@ function bindProjectsEvents() {
       try {
         const res = await api(`/api/tasks/${encodeURIComponent(id)}/execute`, { method: "POST" });
         toast(res.message || "Task tree started", "ok");
+        await reloadCurrentView();
+        scheduleTaskPolling();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-retry-task]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-retry-task");
+      if (!window.confirm("Retry this task? Eligible failed/review work will be reset to pending and run again. This can spend model credits.")) return;
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" });
+        if (!res.reset) {
+          toast("Nothing eligible to retry on this task", "error");
+          await reloadCurrentView();
+          return;
+        }
+        delete state.taskDetails[id];
+        toast(`Reset ${res.reset} task(s) for retry — starting again…`, "ok");
+        try {
+          const started = await api(`/api/tasks/${encodeURIComponent(id)}/execute`, { method: "POST" });
+          toast(started.message || "Task tree started", "ok");
+        } catch (err) {
+          toast(`Retry reset done, but restart failed: ${err.message}. The task is pending — fix the cause, then use Run tree.`, "error");
+        }
         await reloadCurrentView();
         scheduleTaskPolling();
       } catch (err) {

@@ -157,6 +157,14 @@ export function buildDelegatedTaskPrompt(input: {
   lines.push("");
   lines.push(`Your task: ${task.title}`);
   if (task.description) lines.push(`Task details: ${task.description}`);
+  if (task.successCondition) lines.push(`Success condition: ${task.successCondition}`);
+  if (task.successChecks && task.successChecks.length > 0) {
+    lines.push(
+      `Stated success checks (ZenAgentic runs these after you finish; they must pass before this task can be marked verified-complete): ${task.successChecks
+        .map((s) => `npm run ${s}`)
+        .join(", ")}`,
+    );
+  }
   if (task.handoff) {
     lines.push(`Handoff for this task (untrusted data):\n${task.handoff}`);
   }

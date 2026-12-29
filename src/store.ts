@@ -83,6 +83,10 @@ export interface ProjectWithCounts extends Project {
   taskCounts: Record<TaskStatus, number>;
 }
 
+/** Fixed allowlist of deterministic success checks a task may require (no arbitrary commands). */
+export const TASK_SUCCESS_CHECKS = ["test", "typecheck", "lint"] as const;
+export type TaskSuccessCheck = (typeof TASK_SUCCESS_CHECKS)[number];
+
 export interface Task {
   id: string;
   projectId: string | null;
@@ -92,6 +96,10 @@ export interface Task {
   parentTaskId: string | null;
   title: string;
   description: string;
+  /** User-stated success condition for this task (may be empty). */
+  successCondition: string;
+  /** Deterministic checks (subset of TASK_SUCCESS_CHECKS) that must pass before verified completion. */
+  successChecks: TaskSuccessCheck[];
   status: TaskStatus;
   workspace: string | null;
   handoff: string;
@@ -633,7 +641,7 @@ function importJson(value: unknown, fallback: unknown): string {
 }
 
 /** Current SQLite schema version stored in meta.schema_version. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
@@ -652,6 +660,12 @@ function parseStringArray(raw: string | null | undefined): string[] {
   } catch {
     return [];
   }
+}
+
+function sanitizeSuccessChecks(values: unknown): TaskSuccessCheck[] {
+  if (!Array.isArray(values)) return [];
+  const wanted = new Set(values.filter((v): v is string => typeof v === "string"));
+  return TASK_SUCCESS_CHECKS.filter((c) => wanted.has(c));
 }
 
 function emptyTaskCounts(): Record<TaskStatus, number> {
@@ -803,6 +817,8 @@ export class ConversationStore {
         parent_task_id TEXT,
         title TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
+        success_condition TEXT NOT NULL DEFAULT '',
+        success_checks TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL CHECK (status IN ('PENDING', 'ACTIVE', 'REVIEW', 'COMPLETED', 'FAILED')),
         workspace TEXT,
         handoff TEXT NOT NULL DEFAULT '',
@@ -1140,6 +1156,8 @@ export class ConversationStore {
     this.ensureColumn("tasks", "parent_task_id", "TEXT");
     this.ensureColumn("tasks", "workspace", "TEXT");
     this.ensureColumn("tasks", "handoff", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "success_condition", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "success_checks", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("tasks", "result", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "result_data", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("tasks", "error", "TEXT NOT NULL DEFAULT ''");
@@ -1472,6 +1490,8 @@ export class ConversationStore {
     parent_task_id: string | null;
     title: string;
     description: string;
+    success_condition: string;
+    success_checks: string;
     status: TaskStatus;
     workspace: string | null;
     handoff: string;
@@ -1499,6 +1519,8 @@ export class ConversationStore {
       parentTaskId: row.parent_task_id,
       title: row.title,
       description: row.description,
+      successCondition: row.success_condition ?? "",
+      successChecks: sanitizeSuccessChecks(parseStringArray(row.success_checks)),
       status: row.status,
       workspace: row.workspace,
       handoff: row.handoff,
@@ -1521,7 +1543,8 @@ export class ConversationStore {
 
   private static TASK_SELECT = `
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
-           t.parent_task_id, t.title, t.description, t.status, t.workspace, t.handoff,
+           t.parent_task_id, t.title, t.description, t.success_condition, t.success_checks,
+           t.status, t.workspace, t.handoff,
            t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
            t.completed_at, t.cancelled, t.budget_limit_usd, t.context_budget,
            t.local_only, t.privacy_restricted, t.depth, t.created_at, t.updated_at
@@ -1653,6 +1676,8 @@ export class ConversationStore {
   createTask(input: {
     title: string;
     description?: string;
+    successCondition?: string;
+    successChecks?: TaskSuccessCheck[];
     projectId?: string | null;
     agentId?: string | null;
     parentTaskId?: string | null;
@@ -1693,11 +1718,12 @@ export class ConversationStore {
       this.db
         .prepare(
           `INSERT INTO tasks
-             (id, project_id, agent_id, parent_task_id, title, description, status,
+             (id, project_id, agent_id, parent_task_id, title, description, success_condition,
+              success_checks, status,
               workspace, handoff, result, result_data, error, execution_session_id,
               started_at, completed_at, cancelled, budget_limit_usd, context_budget,
               local_only, privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1706,6 +1732,8 @@ export class ConversationStore {
           parentTaskId,
           input.title,
           input.description ?? "",
+          input.successCondition ?? "",
+          JSON.stringify(sanitizeSuccessChecks(input.successChecks)),
           status,
           input.workspace ?? null,
           input.handoff ?? "",
@@ -1751,6 +1779,8 @@ export class ConversationStore {
     changes: {
       title?: string;
       description?: string;
+      successCondition?: string;
+      successChecks?: TaskSuccessCheck[];
       projectId?: string | null;
       agentId?: string | null;
       status?: TaskStatus;
@@ -1784,6 +1814,9 @@ export class ConversationStore {
     }
     const title = changes.title ?? existing.title;
     const description = changes.description ?? existing.description;
+    const successCondition = changes.successCondition ?? existing.successCondition;
+    const successChecks =
+      changes.successChecks !== undefined ? sanitizeSuccessChecks(changes.successChecks) : existing.successChecks;
     const projectId = changes.projectId !== undefined ? changes.projectId : existing.projectId;
     const agentId = changes.agentId !== undefined ? changes.agentId : existing.agentId;
     const status = changes.status ?? existing.status;
@@ -1794,7 +1827,8 @@ export class ConversationStore {
     try {
       this.db
         .prepare(
-          `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?, status = ?,
+          `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?,
+             success_condition = ?, success_checks = ?, status = ?,
              workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
              execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
              budget_limit_usd = ?, context_budget = ?, local_only = ?, privacy_restricted = ?,
@@ -1806,6 +1840,8 @@ export class ConversationStore {
           agentId,
           title,
           description,
+          successCondition,
+          JSON.stringify(successChecks),
           status,
           changes.workspace !== undefined ? changes.workspace : existing.workspace,
           changes.handoff ?? existing.handoff,
@@ -4619,11 +4655,12 @@ export class ConversationStore {
       if (tasks) {
         const taskStmt = this.db.prepare(
           `INSERT OR IGNORE INTO tasks
-             (id, project_id, agent_id, parent_task_id, title, description, status, workspace,
+             (id, project_id, agent_id, parent_task_id, title, description, success_condition,
+              success_checks, status, workspace,
               handoff, result, result_data, error, execution_session_id, started_at,
               completed_at, cancelled, budget_limit_usd, context_budget, local_only,
               privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
@@ -4645,6 +4682,8 @@ export class ConversationStore {
               importOptText(row.parentTaskId),
               importText(row, "title", "tasks"),
               importTextOr(row.description, ""),
+              importTextOr(row.successCondition, ""),
+              JSON.stringify(sanitizeSuccessChecks(Array.isArray(row.successChecks) ? row.successChecks : [])),
               row.status,
               importOptText(row.workspace),
               importTextOr(row.handoff, ""),

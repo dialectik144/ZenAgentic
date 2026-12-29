@@ -396,8 +396,8 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
   const backupPath = join(dir, "backup.db");
   try {
     const store = new ConversationStore(dbPath);
-    assert.equal(store.schemaVersion, 5);
-    assert.equal(store.exportData().schemaVersion, 5);
+    assert.equal(store.schemaVersion, 6);
+    assert.equal(store.exportData().schemaVersion, 6);
 
     const project = store.createProject("WAL Project", "desc");
     const task = store.createTask({ title: "WAL Task", projectId: project.id });
@@ -422,7 +422,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
       assert.equal(backup.listMemories()[0]!.title, "WAL Memory");
       assert.equal(backup.usageSummary().requests, 1);
       assert.equal(backup.errorCount(), 1);
-      assert.equal(backup.schemaVersion, 5);
+      assert.equal(backup.schemaVersion, 6);
     } finally {
       backup.close();
     }
@@ -435,7 +435,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     const migrated = new ConversationStore(dbPath);
     try {
       assert.equal(migrated.listProjects()[0]!.name, "WAL Project");
-      assert.equal(migrated.schemaVersion, 5);
+      assert.equal(migrated.schemaVersion, 6);
     } finally {
       migrated.close();
     }
@@ -444,7 +444,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
       .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
       .get() as { value: string };
     rawCheck.close();
-    assert.equal(versionRow.value, "5");
+    assert.equal(versionRow.value, "6");
 
     // A future schema version must be refused instead of being opened/mutated.
     const rawFuture = new DatabaseSync(dbPath);
@@ -452,7 +452,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     rawFuture.close();
     assert.throws(
       () => new ConversationStore(dbPath),
-      /Unsupported ZenAgentic database schema version 999; this build supports up to 5/,
+      /Unsupported ZenAgentic database schema version 999; this build supports up to 6/,
     );
 
     // Incompatible export schema versions are rejected; legacy exports without one still import.
@@ -460,7 +460,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     try {
       assert.throws(
         () => memory.importData({ schemaVersion: 999, projects: [] }),
-        /Unsupported export schema version 999; this build supports up to 5/,
+        /Unsupported export schema version 999; this build supports up to 6/,
       );
       assert.throws(
         () => memory.importData({ schemaVersion: "two", projects: [] }),

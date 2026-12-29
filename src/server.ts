@@ -62,6 +62,7 @@ import {
   ROUTING_STRATEGIES,
   RUNTIME_KINDS,
   SCHEMA_VERSION,
+  TASK_SUCCESS_CHECKS,
   TASK_STATUSES,
   TERMINAL_REMOTE_TASK_STATUSES,
   TOOL_KINDS,
@@ -2140,12 +2141,113 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  function parseSuccessChecksField(body: Record<string, unknown>) {
+    if (body.successChecks === undefined) return undefined;
+    if (!Array.isArray(body.successChecks) || !body.successChecks.every((v) => typeof v === "string")) {
+      throw new ProviderError(
+        `Field "successChecks" must be an array of check names (${TASK_SUCCESS_CHECKS.join(", ")})`,
+        400,
+      );
+    }
+    const wanted = new Set(body.successChecks as string[]);
+    const unknown = [...wanted].filter(
+      (v) => !(TASK_SUCCESS_CHECKS as readonly string[]).includes(v),
+    );
+    if (unknown.length > 0) {
+      throw new ProviderError(
+        `Unknown success check(s): ${unknown.join(", ")}. Allowed checks are the fixed allowlist: ${TASK_SUCCESS_CHECKS.join(", ")}`,
+        400,
+      );
+    }
+    return TASK_SUCCESS_CHECKS.filter((c) => wanted.has(c));
+  }
+
+  /**
+   * Verification summary for a task from its linked coding session's recorded
+   * deterministic checks. State is "verified" only when every stated check
+   * has a recorded pass; anything else (not run, unavailable, failed, or a
+   * stated check that was not among those run) is never presented as verified.
+   */
+  function summarizeTaskVerification(
+    task: { successChecks: readonly string[]; executionSessionId: string | null },
+    sessionById?: Map<string, ReturnType<ConversationStore["listCodingSessions"]>[number]>,
+  ) {
+    const session = task.executionSessionId
+      ? (sessionById?.get(task.executionSessionId) ??
+        store.getCodingSession(task.executionSessionId) ??
+        null)
+      : null;
+    const execution = session
+      ? {
+          sessionId: session.id,
+          status: session.status,
+          agent: session.agent,
+          providerId: session.providerId,
+          modelId: session.modelId,
+          directory: session.directory,
+          recordedInputTokens: session.recordedInputTokens,
+          recordedOutputTokens: session.recordedOutputTokens,
+          recordedCostUsd: session.recordedCostUsd,
+        }
+      : null;
+    const stated = [...task.successChecks];
+    if (stated.length === 0) {
+      return { state: "not_stated" as const, checks: [], checksStatus: null, checksRanAt: null, execution };
+    }
+    const review = session?.review ?? null;
+    const ranChecks = review?.checks ?? [];
+    const checks = stated.map((script) => {
+      const hit = ranChecks.find((c) => c.script === script);
+      return {
+        script,
+        status: hit ? hit.status : ("not_run" as const),
+        exitCode: hit ? hit.exitCode : null,
+        ranAt: hit ? hit.ranAt : null,
+      };
+    });
+    if (!review || !review.checksRanAt || review.checksStatus === "not_run" || review.checksStatus === "none") {
+      return {
+        state: "unverified" as const,
+        checks,
+        checksStatus: review?.checksStatus ?? "not_run",
+        checksRanAt: review?.checksRanAt ?? null,
+        execution,
+      };
+    }
+    if (checks.some((c) => c.status !== "passed")) {
+      return {
+        state: checks.every((c) => c.status === "not_run") ? ("unverified" as const) : ("failed" as const),
+        checks,
+        checksStatus: review.checksStatus,
+        checksRanAt: review.checksRanAt,
+        execution,
+      };
+    }
+    return {
+      state: "verified" as const,
+      checks,
+      checksStatus: review.checksStatus,
+      checksRanAt: review.checksRanAt,
+      execution,
+    };
+  }
+
+  function enrichTask<T extends { successChecks: readonly string[]; executionSessionId: string | null }>(
+    task: T,
+    sessionById?: Map<string, ReturnType<ConversationStore["listCodingSessions"]>[number]>,
+  ) {
+    const verification = summarizeTaskVerification(task, sessionById);
+    return { ...task, verification: verification.state, verificationDetail: verification, execution: verification.execution };
+  }
+
   function createTaskFromBody(
     body: Record<string, unknown>,
     forcedParentId?: string | null,
   ): TaskDetail {
     const title = getString(body, "title", { required: true, max: 200 })!;
     const description = getString(body, "description", { max: 4000 }) ?? "";
+    const statedSuccessCondition = getString(body, "successCondition", { max: 2000 }) ?? "";
+    const parsedSuccessChecks = parseSuccessChecksField(body);
     const parentTaskId =
       forcedParentId !== undefined
         ? forcedParentId
@@ -2154,6 +2256,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (parentTaskId && !parent) {
       throw new ProviderError(`Unknown parent task: ${parentTaskId}`, 400);
     }
+    // Success condition/checks inherit from the parent when not stated (like privacy/budget narrowing).
+    const successCondition = statedSuccessCondition.trim() !== "" ? statedSuccessCondition : parent?.successCondition ?? "";
+    const successChecks =
+      parsedSuccessChecks !== undefined ? parsedSuccessChecks : parent?.successChecks ?? [];
     // Privacy/local restrictions are inherited and can only be narrowed (never removed).
     const localOnly =
       (getBooleanField(body, "localOnly") ?? false) || Boolean(parent?.localOnly);
@@ -2194,6 +2300,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         throw new ProviderError(`Invalid status. Use one of: ${TASK_STATUSES.join(", ")}`, 400);
       }
       status = body.status;
+    }
+    if (status === "COMPLETED" && successChecks.length > 0) {
+      throw new ProviderError(
+        `Cannot create a task as COMPLETED with stated success checks (${successChecks.join(", ")}): success is unverified until those checks have run and passed on a linked coding session.`,
+        400,
+      );
     }
     const handoff = getString(body, "handoff", { max: 20000 }) ?? "";
     const requestedBudget = getNumberField(body, "budgetLimitUsd", {
@@ -2259,6 +2371,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return store.createTask({
         title,
         description,
+        successCondition,
+        successChecks,
         projectId,
         agentId,
         parentTaskId,
@@ -2391,6 +2505,19 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     }
     if (store.getTask(taskId)?.status === "ACTIVE") {
       store.updateTask(taskId, { status: "REVIEW" });
+    }
+    if (current.successChecks.length > 0) {
+      // Stated success checks gate verified completion: execution success alone
+      // is not verification. Park in REVIEW until the checks have run (and
+      // passed) on the linked coding session and a human approves completion
+      // (the PATCH completion gate re-checks the recorded results).
+      store.updateTask(taskId, { ...fields, status: "REVIEW" });
+      store.createInbox(
+        "approval",
+        `Task ready for review (unverified): ${current.title}`,
+        `Stated success checks (${current.successChecks.join(", ")}) must run and pass in Coding Agent before this task can be marked completed.`,
+      );
+      return true;
     }
     const result = store.updateTask(taskId, { ...fields, status: "COMPLETED" });
     return Boolean(result);
@@ -2924,7 +3051,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           store.addTaskEvent(
             ready.id,
             "execution_result",
-            `Task completed: ${String(outcome.result ?? "").replace(/\s+/g, " ").slice(0, 300)}`,
+            `${
+              store.getTask(ready.id)?.status === "REVIEW"
+                ? "Task execution finished, awaiting review (stated success checks not yet verified)"
+                : "Task completed"
+            }: ${String(outcome.result ?? "").replace(/\s+/g, " ").slice(0, 300)}`,
           );
         } else if (!latest?.cancelled) {
           try {
@@ -4936,14 +5067,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       const parentTaskId =
         parentParam === null ? undefined : parentParam === "null" || parentParam === "" ? null : parentParam;
-      sendJson(res, 200, { tasks: store.listTasks({ projectId, status, parentTaskId }) });
+      const sessionById = new Map(store.listCodingSessions().map((s) => [s.id, s]));
+      sendJson(res, 200, {
+        tasks: store.listTasks({ projectId, status, parentTaskId }).map((t) => enrichTask(t, sessionById)),
+      });
       return;
     }
 
     if (path === "/api/tasks" && method === "POST") {
       const body = await readJsonObject(req, res);
       if (body === null) return;
-      sendJson(res, 201, createTaskFromBody(body));
+      sendJson(res, 201, enrichTask(createTaskFromBody(body)));
       return;
     }
 
@@ -4958,7 +5092,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       const body = await readJsonObject(req, res);
       if (body === null) return;
-      sendJson(res, 201, createTaskFromBody(body, parentId));
+      sendJson(res, 201, enrichTask(createTaskFromBody(body, parentId)));
       return;
     }
 
@@ -5143,7 +5277,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           sendJson(res, 404, { error: `Unknown task: ${id}` });
           return;
         }
-        sendJson(res, 200, task);
+        sendJson(res, 200, enrichTask(task));
         return;
       }
       if (method === "PATCH") {
@@ -5155,6 +5289,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         if (body.description !== undefined) {
           changes.description = getString(body, "description", { max: 4000 });
+        }
+        if (body.successCondition !== undefined) {
+          changes.successCondition = getString(body, "successCondition", { max: 2000 });
+        }
+        const patchSuccessChecks = parseSuccessChecksField(body);
+        if (patchSuccessChecks !== undefined) {
+          changes.successChecks = patchSuccessChecks;
         }
         if (body.projectId !== undefined) {
           changes.projectId = getNullableId(body, "projectId");
@@ -5217,6 +5358,38 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             throw new ProviderError('Field "dependsOn" must be an array of task ids', 400);
           }
         }
+        // Verified-completion gate: a task with stated success checks may only
+        // be marked COMPLETED when every stated check has a recorded pass on
+        // its linked coding session. Blocked attempts are audit-logged.
+        if (changes.status === "COMPLETED") {
+          const current = store.getTask(id);
+          if (current) {
+            const effectiveChecks = patchSuccessChecks ?? current.successChecks;
+            if (effectiveChecks.length > 0) {
+              const summary = summarizeTaskVerification({
+                successChecks: effectiveChecks,
+                executionSessionId: current.executionSessionId,
+              });
+              if (summary.state !== "verified") {
+                const detail =
+                  summary.state === "failed"
+                    ? `stated check(s) did not pass (${summary.checks
+                        .map((c) => `${c.script}=${c.status}`)
+                        .join(", ")})`
+                    : summary.checksStatus === "none"
+                      ? "no deterministic checks were available in the workspace"
+                      : "the stated checks have not run on a linked coding session yet";
+                const message = `Cannot mark completed: success is unverified — ${detail}. Run the stated checks in Coding Agent first.`;
+                try {
+                  store.addTaskEvent(id, "completion_blocked", message);
+                } catch {
+                  /* audit logging must not mask the rejection */
+                }
+                throw new ProviderError(message, 400);
+              }
+            }
+          }
+        }
         let updated;
         try {
           updated = store.updateTask(id, changes);
@@ -5249,10 +5422,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
               "The task was moved to REVIEW and is waiting for approval or completion.",
             );
           } else if (changes.status === "COMPLETED") {
+            const verifiedChecks =
+              updated.successChecks.length > 0
+                ? ` Verified checks passed: ${updated.successChecks.join(", ")}.`
+                : " No success checks were stated for this task.";
             store.createInbox(
               "task_completed",
               `Task completed: ${updated.title}`,
-              updated.projectName ? `Project: ${updated.projectName}` : "No project assigned.",
+              `${updated.projectName ? `Project: ${updated.projectName}.` : "No project assigned."}${verifiedChecks}`,
             );
           } else if (changes.status === "FAILED") {
             store.createInbox(
@@ -5262,7 +5439,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             );
           }
         }
-        sendJson(res, 200, updated);
+        sendJson(res, 200, enrichTask(updated));
         return;
       }
       if (method === "DELETE") {
