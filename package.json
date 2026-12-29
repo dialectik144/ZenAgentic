@@ -12,7 +12,7 @@
     "start": "node dist/src/server.js",
     "dev": "npm run build && npm start",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/test",
+    "test": "npm run build && node scripts/run-tests.mjs",
     "benchmark": "npm run build && node dist/src/benchmark-cli.js",
     "worker": "npm run build && node dist/src/worker-cli.js"
   },

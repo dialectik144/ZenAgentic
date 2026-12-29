@@ -5,16 +5,19 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest code commit:** `e6d4ada` (`Document Windows readiness and local inference benchmark framework`) — the distributed-execution milestone below is committed on top of it (see `git log`); **nothing new pushed** (approval required; local was already ahead of `origin/master`).
-- **Working tree:** clean after the distributed-execution commit.
+- **Latest code commit:** the audit-fixes commit on top of `1590e6d` (distributed execution), on top of `e6d4ada` (see `git log`); **nothing new pushed** (approval required).
+- **GitHub state (verified 2026-12-29 via `git fetch` + `gh api`):** `origin/master` = `070988a` (`Update continuation notes for model management and routing milestone`); local `master` is **ahead by 8 commits**. The one CI run on the pushed commit is **52520150723** — see Windows status below.
+- **Working tree:** clean after the audit-fixes commit.
 - **Running process:** older ZenAgentic build still running on `http://127.0.0.1:3000` (left untouched; verified healthy during smoke checks). Latest build is in `dist/` and activates on next `npm start`.
 
 ## Actual validation results (this environment)
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **65 tests, 65 pass, 0 fail**
-  - Previous 58 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
+- `npm test` → **70 tests, 70 pass, 0 fail** (locally, Node 26)
+  - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
+  - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.
+  - Test discovery changed: `node --test dist/test` (worked only on Node 26) replaced by `scripts/run-tests.mjs`, which enumerates `dist/test/**/*.test.js` explicitly — the Node 22/24 failure mode seen in CI. Locally verified on Node 26 only; Node 22/24 and Windows CI re-runs remain unverified until pushed.
   - New `test/distributed.test.ts` (7 tests): enrolment registration pending→approved, wrong-token/revoked rejection, hashed-token secrecy in list/export, echo execution, idempotent deduplication, capability scoping + pool leasing, worker-local inference, workspace confinement incl. secret refusal, privacy/data-class/budget gating (402), cancellation propagation, worker timeout, lease-expiry → `uncertain` with explicit bounded requeue (no silent rerun), `maxAttempts` bound, private-remote routing classes + readiness latency, dashboard device state, and a spawned standalone `worker-cli` process completing a task end-to-end over loopback.
 - `npm run build` → exit 0; `node --check public/app.js` → OK.
 - `node dist/src/worker-cli.js` without env → exit 2 with setup guidance (no crash).
@@ -32,9 +35,13 @@ Last updated: 2026-12-29
 - **Docs:** new `docs/DISTRIBUTED.md` (architecture boundaries, Tailscale private-networking profile — no Funnel, no firewall changes, membership ≠ permission — worker protocol, Hostinger VPS orchestration-only profile with sizing/env/backup/upgrade/rollback, verification status). ARCHITECTURE §1b/§3.8, ROADMAP milestone 8, INTEGRATIONS, README updated equivalently.
 - **Evidence honesty:** all distributed verification is **local** (disposable worker processes over loopback HTTP, shortened 1.2s real leases for expiry). No Tailscale/VPS/GPU deployment has been tested; that remains **Blocked** on user-provisioned infrastructure + explicit approval. Simulated vs real is distinguished in `docs/DISTRIBUTED.md` §8.
 
-## Windows compatibility status (unchanged)
+## Windows compatibility status
 
-- **Prepared but not physically validated.** Node built-ins only; `node:path` throughout; `src/platform.ts` isolates platform differences; CI workflow exists but has not executed (commits unpushed). Physical Windows 11 execution remains **unverified**.
+- **Prepared but not physically validated.** Node built-ins only; `node:path` throughout; `src/platform.ts` isolates platform differences. Physical Windows 11 execution remains **unverified**.
+- **Actual CI evidence (GitHub run 52520150723 on pushed `070988a`, workflow `.github/workflows/ci.yml`, Ubuntu+Windows × Node 22/24/26): FAILED 5 of 6 jobs.** Only `ubuntu-latest` + Node 26 passed.
+  - Node 22/24 (Ubuntu and Windows): `node --test dist/test` failed discovery — `Cannot find module '.../dist/test'`. Fixed locally by `scripts/run-tests.mjs` (explicit file enumeration); unverified in CI until pushed.
+  - Windows + Node 26 (discovery worked): 3 tests failed at `070988a` — coding workflow expected 403 got 400; schema/WAL test `EPERM` on temp-dir cleanup; security/platform test expected `/xdg/opencode` in Windows state dirs. **These three are not yet fixed** (outside the audit-fix scope) and must be addressed before claiming Windows-green CI.
+- Newer local commits (including test-discovery and security fixes) are unpushed, so no newer CI run exists yet.
 
 ## Migration readiness (unchanged)
 
@@ -42,7 +49,7 @@ Last updated: 2026-12-29
 
 ## Remaining blockers / limitations
 
-- No Windows 11 hardware/CI run; no real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
+- No physical Windows 11 run and no green CI run; Windows-26 test failures from run 52520150723 (coding 400≠403, schema EPERM cleanup, platform XDG dirs) remain unfixed. No real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
 - Verification execution (`POST /api/verify`) remains unimplemented (policies/consent only).
 - MCP/plugin/local-executable runtime execution remains unimplemented (registry/discovery/test only).
 - External calendar integrations remain unimplemented.
@@ -53,4 +60,4 @@ Last updated: 2026-12-29
 
 ## Exact next implementation task
 
-With explicit approval: provision a throwaway private deployment (Tailscale tailnet or LAN) with one worker host (+ optional GPU inference endpoint), register it via the Devices view/enrolment flow, run `npm run worker`, and verify a remote task end-to-end including disconnect→`uncertain`→requeue over the real private network; then push local commits and observe the Windows CI run. In parallel (no infrastructure needed): milestone 4 (`POST /api/verify` writer–checker execution) using `verification_policies` and privacy-filtered memory context.
+With explicit approval: push the local commits and observe the new CI run (expect Node 22/24 discovery fixed; Windows-26's three platform test failures above still to fix). Then provision a throwaway private deployment (Tailscale tailnet or LAN) with one worker host (+ optional GPU inference endpoint), register it via the Devices view/enrolment flow, run `npm run worker`, and verify a remote task end-to-end including disconnect→`uncertain`→requeue over the real private network. In parallel (no infrastructure needed): milestone 4 (`POST /api/verify` writer–checker execution) using `verification_policies` and privacy-filtered memory context.

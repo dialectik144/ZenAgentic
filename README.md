@@ -111,13 +111,13 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (58 tests)
+npm test              # build + node scripts/run-tests.mjs (70 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 npm run benchmark -- --help   # local inference benchmark CLI (requires a running local endpoint)
 ```
 
-CI: `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26 once the repository is pushed (push requires approval).
+CI: `.github/workflows/ci.yml` is configured for Ubuntu and Windows with Node 22, 24 and 26. Its only run so far (52520150723 on `070988a`) failed 5 of 6 jobs — Node 22/24 test discovery (fixed locally by `scripts/run-tests.mjs`, unpushed) plus three Windows-26 test failures. Push requires approval.
 
 Project structure:
 ```

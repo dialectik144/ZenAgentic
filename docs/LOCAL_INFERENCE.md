@@ -12,9 +12,9 @@ This document covers the Windows 11 target, local inference integration, hardwar
 
 - **Supported runtime:** Node.js >= 22.13.0 (built-in `node:sqlite`, `node:http`, `fetch`, `node:test`). No runtime npm dependencies; dev dependencies are `typescript` and `@types/node` only.
 - **Portable code:** `node:path` everywhere, OS-specific detection and OpenCode state-directory candidates isolated in `src/platform.ts` (`%LOCALAPPDATA%\opencode\state`, `%LOCALAPPDATA%\opencode`, `%APPDATA%\opencode`, `%USERPROFILE%\.local\state\opencode`), SQLite single-file storage, `VACUUM INTO` backups, HTTP security in `src/security.ts`, no child-process execution in application code.
-- **Cross-platform test script:** `npm test` runs `npm run build && node --test dist/test` (no shell glob).
-- **CI:** `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26.
-- **Not yet verified:** physical Windows 11 runtime behavior. CI has not run until the repository is pushed (push requires approval). Do not claim Windows compatibility until CI and/or physical Windows testing passes. See [SETUP.md](SETUP.md) for the migration procedure.
+- **Cross-platform test script:** `npm test` runs `npm run build && node scripts/run-tests.mjs`, which enumerates compiled tests explicitly (no directory discovery, no shell glob) for Node 22/24/26 on Windows and Ubuntu.
+- **CI:** `.github/workflows/ci.yml` is configured for Ubuntu and Windows with Node 22, 24 and 26 (only run so far: 52520150723 on `070988a`, failed 5/6 jobs — see SETUP.md).
+- **Not yet verified:** physical Windows 11 runtime behavior. CI has not passed yet; newer fixes are unpushed (push requires approval). Do not claim Windows compatibility until CI and/or physical Windows testing passes. See [SETUP.md](SETUP.md) for the migration procedure.
 
 ## Local inference integration (implemented)
 

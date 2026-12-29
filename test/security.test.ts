@@ -117,8 +117,18 @@ test("security: loopback Host validation, origin checks, security headers and bi
       () => createApp(loadConfig({ HOST: "0.0.0.0", DATA_DIR: dir }), { store }),
       /Refusing to bind to non-loopback HOST/,
     );
+    // Non-loopback bind additionally requires ZENAGENTIC_AUTH_TOKEN.
+    assert.throws(
+      () => createApp(loadConfig({ HOST: "0.0.0.0", ALLOW_NON_LOOPBACK: "true", DATA_DIR: dir }), { store }),
+      /ZENAGENTIC_AUTH_TOKEN/,
+    );
     const allowedApp = createApp(
-      loadConfig({ HOST: "0.0.0.0", ALLOW_NON_LOOPBACK: "true", DATA_DIR: dir }),
+      loadConfig({
+        HOST: "0.0.0.0",
+        ALLOW_NON_LOOPBACK: "true",
+        ZENAGENTIC_AUTH_TOKEN: "bind-test-token",
+        DATA_DIR: dir,
+      }),
       { store },
     );
     assert.ok(allowedApp);

@@ -250,7 +250,7 @@ test("API: export and restore workspace data safely (merge and replace)", async 
 test("foundation: package metadata, cross-platform test script and OpenCode discovery paths", () => {
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
   assert.equal(pkg.engines.node, ">=22.13.0");
-  assert.equal(pkg.scripts.test, "npm run build && node --test dist/test");
+  assert.equal(pkg.scripts.test, "npm run build && node scripts/run-tests.mjs");
   assert.equal(pkg.dependencies, undefined);
   const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
   assert.equal(lock.packages[""].engines.node, ">=22.13.0");

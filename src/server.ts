@@ -722,6 +722,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       `Refusing to bind to non-loopback HOST "${config.host}" without ALLOW_NON_LOOPBACK=true`,
     );
   }
+  if (!isLoopbackHostname(config.host) && config.allowNonLoopback && !config.authToken) {
+    throw new Error(
+      `Refusing to bind to non-loopback HOST "${config.host}" without authentication: set ZENAGENTIC_AUTH_TOKEN (required whenever ALLOW_NON_LOOPBACK=true binds beyond loopback)`,
+    );
+  }
   const publicDir = options.publicDir ?? DEFAULT_PUBLIC_DIR;
   const fetchImpl = options.fetchImpl ?? fetch;
   const ownsStore = options.store === undefined;
@@ -2601,8 +2606,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const status = err.status >= 400 && err.status < 500 ? err.status : 502;
         sendJson(res, status, { error: sanitizeMessage(err.message) });
       } else {
-        const message = err instanceof Error ? err.message : String(err);
-        sendJson(res, 500, { error: message });
+        // Unexpected internal errors: log server-side only, never expose details.
+        console.error(
+          `[zenagentic] unexpected error: ${sanitizeMessage(err instanceof Error ? err.message : String(err))}`,
+        );
+        sendJson(res, 500, { error: "Internal server error" });
       }
     });
   });
@@ -5227,8 +5235,25 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
       let registryModel: ModelRecord | null = null;
       let routingMeta: Record<string, unknown> | null = null;
-      const localOnly = getBooleanField(body, "localOnly") ?? false;
-      const privacyRestricted = getBooleanField(body, "privacyRestricted") ?? false;
+      // routeRequirements are validated whenever present (not only on the
+      // routing branch) and their privacy/local-only flags are applied below,
+      // so they cannot be silently ignored or smuggled past the chat guard.
+      let routeRequirements: Record<string, unknown> = {};
+      if (body.routeRequirements !== undefined) {
+        if (
+          typeof body.routeRequirements !== "object" ||
+          body.routeRequirements === null ||
+          Array.isArray(body.routeRequirements)
+        ) {
+          throw new ProviderError('Field "routeRequirements" must be a JSON object', 400);
+        }
+        routeRequirements = parseRouteRequirements(body.routeRequirements);
+      }
+      const localOnly =
+        (getBooleanField(body, "localOnly") ?? false) || routeRequirements.localOnly === true;
+      const privacyRestricted =
+        (getBooleanField(body, "privacyRestricted") ?? false) ||
+        routeRequirements.privacyRestricted === true;
       if (
         body.routeTaskType !== undefined &&
         body.routeTaskType !== null &&
@@ -5238,13 +5263,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           throw new ProviderError('Field "routeTaskType" must be a non-empty string', 400);
         }
         const routeParams: Record<string, unknown> = { taskType: body.routeTaskType.trim() };
-        if (
-          typeof body.routeRequirements === "object" &&
-          body.routeRequirements !== null &&
-          !Array.isArray(body.routeRequirements)
-        ) {
-          Object.assign(routeParams, body.routeRequirements as Record<string, unknown>);
-        }
+        Object.assign(routeParams, routeRequirements);
         if (localOnly) routeParams.localOnly = true;
         if (privacyRestricted) routeParams.privacyRestricted = true;
         const routeResult = await runRouteSelection(routeParams);
