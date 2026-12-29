@@ -5,63 +5,93 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest commit:** `a075162` (`Record Mission Control completeness and orchestration invariants` — documentation requirements update)
-- **Foundation implementation commit:** `b736de1` (`Consolidate repository intelligence and add safe workspace restore`)
-- **Previous commits:** `5136b67` (continuation notes), `3accf57` (universal orchestration registries), `bf4e031` (OpenCode coding agent harness), `704be02` (Mission Control UI + persistent workspace), `306eb6e` (inference checks + conversation history), `d17701c` (rebrand + connection status), `9db8e8b` (initial v0.1 foundation)
-- **Remote:** none configured; nothing pushed
+- **Latest commit:** `4a23861` (`Improve OpenCode model snapshot retry and reconcile roadmap requirements`)
+- **Previous commits:** `e49998b` (documentation requirements in continuation), `a075162` (Mission Control completeness + orchestration invariants), `5136b67` (foundation notes), `b736de1` (repository intelligence + safe restore), `3accf57` (orchestration registries), `bf4e031` (OpenCode coding agent harness), `704be02` (Mission Control UI + persistent workspace), `306eb6e` (inference checks + conversation history), `d17701c` (rebrand + connection status), `9db8e8b` (initial v0.1 foundation)
+- **Remote:** `origin` = `https://github.com/dialectik144/ZenAgentic.git` (configured this milestone; **nothing pushed**)
+- **Remote state:** verified empty (`git ls-remote origin` no refs); GitHub API `full_name: dialectik144/ZenAgentic`, `private: false`, `default_branch: main`, `size: 0`, `pushed_at: 2026-12-29T09:15:07Z`
 - **Working tree:** clean after this milestone commit
-- **Running process:** an older server build is still running on `http://127.0.0.1:3000` (left untouched per "do not restart ZenAgentic"). The latest build is in `dist/` and takes effect on next `npm start`.
+- **Running process:** older ZenAgentic build still running on `http://127.0.0.1:3000` (left untouched per "do not restart ZenAgentic"); latest build is in `dist/` and activates on next `npm start`
 
-## Actual validation results (this environment)
+## Actual validation results
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3
-- Documentation authority update `a075162`: recorded complete Mission Control product vision, memory/context subsystem requirements, task lifecycle/runtime reconciliation/interrupted-task recovery, cross-request budget semantics, untrusted-content boundaries, and model-management/single-agent gates in `ARCHITECTURE.md` and `ROADMAP.md`; no source code changed, tests re-run after edits.
 - `npm run typecheck` → exit 0, no errors
-- `npm test` → **35 tests, 35 pass, 0 fail**
-  - Existing 33 tests preserved and passing
-  - New `test/foundation.test.ts` (2 tests): JSON export/restore merge + replace + rollback + secret exclusion; package metadata, cross-platform test script, CI matrix, Windows OpenCode discovery paths, `.gitignore` hardening
+- `npm test` → **36 tests, 36 pass, 0 fail**
+  - Previous 35 tests still pass
+  - New test in `test/foundation.test.ts`: coding options retries while a brand-new OpenCode location returns an empty model snapshot
 - `node --check public/app.js` → OK; 104 `getElementById` ids all present in static/generated markup
-- Live disposable-data validation (separate ports 3214/3215/3216, temp `DATA_DIR`, removed afterwards; main `data/zenagentic.db` untouched):
-  - Created project, task (PENDING → ACTIVE), project memory and chat conversation via API against a fake OpenAI-compatible upstream
-  - `GET /api/export` produced 17,905 bytes and did not contain the configured secret (`live-secret-key`)
-  - Stopped and restarted the server on the same temp `DATA_DIR`: project, task with 2 history events, and conversation messages survived
-  - `POST /api/restore` into a fresh temp DB restored 1 conversation / 2 messages / 1 project / 1 task / 2 task events / 1 memory / 4 provider configs / 1 usage event; response contained no secret
-  - Invalid restore payload (bad task status) returned HTTP 400 and was rolled back
-- Live OpenCode Coding Agent verification (previous milestone, still relevant): OpenCode v2.7.0 service on `http://127.0.0.1:49374`, free model `opencode/deepseek-v4.1-flash-free`, session `ses_d3eab581cffe7r1j0wrvEpMY99` read files, found bug, edit approved, `npm test` approved and passed, outcome succeeded, session persisted across restart. Rejection and cancellation verified live too.
+- Live disposable server verification for restore/persistence (earlier foundation check) remains valid: export/restore into fresh temp DB, restart persistence, invalid restore 400 rollback, no secrets in export.
 
-## Foundation audit findings and fixes (this milestone)
+## Harness completion verification (real execution, not simulated)
 
-### Fixed
-1. **Node.js engine requirement was wrong/inconsistent:** `package.json` said `>=22.5.0`, `package-lock.json` still said `>=20`. `node:sqlite` is only unflagged from Node **22.13.0** (and 23.4.0). Both updated to `>=22.13.0`.
-2. **Windows test-script portability:** `npm test` used shell glob `dist/test/*.test.js`, which is not expanded by Windows `cmd.exe`. Changed to `npm run build && node --test dist/test` (works on POSIX, PowerShell, Windows CI).
-3. **`.gitignore` hardening:** added `.env.*` (with `!.env.example`), `*.db`, `*.db-shm`, `*.db-wal`, `*.sqlite`, `*.sqlite3`, `service.json`, `service-*.json`. Verified `.env.example` remains tracked.
-4. **No restore capability:** implemented transactional JSON restore (`POST /api/restore` + Settings UI file picker) covering conversations/messages, projects, tasks + history, agents, memory notes, non-secret provider configs, registries, usage, errors and coding sessions. Merge mode preserves existing data; replace mode requires `confirm: "REPLACE"`. Never replaces the active DB file.
-5. **Deterministic default agent IDs:** seeded agents now use `agent-planner`, `agent-builder`, `agent-researcher`, `agent-reviewer` so exports/restores across fresh databases don't duplicate default roles (existing DBs keep their old IDs).
-6. **Missing cross-platform CI:** added `.github/workflows/ci.yml` with Ubuntu + Windows matrix and Node 22 + 26 running `npm ci`, typecheck, test and build (not yet executed because nothing is pushed).
-7. **Documentation sprawl/duplication:** consolidated into `AGENTS.md`, `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `CONTINUATION.md`, `docs/SETUP.md`, `docs/INTEGRATIONS.md`.
+Ran on a disposable ZenAgentic server on port `3220` with `DATA_DIR=/tmp/opencode/za-harness-verify` and `WORKSPACE_ROOTS=/tmp/opencode/za-harness-root`, against the actual installed OpenCode service (`v2.7.0`, PID 23189, `http://127.0.0.1:49374`, registration `/root/.local/state/opencode/service.json`), using free model `opencode/deepseek-v4.1-flash-free` and agent `build` in disposable git repo `/tmp/opencode/za-harness-root/calc-demo`.
 
-### Audited and OK
-- No runtime npm dependencies; dev deps only `typescript` + `@types/node`.
-- No tracked `.env`, SQLite DBs, logs, keys, credentials, `node_modules/` or `dist/`.
-- No real secrets found in current files or history; only placeholders and test fixtures (`sk-test`, `super-secret*`, `fake-password-123`, `discovery-pass`, `bad-key`).
-- Application logic contains no hardcoded OpenCode executable paths and no fixed OpenCode port; discovery uses env + registration files and validates loopback only.
-- Only hardcoded platform check is the intentional Termux detection (`/data/data/com.termux`, `TERMUX_VERSION`/`PREFIX`) and Windows path probes in `src/opencode.ts`; default local model URL `http://127.0.0.1:8080/v1` is configurable.
-- Persistence across restart, backup (`VACUUM INTO`) and export without secrets verified.
+**A. Real coding task — session `ses_d3e778288ffekZVzftIKWvRLJE`**
+- Prompt: read `src/calc.js` + `test/calc.test.js`, find bug in `multiply()`, fix and run `npm test`.
+- Read tool activity: read both files and `package.json`.
+- Permission `edit ["src/calc.js"]` (risk normal, save `["*"]`) with proposed patch `-  return a + b;` → `+  return a * b;`.
+- File content before approval remained buggy: `"export function multiply(a, b) {\n  return a + b;\n}\n"`.
+- Approved once → HTTP 200.
+- Permission `shell ["npm test"]` → approved once → HTTP 200.
+- Test output captured from shell tool: `✔ multiply returns the product ... ℹ pass 1 ℹ fail 0`.
+- Assistant final reply: `multiply` returned `a + b`; fixed to `return a * b;`; tests pass.
+- Outcome `succeeded`, cost `0`, tokens `{input:3444, output:319, reasoning:27}`.
+- File after: `"export function multiply(a, b) {\n  return a * b;\n}\n"`.
+- Session diff: `src/calc.js` modified (+1 −1); `GET /api/coding/sessions/:id/git/status` and `/git/diff` both report 1 changed file.
+- Inbox received `approval` (edit), `approval` (shell), `task_completed`; usage recorded.
 
-### Not fixed / limitations (explicit)
-- No real cloud model credentials and no local model server: live Chat inference is still pending user credentials.
-- Coding Agent requires a running OpenCode v2 service; tested only with OpenCode v2.7.0 on Linux/Termux path.
-- Automatic verification execution, automatic task routing/dispatch, plugin/MCP runtime execution, multi-agent delegation, streaming responses are **planned, not implemented** (see `ROADMAP.md`).
-- Browser UI does not yet provide CRUD for runtimes/routing rules or provider editing (registry APIs exist).
-- No headless browser installed, so responsive layout is verified by static DOM/CSS checks, not visual automation.
-- `.github/workflows/ci.yml` is added but unrun until the repo is pushed (push needs approval).
-- Main server on port 3000 has not been restarted since the new build; `/api/restore` and new UI controls become active after next `npm start`.
+**B. Permission rejection — session `ses_d3e775271ffeP0lOvaXBzq74YW`**
+- Decision `"always"` returned HTTP 400 `Field "decision" must be "once" or "reject"`.
+- Decision `"reject"` returned HTTP 200 with message `Rejected in harness verification`.
+- `README.md` before and after identical (`unchanged: true`); edit tool state `error` with `Rejected in harness verification`; session diff `[]`.
 
-## Services / environment
-- ZenAgentic: Node server `src/server.ts`, default `http://127.0.0.1:3000`, SQLite `data/zenagentic.db` (gitignored).
-- OpenCode: `opencode v2.7.0`, existing background service, loopback only; registration `/root/.local/state/opencode/service.json` (not modified, password never copied).
-- Fake upstream only used in tests / disposable validation.
+**C. Cancellation — session `ses_d3e772bf1ffei6wAT13ss2STgT`**
+- Approved `shell ["sleep 25"]` once; then `POST /api/coding/sessions/:id/interrupt` → `200 {"interrupted":true,"rejectedPermissions":0}`.
+- Status became `interrupted`, outcome `interrupted`; shell tool output: `Command interrupted by the user`.
+- No diff.
 
-## Next actionable milestone
-1. **Connect one real model** (DeepSeek key in `.env` or local Qwen server), then implement milestone 4 from `ROADMAP.md`: **optional writer–checker verification execution** (`POST /api/verify`) using `verification_policies`, `models` and `selectMemoryContext`, with tests for enabled/disabled, remote consent, privacy filtering, timeout and failure.
-2. Before that, restart ZenAgentic once (`npm start`) to load the latest build and confirm `POST /api/restore` from the Settings UI.
+**D. Session recovery after ZenAgentic restart**
+- Stopped and restarted the temp ZenAgentic server with the same `DATA_DIR`; `GET /api/coding/sessions` returned all three sessions (`interrupted`, `completed`, `completed`).
+- Fix session detail after restart still showed stored `completed`, live `completed`, outcome `succeeded`, 6 messages, tools `read:completed, read:completed, edit:completed, shell:completed`, diff `["src/calc.js"]`.
+- Sent follow-up prompt `"Reply with the single word: RESUMED."` → HTTP 200; session completed with last assistant text `RESUMED` (9 messages); usage requests 4, totalTokens 7835, estimatedCostUsd 0.
+
+**E. Security boundaries / credential protection / isolation**
+- `GET/POST` outside `WORKSPACE_ROOTS` (`/tmp/opencode/za-demo-repo`) → HTTP 403 `Workspace directory is outside WORKSPACE_ROOTS`; inside workspace options 200 (81 models, agents `build,plan`).
+- OpenCode unauthenticated `/api/info` → HTTP 401; OpenCode active session count stayed 1 (user's active session preserved).
+- OpenCode password was **not** found in: temp server logs, temp SQLite DB and WAL, `public/app.js`, `public/index.html`, `README.md`, `/api/coding/status`, `/api/export`, `/api/coding/sessions`.
+- Server-side permission enforcement verified: no edit before approval, rejection blocked edit, `always` rejected, plus automated tests for external_directory deny and tool registry overlay.
+- Cleanup: the 4 temp OpenCode sessions created for this verification were deleted via the documented API after checking `metadata.zenagentic === true`; OpenCode active sessions still 1.
+
+**Harness fix found during verification:** for a brand-new project directory, OpenCode can return an empty model snapshot on the first request(s). `getCodingOptions()` now retries up to 6 × 300 ms (previously one 500 ms attempt); covered by the new automated test.
+
+## Git and secret audit
+
+- Tracked files: 31 (includes `.env.example` only; no `.env`, SQLite DBs, logs, keys, `service.json`, `node_modules/`, `dist/`).
+- Secret-pattern scan of tracked files: no hits.
+- History scan across all commits: only placeholder `sk-your-key-here` in old README commits `306eb6e` and `704be02`; no real credentials or private data.
+- `.gitignore` covers `node_modules/`, `dist/`, `.env`, `.env.*` (except `.env.example`), `*.log`, `.DS_Store`, `data/`, `*.db`, `*.db-shm`, `*.db-wal`, `*.sqlite`, `*.sqlite3`, `service.json`, `service-*.json`.
+- Local ignored data: `data/`, `dist/`, `node_modules/`; no `.env` exists in the repository.
+
+## GitHub push readiness
+
+- Remote `origin` is configured and points to `dialectik144/ZenAgentic`.
+- Remote repo is empty, so pushing preserves all local history.
+- Local branch is `master`; remote GitHub default branch is `main`. On approval, either push with `git push -u origin master` (repo would have `master`; default branch setting may stay `main`) or rename/push to `main` after explicit approval. **Nothing was pushed.**
+- CI workflow `.github/workflows/ci.yml` has not run yet (requires approved push).
+
+## Requirement reconciliation (recorded in ROADMAP.md)
+
+| Requirement | Verified now | Missing | Target |
+| --- | --- | --- | --- |
+| Scoped memory | notes with project + `visibility`, `GET /api/memories/context` filtering, export/restore | context budgets, ranked retrieval, selection audit UI | Milestone 5 |
+| Selective context retrieval | visibility/project filter only | relevance ranking, item/token budgets, truncation audit | Milestone 5 |
+| Interrupted-task recovery | persistent task states + history; coding session status derived from OpenCode; timeout/concurrency/cancel | startup reconciliation, task↔session linkage, UI recovery actions | Milestone 6 |
+| Concurrent budget enforcement | recorded-spend check (HTTP 402) before Chat/Test Prompt/coding calls | in-flight pending reservations, completion reconciliation, unknown-pricing policy | Milestones 3 & 6 |
+| Untrusted external content | one-time approvals, server/OpenCode permission enforcement, HTML escaping | explicit untrusted-evidence wrappers in verification/plugin/tool prompts + injection tests | Milestones 4, 5, 6 |
+
+No unrelated future milestones were implemented during this assignment.
+
+## Next actionable task
+
+1. Await explicit approval to push to `origin`; after push, verify GitHub Actions runs (Ubuntu + Windows, Node 22 + 26).
+2. Complete milestone 3's remaining model-management and budget requirements (browser provider settings, cross-request pending budget reservations, unknown-pricing policy), then implement milestone 4 `POST /api/verify` optional writer–checker verification using `verification_policies` and `selectMemoryContext`.
