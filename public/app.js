@@ -102,6 +102,7 @@ const state = {
   graphSelected: null,
   taskDetails: {},
   taskProposals: {},
+  taskMcpSelections: [],
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
   memoryFilters: { q: "", tag: "", projectId: "" },
@@ -2458,6 +2459,18 @@ function renderProjects() {
             </select>
             <p class="hint" id="taskPlaybookHint">${state.playbooksConfigured ? "A clear deterministic match is suggested as you type (no model call); you can override it. A selected playbook is loaded only for this task and sent to the coding model/provider recorded in the task history." : "No playbook folder configured (set PLAYBOOK_DIR). Your personal playbooks stay outside this repository."}</p>
           </div>
+          <div class="field">
+            <label for="taskMcpIntegration">MCP read-only tool (optional)</label>
+            <select id="taskMcpIntegration">
+              <option value="">No MCP tool</option>
+              ${(state.integrations || []).filter((i) => i.kind === "mcp").map((i) => `<option value="${esc(i.id)}">${esc(i.name)} (${i.enabled ? "enabled" : "disabled"})</option>`).join("")}
+            </select>
+            <input id="taskMcpTool" type="text" maxlength="120" placeholder="Discovered tool name, e.g. echo (run Integrations → Test first)" />
+            <input id="taskMcpArgs" type="text" maxlength="4000" placeholder='Arguments as JSON object, e.g. {"text":"hello"}' />
+            <button type="button" class="btn sm" id="taskMcpAdd">Add selected MCP tool</button>
+            <div id="taskMcpList" class="item-meta small muted"></div>
+            <p class="hint">Only tools the MCP server itself declares read-only are called, server-side, at run; results enter the task as data. Everything else stays unavailable. Check the pre-run receipt in History before running.</p>
+          </div>
           <div class="form-grid">
             <div class="field">
               <label for="taskProject">Project</label>
@@ -2641,6 +2654,7 @@ function renderProjects() {
                         <div class="item-meta small muted"><span>Agent: ${r.agent ? esc(`${r.agent.name} (${r.agent.runtime})`) : "unassigned — execution needs an agent with an OpenCode runtime"}</span></div>
                         <div class="item-meta small muted"><span>Playbook: ${r.playbook ? esc(`${r.playbook.selected} — ${r.playbook.state}; ${r.playbook.toolboxFiles.length} toolbox file(s)`) : "none selected"}</span></div>
                         <div class="item-meta small muted"><span>Memory: ${r.memory ? `${r.memory.memories.length} note(s) would be included — ${esc(r.memory.state)}` : "no agent configured"}</span></div>
+                        <div class="item-meta small muted"><span>MCP tools: ${r.mcp && r.mcp.calls.length > 0 ? esc(r.mcp.calls.map((c) => `${c.server}/${c.tool}`).join(", ")) + ` — ${esc(r.mcp.state)}` : "none selected (unavailable by default)"}</span></div>
                         <div class="item-meta small muted"><span>Workspace: ${esc(r.workspace.resolved || r.workspace.configured || "not configured")} — ${esc(r.workspace.state)}</span></div>
                         <div class="item-meta small muted"><span>Tools: ${r.tools ? `${r.tools.deniedTools.length} denied — ${esc(r.tools.state)}` : "no agent configured"}</span></div>
                         <div class="item-meta small muted"><span>Privacy: ${[r.privacy.localOnly ? "local-only" : null, r.privacy.privacyRestricted ? "privacy-restricted" : null, r.privacy.effectiveMemoryAccess ? `memory access ${r.privacy.effectiveMemoryAccess}` : null].filter(Boolean).join("; ") || "no restrictions stated"} — ${esc(r.privacy.state)}</span></div>
@@ -2878,6 +2892,7 @@ function bindProjectsEvents() {
           successChecks: [...document.querySelectorAll(".task-success-check:checked")].map((el) => el.value),
           ...(document.getElementById("taskLocalOnly").checked ? { localOnly: true } : {}),
           ...(document.getElementById("taskPrivacyRestricted").checked ? { privacyRestricted: true } : {}),
+          ...(state.taskMcpSelections.length > 0 ? { mcpToolCalls: state.taskMcpSelections } : {}),
           projectId,
           agentId,
           workspace,
@@ -2886,10 +2901,56 @@ function bindProjectsEvents() {
         },
       });
       toast("Task created", "ok");
+      state.taskMcpSelections = [];
       await reloadCurrentView();
     } catch (err) {
       toast(err.message, "error");
     }
+  });
+
+  // MCP selection: user picks integration + tool + JSON arguments for this
+  // task only. Read-only eligibility is enforced at run, not by this list.
+  const renderTaskMcpList = () => {
+    const listEl = document.getElementById("taskMcpList");
+    if (!listEl) return;
+    listEl.innerHTML = state.taskMcpSelections.length > 0
+      ? `Selected: ${state.taskMcpSelections.map((s, idx) => `${esc(s.integrationId)}/${esc(s.tool)} <button type="button" class="btn sm ghost" data-mcp-remove="${idx}">Remove</button>`).join("; ")}`
+      : "";
+    listEl.querySelectorAll("[data-mcp-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.taskMcpSelections.splice(Number(btn.getAttribute("data-mcp-remove")), 1);
+        renderTaskMcpList();
+      });
+    });
+  };
+  renderTaskMcpList();
+  document.getElementById("taskMcpAdd")?.addEventListener("click", () => {
+    const integrationId = document.getElementById("taskMcpIntegration")?.value || "";
+    const tool = document.getElementById("taskMcpTool")?.value.trim() || "";
+    const argsRaw = document.getElementById("taskMcpArgs")?.value.trim() || "";
+    if (!integrationId || !tool) {
+      toast("Choose an MCP integration and type a discovered tool name first", "error");
+      return;
+    }
+    if (state.taskMcpSelections.length >= 5) {
+      toast("At most 5 MCP tools per task", "error");
+      return;
+    }
+    let args = {};
+    if (argsRaw) {
+      try {
+        args = JSON.parse(argsRaw);
+      } catch {
+        toast("MCP arguments must be a JSON object", "error");
+        return;
+      }
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        toast("MCP arguments must be a JSON object", "error");
+        return;
+      }
+    }
+    state.taskMcpSelections.push({ integrationId, tool, arguments: args });
+    renderTaskMcpList();
   });
 
   // Playbook suggestion: deterministic (no model call). A clear match is

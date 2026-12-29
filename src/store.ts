@@ -94,6 +94,51 @@ export function sanitizeClarificationStatus(value: unknown): TaskClarificationSt
   return value === "proposed" || value === "approved" ? value : "not_needed";
 }
 
+/** One user-selected MCP tool call for a task (read-only eligibility is re-checked at run). */
+export interface McpToolSelection {
+  integrationId: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+export const MAX_MCP_TOOL_SELECTIONS = 5;
+
+function parseMcpToolCalls(raw: string | null | undefined): McpToolSelection[] {
+  if (!raw) return [];
+  try {
+    return sanitizeMcpToolCalls(JSON.parse(raw) as unknown);
+  } catch {
+    return [];
+  }
+}
+
+export function sanitizeMcpToolCalls(value: unknown): McpToolSelection[] {
+  if (!Array.isArray(value)) return [];
+  const out: McpToolSelection[] = [];
+  for (const entry of value) {
+    if (out.length >= MAX_MCP_TOOL_SELECTIONS) break;
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const integrationId = typeof rec.integrationId === "string" ? rec.integrationId.trim() : "";
+    const tool = typeof rec.tool === "string" ? rec.tool.trim() : "";
+    if (!integrationId || integrationId.length > 120 || !tool || tool.length > 120) continue;
+    const rawArgs = rec.arguments;
+    const args =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(args);
+    } catch {
+      continue;
+    }
+    if (serialized.length > 4000) continue;
+    out.push({ integrationId, tool, arguments: args });
+  }
+  return out;
+}
+
 export interface Task {
   id: string;
   projectId: string | null;
@@ -113,6 +158,8 @@ export interface Task {
   clarificationQuestion: string;
   /** The user's answer when approving the contract (empty until approved). */
   clarificationAnswer: string;
+  /** User-selected MCP tool calls for this task; empty = MCP unavailable. Read-only eligibility is re-checked at run. */
+  mcpToolCalls: McpToolSelection[];
   /** Selected personal playbook (library-relative id), or null when none was chosen. */
   playbookId: string | null;
   /** Snapshot of the selected playbook's title at selection time. */
@@ -1247,6 +1294,7 @@ export class ConversationStore {
     this.ensureColumn("tasks", "clarification_status", "TEXT NOT NULL DEFAULT 'not_needed'");
     this.ensureColumn("tasks", "clarification_question", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "clarification_answer", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "mcp_tool_calls", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("tasks", "playbook_id", "TEXT");
     this.ensureColumn("tasks", "playbook_title", "TEXT");
     this.ensureColumn("tasks", "result", "TEXT NOT NULL DEFAULT ''");
@@ -1588,6 +1636,7 @@ export class ConversationStore {
     clarification_status: string | null;
     clarification_question: string | null;
     clarification_answer: string | null;
+    mcp_tool_calls: string | null;
     playbook_id: string | null;
     playbook_title: string | null;
     status: TaskStatus;
@@ -1622,6 +1671,7 @@ export class ConversationStore {
       clarificationStatus: sanitizeClarificationStatus(row.clarification_status),
       clarificationQuestion: row.clarification_question ?? "",
       clarificationAnswer: row.clarification_answer ?? "",
+      mcpToolCalls: parseMcpToolCalls(row.mcp_tool_calls),
       playbookId: row.playbook_id ?? null,
       playbookTitle: row.playbook_title ?? null,
       status: row.status,
@@ -1647,7 +1697,7 @@ export class ConversationStore {
   private static TASK_SELECT = `
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
            t.parent_task_id, t.title, t.description, t.success_condition, t.success_checks,
-           t.clarification_status, t.clarification_question, t.clarification_answer,
+           t.clarification_status, t.clarification_question, t.clarification_answer, t.mcp_tool_calls,
            t.playbook_id, t.playbook_title,
            t.status, t.workspace, t.handoff,
            t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
@@ -1913,6 +1963,7 @@ export class ConversationStore {
     clarificationStatus?: TaskClarificationStatus;
     clarificationQuestion?: string;
     clarificationAnswer?: string;
+    mcpToolCalls?: McpToolSelection[];
     playbookId?: string | null;
     playbookTitle?: string | null;
     projectId?: string | null;
@@ -1957,11 +2008,12 @@ export class ConversationStore {
           `INSERT INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
               success_checks, clarification_status, clarification_question, clarification_answer,
+              mcp_tool_calls,
               playbook_id, playbook_title, status,
               workspace, handoff, result, result_data, error, execution_session_id,
               started_at, completed_at, cancelled, budget_limit_usd, context_budget,
               local_only, privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1975,6 +2027,7 @@ export class ConversationStore {
           sanitizeClarificationStatus(input.clarificationStatus),
           input.clarificationQuestion ?? "",
           input.clarificationAnswer ?? "",
+          JSON.stringify(sanitizeMcpToolCalls(input.mcpToolCalls)),
           input.playbookId ?? null,
           input.playbookTitle ?? null,
           status,
@@ -2027,6 +2080,7 @@ export class ConversationStore {
       clarificationStatus?: TaskClarificationStatus;
       clarificationQuestion?: string;
       clarificationAnswer?: string;
+      mcpToolCalls?: McpToolSelection[];
       playbookId?: string | null;
       playbookTitle?: string | null;
       projectId?: string | null;
@@ -2077,7 +2131,7 @@ export class ConversationStore {
         .prepare(
           `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?,
              success_condition = ?, success_checks = ?, clarification_status = ?, clarification_question = ?,
-             clarification_answer = ?, playbook_id = ?, playbook_title = ?, status = ?,
+             clarification_answer = ?, mcp_tool_calls = ?, playbook_id = ?, playbook_title = ?, status = ?,
              workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
              execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
              budget_limit_usd = ?, context_budget = ?, local_only = ?, privacy_restricted = ?,
@@ -2096,6 +2150,11 @@ export class ConversationStore {
             : existing.clarificationStatus,
           changes.clarificationQuestion ?? existing.clarificationQuestion,
           changes.clarificationAnswer ?? existing.clarificationAnswer,
+          JSON.stringify(
+            changes.mcpToolCalls !== undefined
+              ? sanitizeMcpToolCalls(changes.mcpToolCalls)
+              : existing.mcpToolCalls,
+          ),
           changes.playbookId !== undefined ? changes.playbookId : existing.playbookId,
           changes.playbookTitle !== undefined ? changes.playbookTitle : existing.playbookTitle,
           status,
@@ -5113,11 +5172,12 @@ export class ConversationStore {
           `INSERT OR IGNORE INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
               success_checks, clarification_status, clarification_question, clarification_answer,
+              mcp_tool_calls,
               playbook_id, playbook_title, status, workspace,
               handoff, result, result_data, error, execution_session_id, started_at,
               completed_at, cancelled, budget_limit_usd, context_budget, local_only,
               privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
@@ -5144,6 +5204,7 @@ export class ConversationStore {
               sanitizeClarificationStatus(row.clarificationStatus),
               importTextOr(row.clarificationQuestion, ""),
               importTextOr(row.clarificationAnswer, ""),
+              JSON.stringify(sanitizeMcpToolCalls(row.mcpToolCalls)),
               importOptText(row.playbookId),
               importOptText(row.playbookTitle),
               row.status,

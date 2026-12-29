@@ -174,8 +174,10 @@ export function buildDelegatedTaskPrompt(input: {
   workspace: string;
   /** Loaded selected-playbook context (only the playbook this task selected). */
   playbookContext?: string;
+  /** Results of user-selected read-only MCP tools, fetched server-side for this task. */
+  mcpContext?: string;
 }): string {
-  const { rootTask, parentTask, task, agent, memories, effectivePolicy, workspace, playbookContext } = input;
+  const { rootTask, parentTask, task, agent, memories, effectivePolicy, workspace, playbookContext, mcpContext } = input;
   const lines: string[] = [];
   lines.push(`You are executing a ZenAgentic delegated task as agent "${agent.name}" (role: ${agent.role}).`);
   if (agent.purpose) lines.push(`Agent purpose: ${agent.purpose}`);
@@ -210,6 +212,9 @@ export function buildDelegatedTaskPrompt(input: {
   }
   if (playbookContext) {
     lines.push("", playbookContext);
+  }
+  if (mcpContext) {
+    lines.push("", mcpContext);
   }
   lines.push("");
   lines.push(`Workspace: ${workspace}`);
