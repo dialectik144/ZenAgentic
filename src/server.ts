@@ -2613,6 +2613,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           recordedInputTokens: session.recordedInputTokens,
           recordedOutputTokens: session.recordedOutputTokens,
           recordedCostUsd: session.recordedCostUsd,
+          // Session cost is recorded from OpenCode's reported session cost;
+          // with no recorded tokens there is no actuals data to report.
+          recordedCostState:
+            session.recordedInputTokens + session.recordedOutputTokens > 0 ? "reported" : "unknown",
           changedFiles: (session.review?.changedFiles ?? []).map((f) => f.file),
         }
       : null;
@@ -2701,7 +2705,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
    */
   function buildTaskContextReceipt(task: Task) {
     const agent = task.agentId ? store.getAgent(task.agentId) : null;
-    const agentChain = agent ? agentChainForTask(task, agent).agentChain : [];
+    const chainResult = agent ? agentChainForTask(task, agent) : null;
+    const agentChain = chainResult?.agentChain ?? [];
+    const ancestors = chainResult?.ancestors ?? [];
     let resolvedWorkspace: string | null = null;
     let workspaceError = "";
     if (task.workspace) {
@@ -2730,6 +2736,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       toolboxFiles: string[];
       skippedToolboxRefs: string[];
     } | null = null;
+    let loadedPlaybook: ReturnType<typeof loadPlaybookContext> | null = null;
     if (task.playbookId) {
       try {
         const loaded = loadPlaybookContext({
@@ -2737,6 +2744,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           playbookId: task.playbookId,
           workspaceDir: resolvedWorkspace,
         });
+        loadedPlaybook = loaded;
         playbook = {
           selected: task.playbookTitle ?? loaded.playbook.title,
           state: "preview resolved — contents are re-read at run",
@@ -2760,6 +2768,42 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       { source: "global per-task", usd: orchestration.perTaskSpendingLimitUsd },
     ].filter((c): c is { source: string; usd: number } => typeof c.usd === "number");
     const runtime = agent?.runtimeId ? store.getRuntime(agent.runtimeId) : null;
+    // Pre-run estimate, only when the configured model has usable pricing.
+    // Uses the same reservation estimator execution uses, over a preview
+    // prompt built from the same memory/playbook selection. Unknown pricing
+    // stays explicitly unknown — never inferred.
+    const effectiveCeilingUsd = costCaps.length > 0 ? Math.min(...costCaps.map((c) => c.usd)) : null;
+    let estimate: { usd: number | null; basis: string; exceedsCeiling: boolean; state: string } = {
+      usd: null,
+      basis: "no usable pricing for the configured model",
+      exceedsCeiling: false,
+      state: "unknown — no estimate inferred",
+    };
+    if (agent && selection && selection.providerId && selection.modelId) {
+      const modelRecord =
+        store.listModels().find((m) => m.providerId === selection.providerId && m.modelId === selection.modelId) ?? null;
+      const price = resolveModelPrice(modelRecord, selection.modelId, config.pricing);
+      if (price) {
+        const previewPrompt = buildDelegatedTaskPrompt({
+          rootTask: ancestors[0] ?? task,
+          parentTask: ancestors[ancestors.length - 1] ?? null,
+          task,
+          agent,
+          memories: memorySelection?.memories ?? [],
+          effectivePolicy: effective?.policy ?? {},
+          workspace: resolvedWorkspace ?? task.workspace ?? "",
+          playbookContext: loadedPlaybook ? formatPlaybookContext(loadedPlaybook) : undefined,
+        });
+        const outputCap = modelRecord?.outputLimit ?? 2048;
+        const usd = estimateReservationUsd(price, previewPrompt.length, outputCap);
+        estimate = {
+          usd,
+          basis: `${price.source} pricing $${price.inputPer1M}/$${price.outputPer1M} per 1M tokens; preview prompt ~${previewPrompt.length} chars; output capped at ${outputCap} tokens`,
+          exceedsCeiling: usd !== null && effectiveCeilingUsd !== null && usd > effectiveCeilingUsd,
+          state: "estimate for the configured model — actual model and recorded cost after the run are authoritative",
+        };
+      }
+    }
     return {
       agent: agent
         ? { name: agent.name, runtime: runtime ? `${runtime.name} (${runtime.kind})` : agent.runtimeId ?? "default OpenCode runtime" }
@@ -2809,10 +2853,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       },
       cost: {
         caps: costCaps,
-        effectiveCeilingUsd: costCaps.length > 0 ? Math.min(...costCaps.map((c) => c.usd)) : null,
+        effectiveCeilingUsd,
         globalSpendingLimitUsd: orchestration.spendingLimitUsd,
         state: "configured ceilings — reservation is checked at run",
       },
+      estimate,
     };
   }
 

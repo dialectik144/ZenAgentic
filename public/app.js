@@ -2598,7 +2598,7 @@ function renderProjects() {
                           ? `<div class="item-meta small muted">
                                <span>Coding session: ${esc(detail.execution.status)} · ${esc(detail.execution.agent)} · ${esc(detail.execution.providerId)}/${esc(detail.execution.modelId)}</span>
                                <span>Recorded tokens: ${formatTokens(detail.execution.recordedInputTokens || 0)} in / ${formatTokens(detail.execution.recordedOutputTokens || 0)} out</span>
-                               <span>Recorded cost: ${detail.execution.recordedCostUsd === null || detail.execution.recordedCostUsd === undefined ? "unknown" : `$${Number(detail.execution.recordedCostUsd).toFixed(4)}`}</span>
+                               <span>Recorded cost: ${detail.execution.recordedCostState === "reported" ? `$${Number(detail.execution.recordedCostUsd || 0).toFixed(4)} (reported by OpenCode)` : "unknown (none recorded)"}</span>
                                ${(detail.execution.changedFiles || []).length ? `<span>Changed files: ${esc(detail.execution.changedFiles.join(", "))}</span>` : ""}
                              </div>`
                           : ""
@@ -2645,6 +2645,8 @@ function renderProjects() {
                         <div class="item-meta small muted"><span>Tools: ${r.tools ? `${r.tools.deniedTools.length} denied — ${esc(r.tools.state)}` : "no agent configured"}</span></div>
                         <div class="item-meta small muted"><span>Privacy: ${[r.privacy.localOnly ? "local-only" : null, r.privacy.privacyRestricted ? "privacy-restricted" : null, r.privacy.effectiveMemoryAccess ? `memory access ${r.privacy.effectiveMemoryAccess}` : null].filter(Boolean).join("; ") || "no restrictions stated"} — ${esc(r.privacy.state)}</span></div>
                         <div class="item-meta small muted"><span>Cost ceiling: ${esc(money(r.cost.effectiveCeilingUsd))} effective (${r.cost.caps.map((c) => `${esc(c.source)} ${esc(money(c.usd))}`).join(", ") || "no per-task caps"}; global spending limit ${esc(money(r.cost.globalSpendingLimitUsd))}) — ${esc(r.cost.state)}</span></div>
+                        <div class="item-meta small muted"><span>Estimated cost: ${r.estimate && r.estimate.usd !== null && r.estimate.usd !== undefined ? `~$${Number(r.estimate.usd).toFixed(4)} (${esc(r.estimate.basis)}; ${esc(r.estimate.state)})` : `unknown (${esc(r.estimate ? r.estimate.basis : "no usable pricing")})`}</span></div>
+                        ${r.estimate && r.estimate.exceedsCeiling ? `<div class="item-meta"><span class="danger-text">Warning: the estimate exceeds the configured ceiling — execution will be blocked unless the limit is raised.</span></div>` : ""}
                         <details>
                           <summary>Receipt details</summary>
                           ${r.playbook && (r.playbook.toolboxFiles.length > 0 || r.playbook.skippedToolboxRefs.length > 0) ? `<div class="item-meta small muted"><span>Toolbox files: ${esc(r.playbook.toolboxFiles.join(", ") || "none loaded")}${r.playbook.skippedToolboxRefs.length ? `; skipped: ${esc(r.playbook.skippedToolboxRefs.join(", "))}` : ""}</span></div>` : ""}

@@ -155,7 +155,7 @@ test("context receipt (fixture API): preview matches what execution actually rec
   process.env.OPENCODE_SERVER_URL = fake.url;
   process.env.OPENCODE_PASSWORD = "fixture-password";
   delete process.env.OPENCODE_SERVICE_FILE;
-  const config = loadConfig({ DATA_DIR: join(dir, "data"), PLAYBOOK_DIR: playbookDir });
+  const config = loadConfig({ DATA_DIR: join(dir, "data"), PLAYBOOK_DIR: playbookDir, MODEL_PRICING: "" });
   const store = new ConversationStore(":memory:");
   const app = createApp(config, { store });
   const port = await listen(app);
@@ -228,6 +228,10 @@ test("context receipt (fixture API): preview matches what execution actually rec
     assert.equal(r.cost.effectiveCeilingUsd, 0.5);
     assert.ok(r.cost.caps.some((c: any) => c.source === "agent" && c.usd === 0.9));
     assert.ok(r.cost.caps.some((c: any) => c.source === "task" && c.usd === 0.5));
+    // No usable pricing configured in this scenario: estimate stays unknown.
+    assert.equal(r.estimate.usd, null);
+    assert.match(r.estimate.state, /unknown/);
+    assert.equal(r.estimate.exceedsCeiling, false);
 
     // Execute: what actually reaches OpenCode must match the receipt preview.
     const started = await req(`${base}/api/tasks/${taskId}/execute`, "POST", {});
@@ -260,10 +264,104 @@ test("context receipt (fixture API): preview matches what execution actually rec
   }
 });
 
+test("cost flow (fixture API): known pricing estimates before run; over-ceiling estimate blocks execution; actuals labelled reported", async () => {
+  async function scenario(pricing: string) {
+    const fake = await startFakeOpenCode();
+    const dir = mkdtempSync(join(tmpdir(), "zenagentic-cost-"));
+    const saved = {
+      url: process.env.OPENCODE_SERVER_URL,
+      password: process.env.OPENCODE_PASSWORD,
+      file: process.env.OPENCODE_SERVICE_FILE,
+    };
+    process.env.OPENCODE_SERVER_URL = fake.url;
+    process.env.OPENCODE_PASSWORD = "fixture-password";
+    delete process.env.OPENCODE_SERVICE_FILE;
+    const config = loadConfig({ DATA_DIR: join(dir, "data"), MODEL_PRICING: pricing });
+    const store = new ConversationStore(":memory:");
+    const app = createApp(config, { store });
+    const port = await listen(app);
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const agent = await req(`${base}/api/agents`, "POST", {
+        name: "Cost Builder",
+        role: "builder",
+        providerId: "opencode",
+        model: "free-model",
+        runtimeId: "runtime-opencode",
+      });
+      assert.equal(agent.status, 201, agent.text);
+      const created = await req(`${base}/api/tasks`, "POST", {
+        title: "Fix the multiply bug in the calculator",
+        description: "multiply() returns the wrong answer for the fixture inputs",
+        agentId: agent.data.id,
+        workspace: dir,
+        budgetLimitUsd: 0.5,
+      });
+      assert.equal(created.status, 201, created.text);
+      const taskId = created.data.id as string;
+      const detail = await req(`${base}/api/tasks/${taskId}`, "GET");
+      const started = await req(`${base}/api/tasks/${taskId}/execute`, "POST", {});
+      let final: any = null;
+      if (started.status === 202) {
+        final = await waitForTask(base, taskId, ["COMPLETED", "REVIEW", "FAILED"]);
+      }
+      return { fake, detail: final ?? (await req(`${base}/api/tasks/${taskId}`, "GET")).data, started, cleanup: async () => { await close(app).catch(() => {}); store.close(); await fake.close(); rmSync(dir, { recursive: true, force: true }); } };
+    } catch (err) {
+      await close(app).catch(() => {});
+      store.close();
+      await fake.close();
+      rmSync(dir, { recursive: true, force: true });
+      throw err;
+    } finally {
+      if (saved.url === undefined) delete process.env.OPENCODE_SERVER_URL;
+      else process.env.OPENCODE_SERVER_URL = saved.url;
+      if (saved.password === undefined) delete process.env.OPENCODE_PASSWORD;
+      else process.env.OPENCODE_PASSWORD = saved.password;
+      if (saved.file !== undefined) process.env.OPENCODE_SERVICE_FILE = saved.file;
+    }
+  }
+
+  // Low known pricing: estimate present and under the ceiling; run completes
+  // and actuals are labelled reported (fixture session cost $0, tokens > 0).
+  const low = await scenario('{"free-model":{"inputPer1M":10,"outputPer1M":20}}');
+  try {
+    const r = low.detail.contextReceipt;
+    assert.ok(r.estimate.usd > 0, `known pricing yields a positive estimate: ${JSON.stringify(r.estimate)}`);
+    assert.ok(r.estimate.usd < 0.5, `low-price estimate under ceiling: ${r.estimate.usd}`);
+    assert.equal(r.estimate.exceedsCeiling, false);
+    assert.match(r.estimate.basis, /config pricing/);
+    assert.equal(low.started.status, 202, low.started.text);
+    assert.equal(low.detail.execution.recordedCostState, "reported");
+    assert.equal(low.detail.execution.recordedCostUsd, 0);
+    assert.ok(low.fake.createBodies.length >= 1);
+  } finally {
+    await low.cleanup();
+  }
+
+  // High known pricing: estimate exceeds the task ceiling; the existing
+  // reservation boundary blocks execution before any session is created.
+  const high = await scenario('{"free-model":{"inputPer1M":100000,"outputPer1M":100000}}');
+  try {
+    const r = high.detail.contextReceipt;
+    assert.ok(r.estimate.usd > 0.5, `high-price estimate exceeds ceiling: ${r.estimate.usd}`);
+    assert.equal(r.estimate.exceedsCeiling, true);
+    assert.equal(high.detail.status, "FAILED");
+    assert.equal(high.fake.createBodies.length, 0, "over-ceiling execution must not create a session");
+    const haystack = `${high.detail.error ?? ""} ${high.detail.history.map((h: any) => h.message).join(" ")}`;
+    assert.match(haystack, /spending limit/i);
+  } finally {
+    await high.cleanup();
+  }
+});
+
 test("context receipt UI: compact expandable block wired, configured-vs-checked wording present (source checks)", () => {
   assert.match(appJs, /Pre-run context receipt/);
   assert.match(appJs, /contextReceipt/);
   assert.match(appJs, /live availability and exact model checked at run|checked at run/);
   assert.match(appJs, /class="context-receipt"/);
   assert.match(appJs, /Receipt details/);
+  assert.match(appJs, /Estimated cost:/);
+  assert.match(appJs, /estimate exceeds the configured ceiling/);
+  assert.match(appJs, /reported by OpenCode/);
+  assert.match(appJs, /unknown \(none recorded\)/);
 });
