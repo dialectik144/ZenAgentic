@@ -1458,7 +1458,32 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
-  function resolveReviewer(): ReviewerSelection {
+  function resolveReviewer(preferredPolicyId?: string | null): ReviewerSelection {
+    // An agent-assigned policy (task flow) wins and is honoured strictly:
+    // missing/disabled/reviewer-less assigned policies report unavailable
+    // instead of silently falling back to some other policy.
+    if (preferredPolicyId) {
+      const preferred = store.getVerificationPolicy(preferredPolicyId);
+      if (!preferred) {
+        return unavailableReviewer(
+          `Reviewer policy "${preferredPolicyId}" assigned to this agent no longer exists.`,
+        );
+      }
+      if (!preferred.enabled) {
+        return unavailableReviewer(
+          `Reviewer policy "${preferred.name}" assigned to this agent is disabled.`,
+          preferred,
+        );
+      }
+      if (!preferred.modelRegistryId && !preferred.reviewerAgentId) {
+        return unavailableReviewer(
+          `Reviewer policy "${preferred.name}" assigned to this agent does not specify a reviewer model or reviewer agent.`,
+          preferred,
+        );
+      }
+      const policy = preferred;
+      return resolveReviewerPolicy(policy);
+    }
     const enabledPolicies = store.listVerificationPolicies().filter((p) => p.enabled);
     if (enabledPolicies.length === 0) {
       return unavailableReviewer(
@@ -1477,7 +1502,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         "No reviewer configured: enabled verification policies do not specify a reviewer model or reviewer agent.",
       );
     }
-    const policy = selectedPolicy;
+    return resolveReviewerPolicy(selectedPolicy);
+  }
+
+  function resolveReviewerPolicy(policy: ReturnType<ConversationStore["listVerificationPolicies"]>[number]): ReviewerSelection {
     let model: ModelRecord | null = null;
     if (policy.modelRegistryId) {
       model = store.getModel(policy.modelRegistryId);
@@ -2663,6 +2691,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           // with no recorded tokens there is no actuals data to report.
           recordedCostState:
             session.recordedInputTokens + session.recordedOutputTokens > 0 ? "reported" : "unknown",
+          modelReview: session.review?.modelReview
+            ? {
+                status: session.review.modelReview.status,
+                policyName: session.review.modelReview.policyName,
+                providerId: session.review.modelReview.providerId,
+                modelId: session.review.modelReview.modelId,
+                summary: session.review.modelReview.summary,
+                error: session.review.modelReview.error,
+                issues: session.review.modelReview.issues,
+              }
+            : null,
           changedFiles: (session.review?.changedFiles ?? []).map((f) => f.file),
         }
       : null;
@@ -3220,16 +3259,24 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (store.getTask(taskId)?.status === "ACTIVE") {
       store.updateTask(taskId, { status: "REVIEW" });
     }
-    if (current.successChecks.length > 0) {
+    const assignedAgent = current.agentId ? store.getAgent(current.agentId) : null;
+    const reviewerRequired = Boolean(
+      assignedAgent?.verificationPolicyId &&
+        store.getVerificationPolicy(assignedAgent.verificationPolicyId)?.enabled,
+    );
+    if (current.successChecks.length > 0 || reviewerRequired) {
       // Stated success checks gate verified completion: execution success alone
       // is not verification. Park in REVIEW until the checks have run (and
       // passed) on the linked coding session and a human approves completion
-      // (the PATCH completion gate re-checks the recorded results).
+      // (the PATCH completion gate re-checks the recorded results). An agent
+      // with an enabled verification policy likewise parks for its reviewer.
       store.updateTask(taskId, { ...fields, status: "REVIEW" });
       store.createInbox(
         "approval",
         `Task ready for review (unverified): ${current.title}`,
-        `Stated success checks (${current.successChecks.join(", ")}) must run and pass in Coding Agent before this task can be marked completed.`,
+        reviewerRequired && current.successChecks.length === 0
+          ? "This task's agent has a verification policy: run deterministic checks and request the independent reviewer in History before completing."
+          : `Stated success checks (${current.successChecks.join(", ")}) must run and pass in Coding Agent before this task can be marked completed.`,
       );
       proposeMemoryFromTask(store.getTask(taskId) ?? current);
       return true;
@@ -6551,6 +6598,39 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
                 throw new ProviderError(message, 400);
               }
             }
+            // Independent-reviewer gate (opt-in via the agent's assigned
+            // verification policy): a reviewer pass with zero issues is
+            // required; missing/invalid/failed reviews keep the task
+            // unverified. Agents without an assigned enabled policy are
+            // unaffected (reviewer use stays optional there).
+            const gateAgent = current.agentId ? store.getAgent(current.agentId) : null;
+            const gatePolicy = gateAgent?.verificationPolicyId
+              ? store.getVerificationPolicy(gateAgent.verificationPolicyId)
+              : null;
+            if (gateAgent && gatePolicy?.enabled) {
+              const session = current.executionSessionId
+                ? store.getCodingSession(current.executionSessionId)
+                : null;
+              const mr = session?.review?.modelReview ?? null;
+              const reviewerPassed =
+                mr?.status === "complete" && mr.policyId === gatePolicy.id && mr.issues.length === 0;
+              if (!reviewerPassed) {
+                const detail = !mr
+                  ? "no independent model review has run yet"
+                  : mr.status !== "complete"
+                    ? `the independent model review is ${mr.status}${mr.error ? ` (${mr.error})` : ""}`
+                    : mr.policyId !== gatePolicy.id
+                      ? `the stored review used a different policy ("${mr.policyName}") than the assigned "${gatePolicy.name}"`
+                      : `the reviewer reported ${mr.issues.length} issue(s)`;
+                const message = `Cannot mark completed: independent review has not passed — ${detail}. Request the reviewer from the task History (deterministic checks remain authoritative).`;
+                try {
+                  store.addTaskEvent(id, "completion_blocked", message);
+                } catch {
+                  /* audit logging must not mask the rejection */
+                }
+                throw new ProviderError(message, 400);
+              }
+            }
           }
         }
         let updated;
@@ -8213,15 +8293,21 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
-    const codingModelReviewMatch = /^\/api\/coding\/sessions\/([^/]+)\/model-review$/.exec(path);
-    if (codingModelReviewMatch && method === "POST") {
-      const id = decodeParam(codingModelReviewMatch[1]!);
-      if (id === null) throw new ProviderError("Invalid coding session id", 400);
-      const stored = store.getCodingSession(id);
-      if (!stored) {
-        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
-        return;
-      }
+    /**
+     * Shared independent model review for a coding session (direct Coding UI
+     * and the task endpoint). The reviewer only inspects — chat-only, no
+     * tools, no retries — and every issue must cite evidence. Preconditions
+     * throw ProviderError; a completed/invalid verdict returns 200, a failed
+     * review call returns 502 with the stored failure attached.
+     */
+    async function performSessionModelReview(
+      stored: CodingSessionRecord,
+      opts: {
+        preferredPolicyId?: string | null;
+        taskContract?: { goal: string; successCondition: string; successChecks: readonly string[] };
+      } = {},
+    ): Promise<{ status: number; body: unknown }> {
+      const id = stored.id;
       const review = stored.review;
       if (!review || !review.checksRanAt) {
         throw new ProviderError(
@@ -8229,7 +8315,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           409,
         );
       }
-      const selection = resolveReviewer();
+      const selection = resolveReviewer(opts.preferredPolicyId ?? null);
       if (!selection.configured) {
         throw new ProviderError(selection.message, 400);
       }
@@ -8263,6 +8349,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         diff: review.changedFiles,
         checks: review.checks,
         checksStatus: review.checksStatus,
+        taskContract: opts.taskContract,
       });
       const price = resolveModelPrice(selection.model, selection.model.modelId, config.pricing);
       const promptChars = messages.reduce((n, m) => n + m.content.length, 0);
@@ -8369,12 +8456,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           updatedAt: completedAt,
         };
         const updated = store.updateCodingSession(id, { review: nextReview }) ?? stored;
-        sendJson(res, 200, {
-          ok: modelReview.status === "complete",
-          review: nextReview,
-          session: publicSessionWithReview(updated),
-          reviewer: publicReviewerView(selection),
-        });
+        return {
+          status: 200,
+          body: {
+            ok: modelReview.status === "complete",
+            review: nextReview,
+            session: publicSessionWithReview(updated),
+            reviewer: publicReviewerView(selection),
+          },
+        };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const clean = sanitizeMessage(`Model review failed: ${message}`).slice(0, 2000);
@@ -8403,15 +8493,76 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           updatedAt: failedAt,
         };
         const updated = store.updateCodingSession(id, { review: nextReview }) ?? stored;
-        sendJson(res, 502, {
-          error: clean,
-          review: nextReview,
-          session: publicSessionWithReview(updated),
-          reviewer: publicReviewerView(selection),
-        });
+        return {
+          status: 502,
+          body: {
+            error: clean,
+            review: nextReview,
+            session: publicSessionWithReview(updated),
+            reviewer: publicReviewerView(selection),
+          },
+        };
       } finally {
         budgetTracker.release(requestId);
       }
+    }
+
+    const codingModelReviewMatch = /^\/api\/coding\/sessions\/([^/]+)\/model-review$/.exec(path);
+    if (codingModelReviewMatch && method === "POST") {
+      const id = decodeParam(codingModelReviewMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const result = await performSessionModelReview(stored);
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
+    // Task-level independent review: same shared reviewer path, but the
+    // reviewer also sees the task contract and the task agent's assigned
+    // verification policy wins. Optional unless the agent opts in via
+    // verificationPolicyId (enforced at the PATCH completion gate).
+    const taskModelReviewMatch = /^\/api\/tasks\/([^/]+)\/model-review$/.exec(path);
+    if (taskModelReviewMatch && method === "POST") {
+      const id = decodeParam(taskModelReviewMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid task id", 400);
+      const task = store.getTask(id);
+      if (!task) {
+        sendJson(res, 404, { error: `Unknown task: ${id}` });
+        return;
+      }
+      if (!task.executionSessionId) {
+        throw new ProviderError(
+          "Run the task first so it has a coding session, then run deterministic checks before requesting an independent model review.",
+          409,
+        );
+      }
+      const stored = store.getCodingSession(task.executionSessionId);
+      if (!stored) {
+        throw new ProviderError("Linked coding session no longer exists; run the task again before requesting a model review.", 409);
+      }
+      const agent = task.agentId ? store.getAgent(task.agentId) : null;
+      const result = await performSessionModelReview(stored, {
+        preferredPolicyId: agent?.verificationPolicyId ?? null,
+        taskContract: {
+          goal: task.title + (task.description ? ` — ${task.description}` : ""),
+          successCondition: task.successCondition,
+          successChecks: task.successChecks,
+        },
+      });
+      const body = result.body as { review?: CodingReviewState };
+      const mr = body.review?.modelReview;
+      store.addTaskEvent(
+        task.id,
+        "model_review",
+        mr
+          ? `Independent model review ${mr.status} via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}): ${mr.issues.length} issue(s). ${mr.summary || mr.error || ""}`.slice(0, 500)
+          : "Independent model review requested.",
+      );
+      sendJson(res, result.status, { ...(result.body as Record<string, unknown>), taskId: task.id });
       return;
     }
 

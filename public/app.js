@@ -2311,6 +2311,9 @@ function taskDisplayState(t) {
     return { label: "Running", cls: "ACTIVE", next: "Watch progress in Coding Agent (Open session)." };
   }
   if (t.status === "REVIEW") {
+    if (t.execution?.modelReview && t.execution.modelReview.status !== "complete") {
+      return { label: "Review — reviewer inconclusive", cls: "REVIEW", next: "Request the reviewer again from History; the task stays unverified until checks and (if assigned) review pass." };
+    }
     if (t.verification === "verified") {
       return { label: "Review — checks passed", cls: "REVIEW", next: "Approve & complete when satisfied, or send it back." };
     }
@@ -2644,6 +2647,9 @@ function renderProjects() {
                       </div>`
                           : ""
                       }
+                      ${detail.execution?.modelReview ? `<div class="item-meta"><span>Reviewer: ${esc(detail.execution.modelReview.status)} — policy ${esc(detail.execution.modelReview.policyName || "")} · ${esc(detail.execution.modelReview.providerId || "")}/${esc(detail.execution.modelReview.modelId || "")}${Array.isArray(detail.execution.modelReview.issues) && detail.execution.modelReview.issues.length > 0 ? ` · ${detail.execution.modelReview.issues.length} issue(s)` : ""}${detail.execution.modelReview.summary ? ` — ${esc(detail.execution.modelReview.summary)}` : ""}${detail.execution.modelReview.error ? ` — ${esc(detail.execution.modelReview.error)}` : ""}</span></div>
+                      ${Array.isArray(detail.execution.modelReview.issues) && detail.execution.modelReview.issues.length > 0 ? `<ul class="history-list">${detail.execution.modelReview.issues.map((i) => `<li><span>${esc(i.severity || "medium")}: ${esc(i.description || "")}</span><span>${esc(i.evidence || "")}</span></li>`).join("")}</ul>` : ""}` : ""}
+                      ${detail.executionSessionId ? `<div class="item-actions"><button type="button" class="btn sm" data-task-review="${esc(t.id)}">Request reviewer</button></div>` : ""}
                       ${detail.contextReceipt ? (() => {
                         const r = detail.contextReceipt;
                         const money = (v) => (v === null || v === undefined ? "none configured" : `$${Number(v).toFixed(4)}`);
@@ -3225,6 +3231,26 @@ function bindProjectsEvents() {
           },
         });
         toast("Contract approved — task can now run", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await reloadCurrentView();
+    });
+  });
+
+  document.querySelectorAll("[data-task-review]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-task-review");
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(id)}/model-review`, { method: "POST" });
+        const mr = res.review?.modelReview;
+        if (res.ok && mr && (mr.issues || []).length === 0) {
+          toast("Reviewer passed with no issues — deterministic checks remain authoritative", "ok");
+        } else if (res.ok) {
+          toast(`Reviewer reported ${(mr?.issues || []).length} issue(s) — see History`, "error");
+        } else {
+          toast("Reviewer verdict inconclusive — see History", "error");
+        }
       } catch (err) {
         toast(err.message, "error");
       }
