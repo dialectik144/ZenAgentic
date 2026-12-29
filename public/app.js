@@ -119,6 +119,10 @@ const state = {
     memories: [],
     memoryProjectId: "",
     selectedMemoryIds: [],
+    localOnly: false,
+    privacyRestricted: false,
+    detailsOpen: false,
+    optionsOpen: false,
   },
   coding: {
     status: null,
@@ -1534,16 +1538,48 @@ function chatRegistryModelOptionsHtml() {
   return `<option value="" ${!state.chat.registryModelId ? "selected" : ""}>Provider default model</option>${opts}`;
 }
 
-function chatTargetIsRemote() {
+function chatEffectiveProvider() {
   const provider = selectedProvider();
-  if (!provider) return false;
+  if (!provider) return null;
   const registryModel = selectedChatRegistryModel();
   const providerId = registryModel ? registryModel.providerId : provider.id;
-  const effective = (state.providers || []).find((p) => p.id === providerId) || provider;
+  return (state.providers || []).find((p) => p.id === providerId) || provider;
+}
+
+function chatTargetIsRemote() {
+  const effective = chatEffectiveProvider();
+  if (!effective) return false;
   return Boolean(
     (effective.locationClass && effective.locationClass !== "local") ||
       (!effective.locationClass && effective.category === "cloud"),
   );
+}
+
+function chatDestinationLabel() {
+  const effective = chatEffectiveProvider();
+  if (!effective) return "No provider selected";
+  if (effective.locationClass === "local") return "Stays local";
+  if (effective.locationClass === "private-remote") return "Private remote provider";
+  if (effective.locationClass === "public-cloud") return "Cloud provider";
+  return effective.category === "cloud" ? "Cloud provider" : "Local provider";
+}
+
+function chatSelectedMemoryCount() {
+  return (state.chat.selectedMemoryIds || []).filter((id) => {
+    const memory = (state.chat.memories || []).find((m) => m.id === id);
+    return Boolean(memory && chatMemoryEligible(memory));
+  }).length;
+}
+
+function updateChatOptionsSummary() {
+  const el = document.getElementById("chatOptionsSummary");
+  if (!el) return;
+  const parts = [];
+  const memoryCount = chatSelectedMemoryCount();
+  if (memoryCount > 0) parts.push(`${memoryCount} memory note(s) selected`);
+  if (state.chat.localOnly) parts.push("Local only on");
+  if (state.chat.privacyRestricted) parts.push("Privacy restricted on");
+  el.textContent = parts.length > 0 ? `· ${parts.join(" · ")}` : "· No extras selected";
 }
 
 function chatMemoryEligible(memory) {
@@ -1622,6 +1658,7 @@ function refreshChatMemoryPanel() {
   });
   el.innerHTML = chatMemoryPanelHtml();
   bindChatMemoryEvents();
+  updateChatOptionsSummary();
 }
 
 function bindChatMemoryEvents() {
@@ -1663,7 +1700,7 @@ function chatMessagesHtml() {
     return `
       <div class="empty">
         <h1>ZenAgentic</h1>
-        <p>Local-first AI agent workshop. Choose a model provider, test the connection, then start chatting. Conversations are saved automatically on this device.</p>
+        <p>Pick a provider above, check where your message will go, then send your first message. Conversations are saved automatically on this device.</p>
       </div>`;
   }
   return state.chat.messages
@@ -1680,32 +1717,18 @@ function chatMessagesHtml() {
 function renderChat() {
   viewRoot.innerHTML = `
     <div class="chat-shell">
-      <div class="card connection">
-        <div class="connection-head">
-          <div>
-            <strong id="connTitle">Provider</strong>
-            <p id="connDescription" class="hint"></p>
-          </div>
-          <div class="connection-actions">
-            <button id="testBtn" type="button" class="btn">Test Connection</button>
-            <button id="inferBtn" type="button" class="btn primary">Test Prompt</button>
-          </div>
+      <div class="card chat-statusbar">
+        <div class="chat-status-main">
+          <span id="chatStatusDot" class="dot muted" aria-hidden="true"></span>
+          <span id="chatModelSummary" class="chat-model-summary">—</span>
+          <span id="statusBadge" class="status checking">Not checked</span>
+          <span id="chatDestination" class="pill">Local provider</span>
         </div>
-        <dl class="connection-grid">
-          <div><dt>Model server address</dt><dd id="connUrl">—</dd></div>
-          <div><dt>Model name</dt><dd id="connModel">—</dd></div>
-          <div><dt>API key</dt><dd id="connKey">—</dd></div>
-        </dl>
-        <ul class="checks" id="chatChecks"></ul>
-        <p id="connMessage" class="conn-message"></p>
-        <p class="hint">
-          The model server address is the web address of the AI backend. Local Qwen usually uses
-          <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
-          come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
-          the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
-          sends a tiny real prompt to confirm the model can answer. Both checks and chat use the
-          selected registry model when one is chosen, otherwise the provider default model.
-        </p>
+        <div class="connection-actions">
+          <button id="testBtn" type="button" class="btn sm">Test Connection</button>
+          <button id="inferBtn" type="button" class="btn sm primary">Test Prompt</button>
+        </div>
+        <p id="chatNextStep" class="chat-next-step" hidden></p>
       </div>
 
       <div class="card">
@@ -1714,11 +1737,35 @@ function renderChat() {
           <select id="provider" aria-label="Model provider">${chatProviderOptionsHtml()}</select>
           <label class="field-label" for="chatRegistryModel">Registry model</label>
           <select id="chatRegistryModel" aria-label="Registry model (optional)">${chatRegistryModelOptionsHtml()}</select>
-          <span id="statusBadge" class="status checking">Not checked</span>
         </div>
       </div>
 
-      <div class="card" id="chatMemoryPanel">${chatMemoryPanelHtml()}</div>
+      <details class="advanced chat-details" id="chatDetails" ${state.chat.detailsOpen ? "open" : ""}>
+        <summary>Connection details</summary>
+        <div class="card connection">
+          <div class="connection-head">
+            <div>
+              <strong id="connTitle">Provider</strong>
+              <p id="connDescription" class="hint"></p>
+            </div>
+          </div>
+          <dl class="connection-grid">
+            <div><dt>Model server address</dt><dd id="connUrl">—</dd></div>
+            <div><dt>Model name</dt><dd id="connModel">—</dd></div>
+            <div><dt>API key</dt><dd id="connKey">—</dd></div>
+          </dl>
+          <ul class="checks" id="chatChecks"></ul>
+          <p id="connMessage" class="conn-message"></p>
+          <p class="hint">
+            The model server address is the web address of the AI backend. Local Qwen usually uses
+            <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
+            come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
+            the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
+            sends a tiny real prompt to confirm the model can answer. Both checks and chat use the
+            selected registry model when one is chosen, otherwise the provider default model.
+          </p>
+        </div>
+      </details>
 
       <div class="chat-toolbar">
         <label class="field-label" for="conversation">Conversation</label>
@@ -1729,6 +1776,16 @@ function renderChat() {
 
       <div id="messages" class="messages" aria-live="polite">${chatMessagesHtml()}</div>
 
+      <details class="advanced chat-options" id="chatOptions" ${state.chat.optionsOpen ? "open" : ""}>
+        <summary>Message options <span id="chatOptionsSummary" class="muted">· No extras selected</span></summary>
+        <div class="card chat-privacy">
+          <label class="check"><input type="checkbox" id="chatLocalOnly" ${state.chat.localOnly ? "checked" : ""}> Local only — only send to a provider on this device/network</label>
+          <label class="check"><input type="checkbox" id="chatPrivacyRestricted" ${state.chat.privacyRestricted ? "checked" : ""}> Privacy restricted — block remote/cloud providers</label>
+          <p class="hint">When either is on, ZenAgentic blocks the message before sending if the selected provider is not local. Nothing is spent on a blocked message.</p>
+        </div>
+        <div class="card" id="chatMemoryPanel">${chatMemoryPanelHtml()}</div>
+      </details>
+
       <form id="composer" class="composer">
         <textarea id="input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for new line)" aria-label="Message"></textarea>
         <button id="send" type="submit" class="btn primary">Send</button>
@@ -1737,6 +1794,18 @@ function renderChat() {
 
   bindChatEvents();
   bindChatMemoryEvents();
+  const detailsEl = document.getElementById("chatDetails");
+  if (detailsEl) {
+    detailsEl.addEventListener("toggle", () => {
+      state.chat.detailsOpen = detailsEl.open;
+    });
+  }
+  const optionsEl = document.getElementById("chatOptions");
+  if (optionsEl) {
+    optionsEl.addEventListener("toggle", () => {
+      state.chat.optionsOpen = optionsEl.open;
+    });
+  }
   updateChatConnectionDom();
   const input = document.getElementById("input");
   if (input) input.focus();
@@ -1789,6 +1858,43 @@ function updateChatConnectionDom() {
   const inferBtn = document.getElementById("inferBtn");
   if (testBtn) testBtn.disabled = state.chat.testing || state.chat.busy;
   if (inferBtn) inferBtn.disabled = state.chat.testing || state.chat.busy;
+
+  // Compact status bar: who receives the message, where it goes, and the next step.
+  const effective = chatEffectiveProvider() || provider;
+  const summaryEl = document.getElementById("chatModelSummary");
+  if (summaryEl) {
+    summaryEl.textContent = `${effective.label} · ${registryModel ? registryModel.modelId : effective.model}`;
+  }
+  const dotEl = document.getElementById("chatStatusDot");
+  if (dotEl) dotEl.className = `dot ${statusDotClass(status?.status)}`;
+  const destinationEl = document.getElementById("chatDestination");
+  if (destinationEl) {
+    const remote = chatTargetIsRemote();
+    const privacyBlocked = (state.chat.localOnly || state.chat.privacyRestricted) && remote;
+    destinationEl.textContent = privacyBlocked
+      ? `${chatDestinationLabel()} — blocked by privacy options`
+      : chatDestinationLabel();
+    destinationEl.className = `pill ${privacyBlocked ? "bad" : remote ? "warn" : "ok"}`;
+  }
+  const nextEl = document.getElementById("chatNextStep");
+  if (nextEl) {
+    let next = "";
+    if ((state.chat.localOnly || state.chat.privacyRestricted) && chatTargetIsRemote()) {
+      next =
+        "Local-only/privacy options are on, but the selected provider is not local — sending will be blocked. Pick a local provider above, or turn the option off in Message options.";
+    } else if (status && status.status === "disconnected") {
+      next = "Start the local model server, or choose a connected provider above. Connection details are under “Connection details”.";
+    } else if (status && status.status === "unconfigured") {
+      next = provider.requiresApiKey
+        ? `Add ${provider.apiKeyEnv} to .env and restart ZenAgentic, or choose a connected provider above.`
+        : "Connect this provider in Models, or choose a connected provider above.";
+    } else if (status && status.status === "error") {
+      next = "Open Connection details for what failed, then use Test Connection to recheck.";
+    }
+    nextEl.textContent = next;
+    nextEl.hidden = next === "";
+  }
+  updateChatOptionsSummary();
   updateGlobalProviderBadge();
   updateSidebarStatus();
 }
@@ -1802,7 +1908,7 @@ function renderChatMessagesDom() {
 
 function setChatBusy(value) {
   state.chat.busy = value;
-  const ids = ["send", "input", "provider", "chatRegistryModel", "newChat", "deleteChat", "testBtn", "inferBtn"];
+  const ids = ["send", "input", "provider", "chatRegistryModel", "newChat", "deleteChat", "testBtn", "inferBtn", "chatLocalOnly", "chatPrivacyRestricted"];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.disabled = value || (id === "deleteChat" && !state.chat.activeConversationId) || ((id === "testBtn" || id === "inferBtn") && state.chat.testing);
@@ -1907,6 +2013,8 @@ async function sendChatMessage() {
       body: {
         provider: provider.id,
         ...(registryModel ? { modelRegistryId: registryModel.id } : {}),
+        ...(state.chat.localOnly ? { localOnly: true } : {}),
+        ...(state.chat.privacyRestricted ? { privacyRestricted: true } : {}),
         ...(selectedMemoryIds.length > 0
           ? {
               memoryIds: selectedMemoryIds,
@@ -2047,6 +2155,21 @@ function bindChatEvents() {
 
   testBtnEl.addEventListener("click", () => void runChatCheck("test"));
   inferBtnEl.addEventListener("click", () => void runChatCheck("infer"));
+
+  const localOnlyEl = document.getElementById("chatLocalOnly");
+  if (localOnlyEl) {
+    localOnlyEl.addEventListener("change", () => {
+      state.chat.localOnly = localOnlyEl.checked;
+      updateChatConnectionDom();
+    });
+  }
+  const privacyEl = document.getElementById("chatPrivacyRestricted");
+  if (privacyEl) {
+    privacyEl.addEventListener("change", () => {
+      state.chat.privacyRestricted = privacyEl.checked;
+      updateChatConnectionDom();
+    });
+  }
 
   formEl.addEventListener("submit", (e) => {
     e.preventDefault();
