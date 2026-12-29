@@ -10,6 +10,16 @@ Last updated: 2026-12-29
 - **Working tree:** clean after the recovery commit.
 - **Running process:** **current build**, restarted 2026-12-29 (ZenAgentic only; OpenCode untouched) on `http://127.0.0.1:3000`. The previous process (PID 22209, started 2023-03-29 by the device clock) was a stale build — see recovery notes below. A pre-restart DB backup copy is at `/tmp/opencode/zen-pre-restart/` (session-local; the live DB itself migrated in place).
 
+## Mobile-first UI pass (2026-12-29)
+
+- **Not visually verified:** no screenshots were available to the agent in this session and no browser/screenshot tooling exists in the environment (none installed, per instructions). All checks below are source-level assertions plus live HTTP serving checks — **no viewport rendering is claimed**.
+- **CSS (`public/styles.css`):** added the missing `.table-wrap` rule (horizontal scroll) and `.table` styling — Devices tables previously had no CSS and overflowed the page; at ≤820px forms (`.form-grid`), provider cards (`.provider-list`), and `.two-col` grids now stack to one column, primary form actions go full-width, fields get `min-width: 0` so grid items cannot clip/overflow, and long mono/URLs wrap.
+- **Model states:** Models view provider rows now show enabled / configured / connected / inference-ready as separate labelled values (from the same real status data; “not checked/not tested” when unknown), and model rows show an inference-ready chip from verified capabilities. Chat's detailed checklist is unchanged.
+- **Agents wording reconciled with the backend:** removed the false “Agent execution is not yet implemented / No agent can run commands…” notice and the Settings “About” equivalent. Control­led OpenCode task-tree execution is implemented (Projects); the Agents view now says exactly that, notes approvals, marks non-OpenCode runtimes as configuration-only in both the form hint and the per-agent Execution row (matching `executeTaskNode`, which rejects non-OpenCode runtimes).
+- **Advanced settings:** Settings' registry/routing section is folded into a collapsed `<details class="advanced">` (still fully functional when opened); several long explanatory hints (Models notice, provider/model registry hints, storage paragraph) were shortened without changing meaning.
+- **Verified:** typecheck, 73/73 tests (incl. new static checks in `test/frontend-routes.test.ts` for the table-wrap rule, ≤820px stacking, full-width primary actions, honest Agents text, separate model states, collapsed advanced section), build, `node --check public/app.js`, and live HTTP serving of the new CSS/JS from the running server (static files are disk-read; no backend change or restart needed).
+- **Not verified:** rendered layout/readability/tap targets at any actual viewport; visual regression of any kind. The supplied design-reference screenshots were not available to the agent.
+
 ## API integration recovery (2026-12-29)
 
 - **Symptom:** Android UI showed "Unknown API endpoint" on Agents, Calendar, Integrations, Settings, Devices; Coding Agent/Projects/Models/Memory/Inbox loaded.
@@ -23,7 +33,7 @@ Last updated: 2026-12-29
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **72 tests, 72 pass, 0 fail** (locally, Node 26; includes new `test/frontend-routes.test.ts` inventory test and the legacy-DB startup regression test)
+- `npm test` → **73 tests, 73 pass, 0 fail** (locally, Node 26; includes `test/frontend-routes.test.ts` inventory + mobile-layout/wording source checks and the legacy-DB startup regression test)
   - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
   - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.
   - Test discovery changed: `node --test dist/test` (worked only on Node 26) replaced by `scripts/run-tests.mjs`, which enumerates `dist/test/**/*.test.js` explicitly — the Node 22/24 failure mode seen in CI. Locally verified on Node 26 only; Node 22/24 and Windows CI re-runs remain unverified until pushed.

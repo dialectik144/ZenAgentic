@@ -2140,7 +2140,7 @@ function renderAgents() {
 
   viewRoot.innerHTML = `
     <div class="notice section">
-      <strong>Agent execution is not yet implemented.</strong> These agent definitions and permissions are stored for future orchestration only. No agent can run commands, edit files or call a model yet.
+      <strong>Agents run via controlled task trees in Projects.</strong> Execution uses the OpenCode runtime (the default); edits and shell commands still need one-time approval in Coding Agent. Other runtimes below are stored configuration only — task execution is not implemented for them.
     </div>
 
     <div class="card section">
@@ -2162,6 +2162,7 @@ function renderAgents() {
           <div class="field">
             <label for="agentRuntime">Execution runtime</label>
             <select id="agentRuntime">${runtimeOptions}</select>
+            <span class="hint">Only the OpenCode runtime (default) executes task trees today.</span>
           </div>
           <div class="field">
             <label for="agentProvider">Model provider / OpenCode provider</label>
@@ -2258,7 +2259,7 @@ function renderAgents() {
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
                   : `<span class="muted">none</span>`
               }</dd>
-              <dt>Execution</dt><dd class="muted">Controlled task orchestration can run this agent via OpenCode when its runtime is enabled</dd>
+              <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode" ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it" : "Via OpenCode task trees (Projects → Execute), with one-time approvals"}</dd>
             </dl>
             <div class="item-actions">
               <button type="button" class="btn sm" data-edit-agent="${esc(a.id)}">Edit</button>
@@ -2912,10 +2913,7 @@ function renderSettings() {
 
       <div class="card">
         <h3 class="card-title">Storage, export &amp; backup</h3>
-        <p class="muted small">
-          All workspace data is stored locally in a single SQLite database: <code>data/zenagentic.db</code>
-          (change the folder with <code>DATA_DIR</code>). It works on Termux and Windows 11 without any extra dependencies.
-        </p>
+        <p class="muted small">Local SQLite database: <code>data/zenagentic.db</code> (<code>DATA_DIR</code> to move it).</p>
         <dl class="kv">
           <dt>Conversations &amp; messages</dt><dd>Saved</dd>
           <dt>Projects &amp; tasks</dt><dd>Saved, with task history</dd>
@@ -2989,14 +2987,17 @@ function renderSettings() {
       </div>
     </div>
 
-    ${registrySectionHtml(state.registry)}
+    <details class="advanced">
+      <summary>Advanced registries &amp; routing</summary>
+      ${registrySectionHtml(state.registry)}
+    </details>
 
     <div class="card">
       <h3 class="card-title">About ZenAgentic</h3>
       <dl class="kv">
         <dt>Version</dt><dd>${esc(state.health?.version || "0.1.0")}</dd>
         <dt>Server</dt><dd>Local Node.js server on this device</dd>
-        <dt>AI execution</dt><dd>Chat, provider tests and single-session Coding Agent (OpenCode) are implemented; autonomous multi-agent orchestration and automatic verification execution are not yet implemented.</dd>
+        <dt>AI execution</dt><dd>Chat, provider tests, Coding Agent (OpenCode), controlled task-tree execution via OpenCode, and remote workers are implemented; automatic verification execution is not yet implemented.</dd>
       </dl>
     </div>
   `;
@@ -4916,7 +4917,7 @@ function modelManagementHtml(registry) {
         <h3 class="card-title">Provider registry (endpoints)</h3>
         <span class="pill">${providers.length} provider(s)</span>
       </div>
-      <p class="hint">Built-in providers come from .env and can be enabled/disabled here. Custom providers (OpenAI-compatible or Anthropic) persist in SQLite for Ollama, self-hosted or rented GPU endpoints. API keys stay server-side and are referenced by environment variable name only.</p>
+      <p class="hint">Built-ins come from .env (toggle only); custom providers persist here. Keys are env-var references only, never stored.</p>
       <div class="stack">
         ${providers
           .map((p) => {
@@ -4938,6 +4939,12 @@ function modelManagementHtml(registry) {
               <span>${p.isBuiltin ? "built-in (.env)" : "custom profile"}</span>
               <span>${p.available ? "configured credentials/local endpoint" : "missing API key"}</span>
               <span>${p.requiresApiKey ? `API key env: ${esc(p.apiKeyEnv || "not set")}` : "no API key required"}</span>
+            </span>
+            <span class="item-meta">
+              <span>enabled: ${p.enabled ? "yes" : "no"}</span>
+              <span>configured: ${p.available ? "yes" : "no"}</span>
+              <span>connected: ${st === null || st === undefined ? "not checked" : st.connected ? "yes" : "no"}</span>
+              <span>inference-ready: ${st === null || st === undefined ? "not tested" : st.inferenceReady ? "yes" : "no"}</span>
             </span>
             ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
           </div>`;
@@ -4966,7 +4973,7 @@ function modelManagementHtml(registry) {
         <h3 class="card-title">Model registry</h3>
         <span class="pill">${models.length} model(s)</span>
       </div>
-      <p class="hint">Each model profile is independently enabled/disabled. Unknown limits, capabilities, prices and measurements stay explicitly unknown. "Check connection" only reads the provider's model list and never runs inference or spends tokens.</p>
+      <p class="hint">Unknown limits/prices stay unknown. "Check connection" only lists the provider's models — no inference, no cost.</p>
       <div class="stack">
         ${
           models.length === 0
@@ -4981,6 +4988,7 @@ function modelManagementHtml(registry) {
                 <span class="item-title">${esc(m.label)}</span>
                 <div class="row">
                   <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
+                  <span class="chip ${m.verifiedCapabilities && m.verifiedCapabilities.chat ? "COMPLETED" : ""}">inference-ready: ${m.verifiedCapabilities && m.verifiedCapabilities.chat ? "verified" : "not tested"}</span>
                   <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
                   <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
                   <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
@@ -5066,7 +5074,7 @@ function renderModelsView() {
   const registry = state.registry || {};
   viewRoot.innerHTML = `
     <div class="notice info section">
-      <strong>Model management.</strong> Providers and model profiles persist in SQLite. Disabling a provider or model prevents new requests without deleting configuration. Connection checks only read the provider model list and never incur inference charges.
+      <strong>Model management.</strong> Disabling a provider or model blocks new requests (configuration is kept). Connection checks never spend tokens.
     </div>
     ${modelManagementHtml(registry)}
     <div class="card section">

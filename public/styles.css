@@ -683,6 +683,7 @@ input[type="number"],
 select,
 textarea {
   width: 100%;
+  min-width: 0;
   background: rgba(8, 9, 15, 0.72);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -719,6 +720,62 @@ textarea {
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 0.65rem;
   align-items: end;
+}
+
+.form-grid > * {
+  min-width: 0;
+}
+
+/* Tables (Devices view): scroll horizontally instead of overflowing the page. */
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+
+.table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.table th {
+  text-align: left;
+  color: var(--muted);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.table td {
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+/* Advanced settings folded out of the main flow (native <details>). */
+details.advanced {
+  margin-top: 1rem;
+}
+
+details.advanced > summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 0.85rem;
+  color: var(--muted);
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+details.advanced > summary:hover {
+  color: var(--text);
 }
 
 .form-actions {
@@ -1659,6 +1716,32 @@ textarea {
 
   .kv {
     grid-template-columns: 1fr;
+  }
+
+  /* Stack forms and card grids on narrow screens; main action full-width. */
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .two-col {
+    grid-template-columns: 1fr;
+  }
+
+  .provider-list {
+    grid-template-columns: 1fr;
+  }
+
+  .form-actions .btn.primary {
+    flex: 1 1 100%;
+  }
+
+  .card-head {
+    flex-wrap: wrap;
+  }
+
+  code,
+  .mono {
+    overflow-wrap: anywhere;
   }
 }
 

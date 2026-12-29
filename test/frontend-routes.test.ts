@@ -80,6 +80,47 @@ function extractFrontendCalls(): Array<{ method: string; path: string }> {
 // provider/routing tests; probing them here would add real network calls.
 const SKIP = new Set(["POST /api/providers/status", "POST /api/routing/select", "GET /api/routing/select"]);
 
+test("frontend-routes: mobile layout rules and honest agent/model wording (source checks, not visual)", () => {
+  // NOTE: no headless browser is available in this environment, so these are
+  // static source assertions — they guard the rules/text from regressing but
+  // do NOT prove rendered layout at any viewport.
+  const css = readFileSync("public/styles.css", "utf8");
+  const app = readFileSync("public/app.js", "utf8");
+
+  // Tables scroll inside their wrapper instead of overflowing the page.
+  assert.match(css, /\.table-wrap \{[^}]*overflow-x: auto/);
+  assert.match(css, /\.table \{[^}]*min-width: 560px/);
+  // Form fields can shrink below content size (no clipped fields in grids).
+  assert.match(css, /select,\ntextarea \{\n  width: 100%;\n  min-width: 0;/);
+  assert.match(css, /\.form-grid > \* \{\n  min-width: 0;/);
+
+  // Narrow-screen stacking lives in the <=820px block.
+  const mediaStart = css.indexOf("@media (max-width: 820px)");
+  assert.ok(mediaStart > 0);
+  const mediaBlock = css.slice(mediaStart, css.indexOf("@media (max-width: 480px)"));
+  assert.match(mediaBlock, /\.form-grid \{\n    grid-template-columns: 1fr;/);
+  assert.match(mediaBlock, /\.provider-list \{\n    grid-template-columns: 1fr;/);
+  assert.match(mediaBlock, /\.two-col \{\n    grid-template-columns: 1fr;/);
+  assert.match(mediaBlock, /\.form-actions \.btn\.primary/);
+
+  // Agents view must describe the implemented OpenCode task-tree execution,
+  // not claim agents cannot run at all.
+  assert.equal(app.includes("Agent execution is not yet implemented"), false);
+  assert.equal(app.includes("No agent can run commands"), false);
+  assert.match(app, /Agents run via controlled task trees in Projects/);
+  assert.match(app, /only the OpenCode runtime executes task trees/i);
+  assert.equal(app.includes("autonomous multi-agent orchestration and automatic verification execution are not yet implemented"), false);
+
+  // Model states are shown as separate dimensions, and advanced settings
+  // are folded into a collapsed section.
+  assert.match(app, /enabled: \$\{p\.enabled/);
+  assert.match(app, /configured: \$\{p\.available/);
+  assert.match(app, /connected:/);
+  assert.match(app, /inference-ready:/);
+  assert.match(app, /<details class="advanced">/);
+  assert.match(css, /details\.advanced/);
+});
+
 test("frontend-routes: every app.js API call reaches a backend handler", async () => {
   const calls = extractFrontendCalls();
   const unique = new Map<string, { method: string; path: string }>();
