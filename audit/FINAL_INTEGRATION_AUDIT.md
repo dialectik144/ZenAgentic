@@ -1,153 +1,163 @@
 # ZenAgentic — Final Integration Audit & Remediation Report
 
-**Audit date:** 2026-12-29  
-**Branch & HEAD:** `master` at `4dece410762613d0ee177aac9891e133b278f547` (`Add repository audit findings`), synced with `origin/master` (fast-forwarded cleanly from clean `b755567` at audit start; **0 commits ahead/behind**, local bounded fixes left unstaged and uncommitted per instructions).  
-**Historical audit preserved:** `audit/REPOSITORY_AUDIT_2026-12-30.md` (dated to `dd41522`) is preserved untouched as historical evidence.  
-**Latest CI state for current HEAD (`4dece41`):**
-- GitHub Actions run **`52604657349`** on `4dece41`: **FAILED (5/6 jobs passed)**. `ubuntu-latest` (Node 22, 24, 26) and `windows-latest` (Node 24, 26) passed; `windows-latest` × Node 22 failed 1/146 tests (`dist/test/model-management.test.js:417`, `TypeError: fetch failed` after 20.68 s — transient loopback/socket timeout flake).
-- Previous run **`52602764274`** on `dd41522`: **FAILED (5/6 jobs passed)** — `windows-latest` × Node 24 failed 1/146 on `test/store.test.ts:39` (`ConversationStore` ordering on equal millisecond timestamps; **fixed locally in this pass**).
-- Last all-green CI run was **`52599372480`** on **`d4fa5cf`** (6/6 pass) — it does **not** verify `3af2505`..`4dece41` or the new local unstaged fixes in this pass.
+**Reconciliation date:** 2026-12-29
+**Current HEAD assessed:** `master` at `f4e40ab5fdf6a117a95722277052fef4801ce063` (`Merge remote-tracking branch 'origin/master'`), synced with `origin/master`. This update reconciles the original audit (written against `4dece41`, fixes in `57f04fa`) with the later integration commits it predated: `96e562f` clarify-before-run, `9174e24` pre-run context receipt, `1dd91fd` receipt cost estimate, `210d15a` task read-only MCP tools, `e563bfd` task-level model review, `b5849fc` playbook-proposal verification, `57f04fa` bounded fixes. Live code and GitHub are authoritative; where this document disagrees with the original `4dece41` audit, this reconciliation governs.
+**Historical audits preserved untouched:** `audit/REPOSITORY_AUDIT_2026-12-30.md` (dated to `dd41522`) and the superseded conclusions of the first version of this file (summarised in §7 below).
 
-**Environment:** Ubuntu 24.04 Linux, Node `v22.23.5`, headless Chromium (`1440×900` desktop & `390×844` mobile) against a disposable instance (`http://127.0.0.1:3458`, fresh SQLite DB, no `.env` secrets, no OpenCode daemon running, cleaned up afterward). No paid calls, no credential edits, no running services restarted, nothing staged/committed/pushed.
+## Current Git & CI state (verified 2026-12-29)
+
+- Local tree was clean and 2 commits behind `origin/master`; fast-forwarded (`git merge --ff-only`) `9bed30c` → `f4e40ab`. No unrelated dirty changes existed before or after.
+- **GitHub Actions run [`52613313315`](https://github.com/dialectik144/ZenAgentic/actions/runs/52613313315) on `f4e40ab`: SUCCESS, 6/6 jobs** (`ubuntu-latest` × Node 22/24/26 and `windows-latest` × Node 22/24/26, all `completed success`). This is the green run for current HEAD and supersedes:
+  - run `52604657349` on `4dece41` — FAILED 5/6 (`windows-latest` × Node 22, `model-management.test.ts:417` `fetch failed`); and
+  - run `52602764274` on `dd41522` — FAILED 5/6 (`windows-latest` × Node 24, conversation ordering; fixed in `57f04fa`).
+  The root cause of the Node 22 `fetch failed` was not established; the green rerun on `f4e40ab` shows it does not recur at this HEAD. No stronger claim is made.
+- **What green CI does not verify:** physical Windows 11 execution, live browser/accessibility rendering, live Windows OpenCode discovery, or real Windows `.cmd`/`.bat` MCP stdio launch. CI runs the automated suite on hosted `windows-latest` runners only; none of the above was executed on a physical Windows machine by CI or in this pass.
+
+**This pass:** documentation reconciliation only — no application code edited, no credentials changed, no services restarted, no paid models called, nothing deployed. The four previously fixed issues (conversation ordering, playbook symlink containment, mobile composer wrapping, topbar pill overflow) were checked for regression in code/tests only (§4); they were not reopened or altered.
 
 ---
 
-## 1. End-to-End Workflow Integration Matrix (Displayed vs Enforced vs Verified)
+## 1. End-to-End Workflow Integration Matrix at `f4e40ab` (Displayed vs Enforced vs Verified)
 
 | Workflow Requirement | Displayed / Configured | Available & Enforced in Backend | Actually Verified | Honest Gap / Boundary |
 | --- | --- | --- | --- | --- |
-| **1. Pre-execution task contract** (goal, success condition, constraints, checks, permissions, privacy, cost limit) | Projects `New task` shows goal, details, `successCondition`, allowlisted `successChecks`, `localOnly`/`privacyRestricted`, playbook, project, agent (inline proposed `Coding model` & plain `Tools` scope), collapsed `Advanced` (workspace, budget, context). | Schema v6 persists contract; server validates fixed `test`/`typecheck`/`lint` allowlist, privacy gates, narrow-only tool/budget/context inheritance (`src/server.ts`, `src/orchestrator.ts`). | **VERIFIED** (fixture API `test/closed-loop.test.ts`, `test/task-flow.test.ts`; live UI rendering verified at `1440×900` & `390×844`). | `constraints` is not a dedicated field (lives in details/handoff); `workspace` is free-text instead of a workspace picker; no pre-run USD cost estimate shown before clicking `Run tree`. |
-| **2. Material clarification gate** (ask only when unresolved choice changes result; pause execution) | Only Playbook suggestion shows an `ambiguous` hint in the New task form (`src/playbooks.ts:176`), without blocking execution. | **Not implemented** as a general task-clarification subsystem or execution-pause gate (`rg -i "clarif"` returns zero hits in `src/` and `public/app.js`). | **VERIFIED ABSENT** (source inspection). | Intentional boundary / unbuilt feature — earlier prompt ideas about a general clarification gate are **not** present in `4dece41`. |
-| **3. Context receipt** (accurate description of context & tools task will receive) | Pre-run: Projects form shows agent's configured `Coding model` and plain `Tools` scope. Post-run: task `History` logs `context_selected` (memory titles, relevance/budget skips, playbook + toolbox count, denied tools, actual model). | `selectMemoriesForAgent` + `loadPlaybookContext` + `computeEffectiveToolPolicy` build the exact prompt/ruleset at execution time (`src/orchestrator.ts`, `src/playbooks.ts`). | **VERIFIED** (fixtures `test/memory-trust.test.ts`, `test/playbooks.test.ts`, `test/agent-profile-execution.test.ts`). | **No pre-execution context receipt** endpoint or UI preview exists; exact memory notes and toolbox files are only visible *after* execution starts in task `History`. |
-| **4. Honest cost estimates & enforced budget limits** | Usage/Cost shown on Overview (when >0), Models, Coding session, Settings; unknown costs explicitly labelled `"unknown"` / `"—"`. Spending limits live inside `Settings → Advanced`. | `BudgetTracker` (`src/budget.ts`) reserves estimated spend in-flight and blocks overspend (`402`), blocking unknown pricing whenever a spending limit is active. | **VERIFIED** (fixtures `test/model-management.test.ts`, `test/distributed.test.ts`). Live cloud spend **UNTESTED**. | Coding-session latency is not recorded (`latency_ms: null`); Chat cost is estimated only when `MODEL_PRICING` or model pricing is configured; spending limits remain buried in `Settings → Advanced`. |
-| **5. MCP tools** (unavailable by default; allowlisted at call time; consequential approvals) | Integrations & Settings → Advanced show MCP `executionStatus`, permission select (`none`/`allow`/`ask`/`deny`), and manual `Call tool` inputs. | `src/mcp.ts` (`shell: false`, bounded timeout, minimal `PATH` + `authEnv` only) enforces `enabled`, `installed`, `configured`, `permissions.effect === "allow"`, and discovered `tools/list` membership (`POST /api/integrations/:id/call`). | **VERIFIED** (fixture MCP server `test/mcp-integration.test.ts`). Live Windows `.cmd`/`.bat` launch **UNTESTED**. | **Two boundaries:** (a) Owner-initiated manual calls only — **not wired into Chat, Coding Agent, or Projects agent loops**; (b) `permissions.effect === "allow"` is server-wide (no per-tool allowlist or per-call approval gate for consequential MCP tools). |
-| **6. Verification truthfulness** (actual results; failed/skipped/missing/inconclusive never appears as success) | Coding Agent `Task review` shows changed-files snapshot, deterministic check exit codes/output, stale-snapshot warning, and optional evidence-backed model review. Projects cards show `Review — unverified` / `checks failed` / `Completed — verified`. | `src/review.ts` runs fixed `npm run test/typecheck/lint` (`shell: false`), `findAlteredTestFiles` blocks verification if test files changed; `PATCH → COMPLETED` returns `400` + `completion_blocked` audit event unless all stated checks passed. | **VERIFIED** (disposable real `npm run test` in `test/review.test.ts` + fixtures `test/closed-loop.test.ts`). | Tasks *without* stated `successChecks` still auto-complete as `not_stated` (not `verified`); `agent.verificationPolicyId`, automatic triggers (`on_code_change`/`always`), and `POST /api/verify` remain unimplemented. |
-| **7. Playbook proposals** (remain proposals until user approves) | Projects expanded task detail shows pending proposal rule, evidence, unified diff, and `Approve` / `Reject` / `Revise` controls. | `GET /api/tasks/:id/playbook-proposal` stores `pending` rows in `playbook_proposals`; file untouched until `POST .../approve` (verifies pre-save hash → `409` if stale, writes atomically, re-reads to verify). | **VERIFIED** (fixtures `test/playbook-proposals.test.ts`, `test/playbooks.test.ts`). Live UI with populated `PLAYBOOK_DIR` **UNTESTED**. | **Symlink escape defect in `src/playbooks.ts` `resolveInside()` fixed in this pass** (canonical `realpathSync` + regression tests). `PLAYBOOK_DIR` still requires server restart; proposals are excluded from JSON export/import. |
+| **1. Pre-execution task contract** (goal, success condition, checks, permissions, privacy, cost limit) | Projects `New task` shows goal, details, `successCondition`, allowlisted `successChecks`, `localOnly`/`privacyRestricted`, playbook, project, agent (inline proposed `Coding model` & plain `Tools` scope), collapsed `Advanced` (workspace, budget, context); task-selected MCP tools can be added there (`public/app.js`). | Schema v6 persists contract; server validates fixed `test`/`typecheck`/`lint` allowlist, privacy gates, narrow-only tool/budget/context inheritance (`src/server.ts`, `src/orchestrator.ts`). | **VERIFIED** (fixtures `test/closed-loop.test.ts`, `test/task-flow.test.ts`; full suite green in CI run `52613313315`). | `constraints` is not a dedicated field (lives in details/handoff and in the clarification contract summary); `workspace` is free-text instead of a workspace picker. A USD estimate is shown in the task-detail receipt before execution (§row 3/4), not inside the `New task` form itself. |
+| **2. Material clarification gate** (ask only when unresolved choice changes result; pause execution) | Expanded task detail shows a “Clarify before run” card (proposed contract, question, corrected-success input, answer field, Approve contract button); pending tasks show “Clarify the proposed contract in History before running” as Next step (`public/app.js:2301,2633`). | **Implemented since `96e562f`** (the original audit's “verified absent” is superseded). Deterministic rule only (`assessTaskClarification`, `src/server.ts:2452`): a *root* task is flagged `proposed` only when title ≤2 words, description empty, and no success condition/checks stated; delegates inherit and are never flagged. `POST /api/tasks/:id/execute` returns 400 `needsClarification` and records `clarification_requested` before any session starts (`src/server.ts:6288`); PATCH with `clarificationAnswer` approves and records a distinct `clarification_approved` event with the final contract (`src/server.ts:6667`). Direct Coding sessions and Chat are not gated. | **VERIFIED** (fixtures `test/clarification.test.ts`: 0 sessions while pending, proposed/requested/approved events distinct, delegates exempt, clear shapes unaffected). Rendered UI **not** re-verified in a browser in this pass. | Deliberately narrow heuristic: ambiguous tasks outside that exact shape are not flagged. There is no general conversational clarification subsystem. |
+| **3. Context receipt** (accurate description of context & tools task will receive) | Collapsed receipt block in expanded task detail (one-line summary, expandable lists); also previews selected MCP calls as “not executed in preview” (`public/app.js:2653`, `src/server.ts:2921`). | **Implemented since `9174e24`** (original “no receipt” is superseded). `GET /api/tasks/:id` detail includes `contextReceipt` (`src/server.ts:2791,2970`), computed with the same selectors execution uses (`agentChainForTask`, `computeEffectiveToolPolicy`, `selectMemoriesForAgent`, `loadPlaybookContext`): configured model provider/model + mode explicitly labelled “live availability and exact model checked at run”, playbook title + preview-resolved toolbox file names (no contents), preview-selected memory titles/visibility/reasons + skipped counts (no note contents), resolved workspace, denied tools + effective policy, privacy flags + effective memory access, cost caps/ceiling, and selected MCP server/tool names. | **VERIFIED** (fixtures `test/context-receipt.test.ts`: receipt preview equals what the executed prompt/session received; excluded memories absent; no contents/secrets returned). Rendered UI not browser-verified in this pass. | Preview-selected ≠ guaranteed: memory/playbook are re-selected/re-read at run and the exact OpenCode model is resolved live; the receipt labels this per field rather than claiming availability. Receipt is detail-only (list/create responses unchanged), not on the `New task` form. |
+| **4. Honest cost estimates & enforced budget limits** | Receipt shows guarded estimate + ceilings (below); task detail labels post-run cost `reported by OpenCode` vs `unknown (none recorded)` (`recordedCostState`, `src/server.ts:2692`); Usage/Models/Coding/Settings surfaces label unknown costs `unknown`/`—`. | **Estimate implemented since `1dd91fd`** (original “no pre-run estimate” is superseded for the receipt). Receipt estimate uses the same reservation estimator execution uses, only when the *configured* model resolves usable pricing (registry profile → `MODEL_PRICING` → unavailable); unknown pricing ⇒ `usd: null`, “unknown — no estimate inferred”, nothing guessed (`src/server.ts:2861`). Enforcement unchanged: `checkBudgetOrThrow` (`src/budget.ts`) reserves in-flight spend and blocks (402 semantics) when recorded+pending+estimate would exceed an active limit or pricing is unknown under an active limit; over-ceiling receipt estimates are flagged and execution is blocked at the reservation boundary before any session is created (`src/server.ts:3611`). No approval-override flow exists — block is the policy. | **VERIFIED** (fixtures `test/context-receipt.test.ts`: unknown ⇒ null; known low ⇒ positive under-ceiling estimate + reported actuals; known high ⇒ over-ceiling, 0 sessions, spending-limit failure; `test/model-management.test.ts` budget/reservation tests; CI green). Live cloud spend **UNTESTED**. | Receipt estimate is for the *configured* model; the live-resolved model at run (incl. free/default fallback) is authoritative and recorded afterwards. Direct Coding sessions have only global caps (no per-session ceiling field — reported gap, not presented as enforced); Chat computes a reservation server-side but does not surface it pre-send. Coding-session latency is not recorded (§2). |
+| **5. MCP tools** (unavailable by default; allowlisted at call time; consequential approvals) | Integrations manual `Call tool` controls; Projects form can select up to 5 task MCP calls `{integrationId, tool, arguments}` with JSON-arguments input and hint text (`public/app.js:2466`); receipt previews the selection without calling. | Two paths. (a) **Manual owner-initiated** `POST /api/integrations/:id/call` (unchanged): enabled/installed/configured + `permissions.effect === "allow"` + discovered-tool membership, bounded timeout, env-by-name only (`src/server.ts:5409`). (b) **Task-selected read-only (since `210d15a`)**: creation/PATCH validates MCP kind + discovered membership, ≤5 selections, arguments <4000 JSON chars (`parseMcpToolCallsField`, `src/server.ts:2405`); at execution `fetchSelectedMcpContext` re-checks every gate and calls only via `callReadOnlyMcpTool`, which requires the server's own fresh `annotations.readOnlyHint === true` in the same session — write-capable/undeclared tools are never called (`mcp_tool_skipped`) (`src/mcp.ts:271`, `src/server.ts:3321`). Results capped at 6000 chars, injected as labelled data-only prompt section; history events carry names/counts/errors only — never arguments, results dumps, or credentials. Not wired into Chat or direct Coding Agent loops. | **VERIFIED** (fixtures `test/mcp-integration.test.ts`, `test/mcp-tasks.test.ts`: preview made zero calls; read-only result reached prompt; write tool never called; default-off task made no calls; unknown tool/server rejected). Live Windows `.cmd`/`.bat` launch **UNTESTED** (CI Windows jobs exercise the pure spawn plan/unit tests, not a physical Windows MCP launch). | Manual path still uses server-wide `allow` (no per-tool allowlist/per-call approval for consequential tools) — see P2-1. Servers that do not declare `readOnlyHint` are simply ineligible for task calls (fail-closed). |
+| **6. Verification truthfulness** (actual results; failed/skipped/missing/inconclusive never appears as success) | Coding Agent `Task review` (changed-files snapshot, deterministic exit codes/output, stale warning, optional model review); Projects cards show `Review — unverified` / `checks failed` / `Completed — verified`; task detail exposes `execution.modelReview` + “Request reviewer” (`public/app.js`). | Deterministic gate unchanged: fixed `npm run test/typecheck/lint` (`shell: false`), altered-test detection blocks `verified`, PATCH→COMPLETED 400 + `completion_blocked` unless every stated check has a recorded pass (`src/server.ts:6576`). **Task model review added since `e563bfd`** (original “`verificationPolicyId` ignored” is superseded): `resolveReviewer` honours an agent-assigned policy strictly (missing/disabled/reviewer-less ⇒ unavailable, no silent fallback); `POST /api/tasks/:id/model-review` includes the task contract in the reviewer prompt (`src/server.ts:8528`); when the agent has an *enabled* assigned policy, execution parks in REVIEW and PATCH→COMPLETED additionally requires a complete, zero-issue verdict from that exact policy — missing/invalid/failed/with-issues ⇒ 400 `completion_blocked`, task stays unverified (`src/server.ts:6601`). Reviewer is chat-only (cannot edit files) and never overrides deterministic checks. Agents without an assigned enabled policy are unaffected (optional by default). | **VERIFIED** (fixtures `test/review.test.ts`, `test/task-review.test.ts`: pass→complete; issues/inconclusive→blocked; checks-not-run→409; no-policy agent completes on checks alone; contract in reviewer prompt; CI green). | Still planned, not implemented: automatic triggers (`on_code_change`/`always` — the `trigger` field is stored but does not auto-run reviews; review remains user-requested) and `POST /api/verify` (no such endpoint in `src/`). Tasks with no stated checks and no assigned enabled policy still complete as `not_stated`, explicitly not `verified`. |
+| **7. Playbook proposals** (remain proposals until user approves) | Expanded task detail shows rule, evidence, rationale, diff with Approve/Reject/Revise (“not saved unless you approve”); re-verified end-to-end in `b5849fc` with no code change. | `GET /api/tasks/:id/playbook-proposal` creates `pending` rows in `playbook_proposals` from recorded facts only (session-altered test files, stated checks recorded *failed*, `completion_blocked`, `user_corrected`); merely unverified/not-run yields no candidate; guidance already in playbook text ⇒ no proposal (`analyzePlaybookGap`, `src/playbooks.ts:288`). File byte-identical until approve; approve re-checks hash (stale ⇒ 409), writes atomically, re-reads/verifies line+changelog before `approved` (`save_failed` otherwise); reject persists, changes nothing; revise (pending only, line must start `-`) regenerates diff. Nothing auto-applied during execution. | **VERIFIED** (fixtures `test/playbook-proposals.test.ts`, `test/playbooks.test.ts`; targeted rerun this pass, §5). Live UI with the user's populated private `PLAYBOOK_DIR` **UNTESTED** in this pass (fixtures use temp dirs; private playbook untouched). | Textual heuristics, not semantic judgement; only first failed check generates a check-guidance candidate; one latest proposal per task; reviewer verdicts enter evidence only indirectly via `completion_blocked`; requires selected playbook in a configured library (`PLAYBOOK_DIR` read at startup); proposals excluded from JSON export/import. Symlink containment fixed in `57f04fa` (§4). |
 
 ---
 
-## 2. Workload-Aware Model & Subagent Selection Audit
+## 2. Workload-Aware Model & Subagent Selection Audit (rechecked at `f4e40ab`)
 
-### What Exists Today (`VERIFIED` in `src/routing.ts`, `src/store.ts`, `src/orchestrator.ts`)
-- **Registries:** Providers (`provider_configs`), Models (`models`: declared `capabilities`, `verifiedCapabilities.chat`, nullable `contextLimit`/`outputLimit`/`supportsTools`/`supportsStructuredOutput`/`supportsImageInput`, optional USD pricing, `runtimeId`, `locationClass`), Agents (`agents`: role, purpose, instructions, model override/registry pin, tool/memory/budget/concurrency caps), and Routing Rules (`routing_rules`: seeded `planning`, `coding`, `research`, `review` with `manual`, `low_cost`, `low_latency`, `local_only`, `privacy_restricted` strategies).
-- **Evidence aggregation (`GET /api/routing/evidence`, `GET /api/routing/recommendations`):** Aggregates real deterministic check pass rates from executed coding tasks (by provider + model + role/taskType) alongside reported OpenCode cost and global chat/review latency, keeping missing/estimated data strictly separate. Recommendations are advisory (`requiresReview: true`, `appliesAutomatically: false`, requiring `≥3` measured outcomes).
+### What Exists Today (VERIFIED in `src/routing.ts`, `src/store.ts`, `src/orchestrator.ts`, `src/server.ts`)
+
+- **Registries:** Providers (`provider_configs`), Models (`models`: declared `capabilities`, `verifiedCapabilities.chat`, nullable `contextLimit`/`outputLimit`/`supportsTools`/`supportsStructuredOutput`/`supportsImageInput`, optional USD pricing, `runtimeId`, `locationClass`), Agents (`agents`: role, purpose, instructions, model override/registry pin, tool/memory/budget/concurrency caps), and Routing Rules (`routing_rules`: seeded `planning`, `coding`, `research`, `review` with `manual`, `low_cost`, `low_latency`, `local_only`, `privacy_restricted` strategies). No prices, capability rankings, benchmarks, or savings were fabricated for this audit; none are asserted here.
+- **Evidence aggregation (`GET /api/routing/evidence`, `GET /api/routing/recommendations`):** Aggregates real deterministic check pass rates from executed coding tasks (by provider + model + role/taskType) alongside reported OpenCode cost and global chat/review latency, keeping missing/estimated data strictly separate. Recommendations are advisory (`requiresReview: true`, `appliesAutomatically: false`, requiring `≥3` measured outcomes; `src/server.ts:5203`). The endpoint explicitly lists coding-session latency as unavailable: “Coding-session latency is not recorded (`latency_ms` is null for opencode-coding-agent usage)” (`src/server.ts:5195`) — so latency-based ranking for coding tasks rests on chat/review usage only, and says so.
 - **Delegation (`POST /api/tasks/:id/delegate`, `POST /api/tasks/:id/execute`):** Explicit, user-created parent→child task trees (`maxDelegationDepth` default `2`), sequential within a tree, bounded by `maxParallelSessions` (default `1`) and per-agent `maxConcurrency`.
 
 ### Can ZenAgentic Recommend a Workload-Aware Model + Subagent Configuration Today?
-- **Model selection:** **Partially (advisory/API only).** `src/routing.ts` can rank eligible models by declared capabilities, privacy, budget, cost, latency, and opt-in recorded check evidence (`useEvidence: true`). **Limitation:** Zero everyday UI workflows (Chat, Coding Agent, Projects) dispatch via `routing_rules` or surface recommendations at task-creation time; coding-session latency is never recorded (`latency_ms: null`); and tool/structured/image capabilities are declared-only (never probed).
-- **Subagent / delegation selection:** **No — manual only.** There is no coordinator or heuristic that recommends whether a task needs 1 model vs planner/worker/reviewer delegation, nor any recorded coordination-overhead metric (extra handoff tokens, multi-session latency, approval round-trips).
+
+- **Model selection:** **Partially (advisory/API + Settings preview only — unchanged from the original audit).** `src/routing.ts` can rank eligible models by declared capabilities, privacy, budget, cost, latency, and opt-in recorded check evidence (`useEvidence: true`). The Settings routing preview surfaces the recommendation line and the opt-in evidence checkbox (`public/app.js:5434`), but no everyday workflow (Chat, Coding Agent, Projects task creation) dispatches via `routing_rules` or surfaces recommendations at task-creation time, and recommendations never apply automatically. Coding-session latency remains unrecorded; tool/structured/image capabilities remain declared-only (never probed).
+- **Subagent / delegation selection:** **No — manual only (unchanged).** There is no coordinator or heuristic that recommends whether a task needs 1 model vs planner/worker/reviewer delegation, nor any recorded coordination-overhead metric (extra handoff tokens, multi-session latency, approval round-trips). No such metric exists in the stored records rechecked here, so none is estimated.
 
 ### Honest Assessment: Single Model vs Planner/Worker/Reviewer Delegation
+
 - **One model / single session is enough when:** the task is bounded to a single repo/module, has clear acceptance criteria or deterministic checks (`test`/`typecheck`/`lint`), fits comfortably inside one context window, and requires the same permission envelope throughout. Adding a separate planner or reviewer session here multiplies token spend, wall-clock latency, and human approval interruptions without improving reliability.
-- **Planner → Worker → Reviewer delegation justifies its overhead only when:** (1) permission separation matters (read-only Planner/Reviewer vs edit/shell-enabled Worker), (2) a large multi-step change benefits from freezing a human-reviewed plan before edits begin, or (3) high-risk changes warrant an independent reviewer model with different failure modes after deterministic checks pass.
+- **Planner → Worker → Reviewer delegation justifies its overhead only when:** (1) permission separation matters (read-only Planner/Reviewer vs edit/shell-enabled Worker), (2) a large multi-step change benefits from freezing a human-reviewed plan before edits begin, or (3) high-risk changes warrant an independent reviewer model with different failure modes after deterministic checks pass. (The opt-in assigned-policy reviewer gate in §1 row 6 now enforces case (3) when configured; it does not choose the configuration automatically.)
 
 ### Smallest Evidence-First Next Step (No Fabricated Rankings or Hardcoded Splits)
-1. **Record coding-session duration (`latency_ms`)** on `usage_events` when OpenCode sessions complete (reusing existing `usage_events.latency_ms` column — currently `null` for coding sessions).
+
+1. **Record coding-session duration (`latency_ms`)** on `usage_events` when OpenCode sessions complete (reusing the existing column — currently `null` for coding sessions).
 2. **Surface existing `GET /api/routing/recommendations?taskType=...&projectId=...`** as a subtle, opt-in advisory hint next to the agent/model selector in Projects/Chat **only when `≥3` measured outcomes exist**, always keeping the user's explicit choice and budget authoritative.
 3. **Do not add automatic subagent spawning** until single-session vs delegated outcomes (pass rate, total tokens, total cost, wall-clock time) are recorded and comparable across real workloads.
 
 ---
 
-## 3. Prioritised Findings
+## 3. Prioritised Findings at `f4e40ab`
 
-Classifications: **Verified defect**, **Unverified concern**, or **Design suggestion**.
+Classifications are kept distinct: **Verified defect** (reproduced/confirmed in current code or CI), **Unverified concern** (plausible but not exercised in the target environment), **Design suggestion** (boundary or improvement, not a defect). Items superseded since `4dece41` are listed as resolved with their commit, not reopened.
+
+### Resolved since the original audit (verified in current code; not reopened)
+
+- **Clarification gate absent → implemented** (`96e562f`): narrow deterministic clarify-before-run gate; original “verified absent” superseded (§1 row 2).
+- **No pre-execution context receipt → implemented** (`9174e24`): detail-only `contextReceipt` reusing execution selectors (§1 row 3).
+- **No pre-run cost estimate → implemented in receipt** (`1dd91fd`): guarded, unknown stays `null`, over-ceiling flagged and blocked at reservation (§1 row 4).
+- **MCP not wired into agent loops → task read-only path implemented** (`210d15a`): user-selected, server-side, `readOnlyHint`-gated task calls (§1 row 5). Manual path and Chat/Coding wiring remain as P2-1 below.
+- **`agent.verificationPolicyId` ignored for tasks → honoured opt-in** (`e563bfd`): assigned enabled policy parks tasks in REVIEW and gates completion on an exact-policy zero-issue verdict (§1 row 6).
+- **Playbook-proposal flow re-verified, no code change** (`b5849fc`): proposal-only properties confirmed in code + tests (§1 row 7).
+- **CI red on `4dece41`/`dd41522` → green at `f4e40ab`** (run `52613313315`, 6/6). Historical failures preserved in §7.
 
 ### P1 — High Priority
 
-1. **[FIXED IN THIS PASS] Playbook & toolbox symlink containment bypass**
-   - **Classification:** Verified defect (boundary defect, originally `REPOSITORY_AUDIT_2026-12-30.md` P1)
-   - **Evidence:** `src/playbooks.ts:110-114` `resolveInside()` previously checked only lexical `path.resolve()` while `statSync()`/`readFileSync()` followed symlinks.
-   - **User impact:** A symlink inside `PLAYBOOK_DIR` or a workspace toolbox reference could read a file outside the configured directory into task context.
-   - **Confidence:** `VERIFIED`
-   - **Remediation applied:** `resolveInside()` now canonicalises both root and target via `realpathSync()` and enforces canonical prefix containment; regression test added in `test/playbooks.test.ts` covering both playbook and toolbox symlink escapes (pass).
-
-2. **[FIXED IN THIS PASS] Non-deterministic conversation ordering on equal-millisecond timestamps (Windows CI P1)**
-   - **Classification:** Verified defect (confirmed in `src/store.ts:1358`; failed `windows-latest × Node 24` in CI run `52602764274` on `dd41522`)
-   - **Evidence:** `listConversations()` ordered by `updated_at DESC, created_at DESC` with no `rowid DESC` tie-breaker.
-   - **User impact:** Rapidly created conversations could appear out of order and flake CI on Windows.
-   - **Confidence:** `VERIFIED`
-   - **Remediation applied:** Added `c.rowid DESC` tie-breaker in `src/store.ts:1358` and deterministic tied-timestamp regression test in `test/store.test.ts` (pass).
-
-3. **Latest CI run (`52604657349` on `4dece41`) failed on `windows-latest × Node 22` (`model-management.test.ts:417`)**
-   - **Classification:** Verified defect / Unverified concern (transient Windows socket/timing flake; not reproduced on Linux)
-   - **Evidence:** `gh run view 52604657349 --log-failed`: `not ok 76 - API: unified model management...`, `duration_ms: 20683.5572`, `TypeError: fetch failed` (5/6 other jobs passed, including Windows Node 24 and 26).
-   - **User impact:** CI on `master` is red for `4dece41`.
-   - **Confidence:** `VERIFIED` (failure observed) / `INFERRED` (transient Windows loopback timeout)
-   - **Recommendation:** Re-run CI after pushing the local fixes and inspect `test/model-management.test.ts:417` if the Windows Node 22 `fetch failed` recurs.
+No open P1 verified defect was found at `f4e40ab` in this reconciliation. The original P1s (playbook symlink containment, conversation ordering, red CI) are resolved (§4, §7); no regression was found in code or targeted tests.
 
 ### P2 — Medium Priority
 
-4. **[FIXED IN THIS PASS] Mobile Chat composer squeezed textarea to ~125px & mobile topbar pill hard-clipped**
-   - **Classification:** Verified defect (`REPOSITORY_AUDIT_2026-12-30.md` P2 & `UX_MASTER_AUDIT.md` M2/O1)
-   - **Evidence:** Live `390×844` inspection before fix showed `#input` squeezed to `~125px` beside `Attach image` + `Send`, and `#globalProviderBadge` hard-clipped to `"Local Qwen · Disc"`.
-   - **User impact:** Cramped phone typing on the primary Chat workspace and broken pill truncation on every phone screen.
+1. **Manual MCP calls still use server-wide `allow`; no per-tool allowlist or consequential-call approval on that path**
+   - **Classification:** Verified boundary (partially mitigated) / Design suggestion
+   - **Evidence:** `POST /api/integrations/:id/call` requires only `permissions.effect === "allow"` + discovered membership (`src/server.ts:5409`); any discovered tool, including write-capable ones, is callable owner-initiated. The new task path (`210d15a`) mitigates the *agent-loop* risk (read-only-only, never calls undeclared/write tools), but does not change the manual endpoint, and MCP remains unwired into Chat/direct Coding Agent.
+   - **User impact:** Granting `allow` on an MCP integration permits every discovered tool via manual calls without per-tool or consequential-action approval.
+   - **Confidence:** `VERIFIED` (source inspection)
+   - **Recommendation:** Before wiring MCP more broadly, add per-tool `allow`/`ask`/`deny` overrides (reusing `toolPermissions` semantics) and untrusted-output framing on the manual path too. (Consequential permission-model design — do not change silently.)
+
+2. **Routing rules, evidence recommendations, and direct Coding Agent remain disconnected from everyday UI runs**
+   - **Classification:** Verified integration boundary / Design suggestion
+   - **Evidence:** Recommendations surface only in the Settings routing preview (`public/app.js:5434`, `appliesAutomatically: false`); Chat/Projects creation does not consume them; `POST /api/coding/sessions` uses OpenCode's live list only. Coding-session `latency_ms` is still `null` (`src/server.ts:5195`).
+   - **User impact:** Configured routing rules and measured evidence do not affect ordinary runs; no workload-aware model/subagent recommendation is offered where work is created (§2).
    - **Confidence:** `VERIFIED`
-   - **Remediation applied:** Updated `@media (max-width: 820px)` in `public/styles.css` so `.composer` wraps with full-width `#input` (`order: -1; flex: 1 1 100%`) above a compact `Attach image` + `#chatImageChip` + `Send` row, and wrapped `#globalProviderBadge` text in `<span class="pill-text">` (`public/app.js:412`) with `text-overflow: ellipsis`. **Verified live in Chromium at `390×844` and `1440×900`:** mobile `#input` is now `333px` wide, pill truncates cleanly to `"Local Qwen · ..."`, desktop composer stays a single row (`945.6px` textarea), zero horizontal overflow.
+   - **Recommendation:** Record coding `latency_ms` first, then expose opt-in advisory recommendations at task-creation time; keep Coding Agent's direct-OpenCode scope labelled until unified.
 
-5. **MCP tools are manual-call-only and use server-wide `allow` rather than per-tool allowlist/approval**
-   - **Classification:** Verified defect (relative to end-to-end integration goal) / Architectural boundary
-   - **Evidence:** `src/server.ts` (`POST /api/integrations/:id/call`), `src/mcp.ts`, `CONTINUATION.md:82`.
-   - **User impact:** Enabling/testing an MCP server has zero effect on Chat, Coding Agent, or Projects agents; granting `allow` on an MCP integration permits every discovered tool on that server without per-tool or consequential-action approval.
+3. **Settings → Advanced still duplicates the registries and buries spending limits (source-confirmed; pixel measurement historical)**
+   - **Classification:** Design suggestion (current rendering **unverified** in this pass)
+   - **Evidence:** At `f4e40ab`, Settings still renders the full registry section inside `<details>` “Advanced registries & routing” (`public/app.js:4307`), with `Execution and budget limits` inside that registry section (`public/app.js:4438`). The original audit measured `22,025px` at `390×844` against `4dece41` in Chromium; that measurement is **historical dated evidence (§7)**, not re-measured here — no live browser was used in this reconciliation.
+   - **User impact:** High cognitive load; spending limits remain inside Advanced instead of beside Usage & Cost.
+   - **Confidence:** `VERIFIED` (structure present in current source) / `UNVERIFIED` (current rendered size)
+   - **Recommendation:** Remove the duplicated registries from Settings (link to Models/Integrations instead) and promote `Execution and budget limits` beside `Usage & estimated cost`; re-measure in a browser before claiming the improvement.
+
+### P3 — Low Priority / Carried Boundaries
+
+4. **Clarification and receipt are intentionally narrow**
+   - **Classification:** Design boundary / Unverified concern
+   - **Evidence:** Clarification flags only the exact shape in `assessTaskClarification` (`src/server.ts:2452`); receipt is computed at view time and re-selected at run (`src/server.ts:2908`).
+   - **Confidence:** `VERIFIED` (code) / `UNVERIFIED` (whether the narrow shapes catch the ambiguity users actually hit — no field data examined)
+   - **Recommendation:** Treat widening the heuristic as a measured product decision, not an audit fix; keep the deterministic (no-model-call) property.
+
+5. **Verification automation remains planned**
+   - **Classification:** Design suggestion (planned feature, not a defect)
+   - **Evidence:** `trigger` (`on_request|on_code_change|always`) is stored/validated but no code path auto-runs a review on it; no `POST /api/verify` endpoint exists in `src/`; task review is user-requested (`POST /api/tasks/:id/model-review`) and enforced only when an enabled policy is assigned (§1 row 6). ARCHITECTURE.md milestone 4 records the same status.
    - **Confidence:** `VERIFIED`
-   - **Recommendation:** Before wiring MCP into any agent loop, add per-tool `allow`/`ask`/`deny` overrides (reusing `toolPermissions` semantics) and untrusted-output framing. (Consequential permission-model design — do not change silently.)
 
-6. **Routing rules, evidence recommendations, and direct Coding Agent remain disconnected**
-   - **Classification:** Design suggestion / Verified integration boundary
-   - **Evidence:** `public/app.js` never sends `routeTaskType` from Chat/Projects; `POST /api/coding/sessions` reads OpenCode's live list only and ignores ZenAgentic `models.enabled`, Agent Profiles, and Memory.
-   - **User impact:** Configured routing rules and evidence recommendations do not affect everyday UI runs; Coding Agent behaves separately from Projects/Agents/Models.
-   - **Confidence:** `VERIFIED`
-   - **Recommendation:** Record `latency_ms` on coding usage events first, then expose opt-in advisory recommendations in Projects/Chat; keep Coding Agent's direct-OpenCode scope clearly labelled until unified.
-
-7. **Settings → Advanced duplicates 4 full registries (`22,025px` mobile) and buries Spending Limits**
-   - **Classification:** Design suggestion
-   - **Evidence:** Live browser measurement at `390×844` (`UX_MASTER_AUDIT.md` M5): Settings Advanced duplicates Providers, Models, Runtimes, and Integrations.
-   - **User impact:** High cognitive load; spending limits are hidden inside Advanced instead of beside Usage & Cost.
-   - **Confidence:** `VERIFIED`
-   - **Recommendation:** Remove the 4 duplicated registries from Settings (link to Models/Integrations instead) and promote `Execution and budget limits` beside `Usage & estimated cost`.
-
-### P3 — Low Priority / Fixed Historical Findings
-
-8. **Clarification gate & pre-execution context receipt are not implemented**
-   - **Classification:** Intentional product boundary / Design suggestion
-   - **Evidence:** Verified absent in `src/` and `public/app.js`; only playbook ambiguity hints and post-execution `context_selected` task history exist.
-   - **Confidence:** `VERIFIED`
-   - **Recommendation:** Add a read-only pre-execution context preview (`GET /api/tasks/:id/context-preview` reusing `selectMemoriesForAgent` + `loadPlaybookContext` + `computeEffectiveToolPolicy`) before adding any new clarification workflow.
-
-9. **Older findings confirmed FIXED (not reopened)**
-   - **Overview OpenCode false `Ready` (`UX_MASTER_AUDIT.md` M1):** Fixed in `3af2505`; **verified live in Chromium (`1440×900`)** on `http://127.0.0.1:3458` — now displays `Enabled — not checked` with `"Run Test in Integrations to check the live OpenCode service before starting a coding task."`
-   - **Windows CRLF `frontend-routes` failure:** Fixed in `d4fa5cf` (confirmed passing on Windows Node 22/24/26 in CI runs `52599372480`, `52602764274`, `52604657349`).
-   - **Phase-1 UX defects (Settings `<details>` collapse, Relationship Map `Open Tools` + missing nodes, raw JSON on primary surfaces, Devices input/pill styling, favicon 404):** All confirmed fixed in `b2f664b`.
+6. **Older findings confirmed still fixed (not reopened)**
+   - **Overview OpenCode false `Ready` (M1):** fixed in `3af2505`; original audit verified live in Chromium at `1440×900` (historical, §7). Code unchanged in `4dece41..f4e40ab` diff for that logic.
+   - **Windows CRLF `frontend-routes` failure:** fixed in `d4fa5cf`; Windows jobs green in CI runs `52599372480`, `52604657349` (except the unrelated Node 22 flake), and `52613313315`.
+   - **Phase-1 UX defects:** fixed in `b2f664b` (historical).
 
 ---
 
-## 4. Changes Made in This Pass (Unstaged, Uncommitted)
+## 4. The Four Previously Fixed Issues — Regression Check at `f4e40ab` (no code altered)
 
-1. `src/store.ts`: Added `c.rowid DESC` tie-breaker to `listConversations()` (`ORDER BY c.updated_at DESC, c.created_at DESC, c.rowid DESC`).
-2. `test/store.test.ts`: Added regression test `"listConversations orders deterministically when updated_at and created_at tie"`.
-3. `src/playbooks.ts`: Hardened `resolveInside()` with `realpathSync()` canonical containment on both base and target paths so symlinks cannot escape `PLAYBOOK_DIR` or `workspaceDir`.
-4. `test/playbooks.test.ts`: Added regression test `"playbooks: symlinks escaping playbookDir or workspaceDir are rejected"` (gracefully skips only if host denies `symlinkSync`).
-5. `public/styles.css` & `public/app.js`: Wrapped mobile `.composer` (`≤820px`) so `#input` gets full width on row 1 above `Attach image` + `#chatImageChip` + `Send`, and wrapped `#globalProviderBadge` label in `<span class="pill-text">` with `text-overflow: ellipsis`.
-6. `CONTINUATION.md`: Reconciled the stale `Verified current state` header against live `4dece41` / CI run `52604657349` and recorded this audit + bounded fixes.
+Per instructions these were not redone. Current code/tests were inspected and the relevant targeted tests rerun (§5); no regression was found. Visual rendering was **not** re-verified in a browser in this pass — the Chromium evidence in §7 remains the dated record for `57f04fa` as originally committed.
 
----
-
-## 5. Exact Check Commands & Actual Results
-
-1. `npm run typecheck` → exit `0`
-2. `node --check public/app.js` → exit `0`
-3. `npm run build` → exit `0`
-4. `node --test dist/test/store.test.js dist/test/playbooks.test.js dist/test/playbook-proposals.test.js dist/test/chat-workspace.test.js dist/test/frontend-routes.test.js dist/test/ux-audit-phase1.test.js` → **27/27 pass, 0 fail, 0 skipped** (includes both new regression tests).
-5. Live headless Chromium verification on disposable `http://127.0.0.1:3458` (`1440×900` & `390×844`):
-   - Overview `CODING RUNTIME (OPENCODE)`: `Enabled — not checked` — **PASS**.
-   - Mobile topbar pill (`390×844`): `.pill-text` `99.41px` truncating cleanly as `"Local Qwen · ..."`, no overlap/overflow — **PASS**.
-   - Mobile Chat composer (`390×844`): `#input` `333px` full width on row 1, `Attach image` (`109.39px`) + `Send` (`61.44px`) on row 2, zero horizontal page overflow — **PASS**.
-   - Desktop Chat composer (`1440×900`): clean single row (`#input` `945.58px`), no regression — **PASS**.
+1. **Conversation ordering:** `listConversations()` orders by `updated_at DESC, created_at DESC, c.rowid DESC` (`src/store.ts:1422`); tied-timestamp regression test passes. **No regression in code/tests.**
+2. **Symlink containment:** `resolveInside()` canonicalises base and target with `realpathSync()` and enforces canonical prefix containment (`src/playbooks.ts:110`); playbook + toolbox symlink-escape regression tests pass. **No regression in code/tests.**
+3. **Mobile composer wrapping:** `≤820px` composer CSS present in `public/styles.css`; targeted frontend tests not rerun as a browser check here. **Code present; rendered layout unverified in this pass** (historical Chromium pass recorded in §7; Windows CI `frontend-routes` source checks green in run `52613313315`).
+4. **Topbar pill overflow:** `#globalProviderBadge` label wrapped in `<span class="pill-text">` (`public/app.js:413`). **Code present; rendered truncation unverified in this pass** (historical Chromium pass in §7).
 
 ---
 
-## 6. Unresolved or Unverified Areas (`UNTESTED`)
+## 5. Exact Check Commands & Actual Results (this reconciliation pass)
 
-1. **GitHub Actions CI on the new local fixes:** Local changes are unstaged/uncommitted per instructions, so no CI run has verified them yet; `4dece41` itself is currently red on `windows-latest × Node 22` (`model-management.test.ts:417`).
-2. **Physical Windows 11 execution & live `.cmd`/`.bat` MCP stdio launch:** Only Ubuntu 24.04 Linux (`Node v22.23.5`) was executed locally.
-3. **Live OpenCode Coding Agent, live Chat/Image/Model-Review inference, and populated Playbook/MCP/Worker UI:** No OpenCode daemon, local inference server, cloud API keys, `PLAYBOOK_DIR`, or remote workers exist in this audit VM; all execution paths for those remain verified by fixtures and prior Termux live notes only.
-4. **Consequential design gaps intentionally left unedited:** General clarification gate, pre-execution context receipt, per-tool MCP allowlist/approval + agent tool loop, automatic UI routing dispatch, `POST /api/verify`, and Settings registry de-duplication.
+Environment: Linux/Termux (aarch64), Node `v26.15.1`. No browser, no live OpenCode/provider/MCP servers, no paid calls in this pass; live-behaviour evidence is code inspection + fixture tests + CI.
+
+1. `git status` / `git fetch` / `git merge --ff-only origin/master` → clean tree, fast-forward `9bed30c` → `f4e40ab5fdf6a117a95722277052fef4801ce063`, `master...origin/master` in sync.
+2. `gh run view 52613313315` → `headSha f4e40ab…`, `status completed`, `conclusion success`; all 6 jobs (`ubuntu-latest` 22/24/26, `windows-latest` 22/24/26) `completed success`.
+3. `npm run build` → exit `0`; `npm run typecheck` → exit `0`; `node --check public/app.js` → exit `0`.
+4. `node --test dist/test/clarification.test.js dist/test/context-receipt.test.js dist/test/mcp-tasks.test.js dist/test/mcp-integration.test.js dist/test/task-review.test.js dist/test/closed-loop.test.js dist/test/playbook-proposals.test.js dist/test/playbooks.test.js dist/test/store.test.js dist/test/routing-evidence.test.js` → **37/37 pass, 0 fail, 0 skipped** (includes the store ordering and playbook symlink regressions). Cost/budget behaviour is additionally covered by `test/model-management.test.ts` in CI run `52613313315`; the full suite was not rerun locally in this docs-only pass.
+5. Source rechecks for §1–§4: `assessTaskClarification`/`needsClarification` gate, `buildTaskContextReceipt` + `recordedCostState`, `fetchSelectedMcpContext`/`callReadOnlyMcpTool` (`readOnlyHint`), task-review gate (`resolveReviewer`, PATCH `src/server.ts:6601`), `analyzePlaybookGap`, routing-recommendations `appliesAutomatically: false` + coding-latency unavailable note, Settings Advanced structure, and absence of any `/api/verify` endpoint.
+
+---
+
+## 6. Unresolved or Unverified Areas (`UNTESTED` at `f4e40ab`)
+
+1. **Physical Windows 11 execution**, the `docs/WINDOWS.md` first-run checklist, live Windows OpenCode discovery, and real `.cmd`/`.bat` MCP stdio launch: **UNVERIFIED**. Green CI on `windows-latest` runners does not verify any of these on a physical PC, and Windows compatibility is not claimed.
+2. **Live browser rendering & accessibility** at phone/desktop sizes for the post-`4dece41` UI (clarification card, receipt block, task MCP selection, reviewer verdict line): **UNVERIFIED in this pass** (source/UI-wiring tests only). The original audit's Chromium passes (§7) predate those commits and are not carried forward as verification of them.
+3. **Live inference paths:** real OpenCode daemon execution, cloud/local Chat, image input, and reviewer model calls against real providers: **UNVERIFIED in this pass** (fixture evidence + CI + prior Termux live notes in CONTINUATION.md only). No model prices, rankings, benchmarks, or savings are asserted.
+4. **Populated private `PLAYBOOK_DIR`, real MCP servers, and remote workers** beyond fixtures: **UNTESTED in this pass**. Private playbook untouched.
+5. **Running phone service:** not restarted or re-verified in this pass; its build/schema state is whatever the long-running process holds, independent of `f4e40ab` on disk.
+6. **Intentionally unbuilt (design, not defects):** automatic verification triggers / `POST /api/verify`, automatic routing dispatch at task creation, automatic subagent recommendation/spawning, per-tool MCP approval on the manual path, Settings registry de-duplication, dedicated `constraints` field, workspace picker.
+
+---
+
+## 7. Historical Evidence — Original Audit at `4dece41` (superseded; preserved as dated record)
+
+The first version of this report was written against `4dece41` before `96e562f`–`b5849fc` landed, with bounded fixes left unstaged (`57f04fa` subsequently committed and merged at `f4e40ab`; the “unstaged/uncommitted” status in the original is historical). Its evidence, recorded then on Ubuntu 24.04, Node `v22.23.5`, headless Chromium `1440×900`/`390×844` against a disposable instance (no OpenCode daemon, no secrets):
+
+- **CI then:** run `52604657349` on `4dece41` FAILED 5/6 (Windows Node 22 `fetch failed`); run `52602764274` on `dd41522` FAILED 5/6 (Windows Node 24 ordering); last green then was `52599372480` on `d4fa5cf`. **Superseded by run `52613313315` green at `f4e40ab`.**
+- **Then-verified-absent / not-implemented (all since implemented as §1 records):** general clarification gate (“`rg -i clarif` returns zero hits”), pre-execution context receipt, pre-run USD estimate, MCP in agent loops, enforced assigned `verificationPolicyId` for tasks.
+- **Then-fixed in `57f04fa` (still present, §4):** `c.rowid DESC` conversation ordering + regression test; `realpathSync` canonical containment in `resolveInside()` + symlink regression tests; mobile composer full-width `#input` (`333px` at `390×844`) and pill-text ellipsis (`"Local Qwen · ..."`) — **verified live in Chromium at `390×844` and `1440×900`** then, with desktop composer unchanged (`945.6px` single row) and zero horizontal overflow. Overview `Enabled — not checked` (M1 fix `3af2505`) also live-verified then.
+- **Then-recorded and still carried:** Settings Advanced duplication measured live (`22,025px` mobile) — now P2-3 with current rendering unverified; routing/latency/subagent gaps (§2, unchanged); manual-path MCP server-wide `allow` — now P2-1, partially mitigated by the task read-only path.
+- **Then-unverified:** CI on the new fixes, physical Windows, live OpenCode/inference/playbook-dir/workers — physical Windows and live-service items remain unverified (§6); CI on those fixes is now green at `f4e40ab`.
