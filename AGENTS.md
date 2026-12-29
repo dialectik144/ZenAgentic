@@ -4,7 +4,7 @@ Permanent instructions for coding agents working on ZenAgentic.
 
 **Start by reading [CONTINUATION.md](CONTINUATION.md)** for the verified current state, branch/commit, test results, limitations and next task. [ROADMAP.md](ROADMAP.md) defines intended milestones and acceptance criteria; CONTINUATION.md records what is verified as implemented. Then read only the sections you need:
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — system boundaries, registries, data model, invariants, accepted decisions.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system boundaries, registries, data model, invariants, accepted decisions. §1b is the single authoritative capability matrix (implemented / tested / simulated / unverified / planned / blocked).
 - [ROADMAP.md](ROADMAP.md) — ordered milestones, dependencies and acceptance criteria.
 - [README.md](README.md) — product overview, current capabilities, quick start.
 - [docs/SETUP.md](docs/SETUP.md) — Android/Termux, Windows, backup, restore, migration.

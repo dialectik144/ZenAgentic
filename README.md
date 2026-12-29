@@ -4,7 +4,7 @@ ZenAgentic is a lightweight, local-first **universal AI operating environment an
 
 It aims to support open-weight, abliterated, frontier, local, cloud and self-hosted GPU models as overlapping attributes, with independently configurable providers, models, runtimes, agents, tools/plugins and verification policies. **OpenCode is an important coding execution backend, not the entire product or a permanent dependency for every AI workflow.**
 
-**Product direction (complete Mission Control vision):** Dashboard and system status, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory and relationships, Tools/plugins, Inbox, Calendar integrations (as real integrations mature), and optional independent Verification. Every surface must show genuine capabilities and real application state; planned surfaces are labelled planned and never populated with fabricated data. See [ARCHITECTURE.md](ARCHITECTURE.md) §1a and [ROADMAP.md](ROADMAP.md) for what is implemented versus planned.
+**Product direction (complete Mission Control vision):** Dashboard and system status, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory and relationships, Tools/plugins, Inbox, Calendar integrations (as real integrations mature), and optional independent Verification. Every surface must show genuine capabilities and real application state; planned surfaces are labelled planned and never populated with fabricated data. The **authoritative capability matrix** (implemented, tested, simulated, unverified, planned, blocked) is in [ARCHITECTURE.md](ARCHITECTURE.md) §1b; milestones are in [ROADMAP.md](ROADMAP.md).
 
 ## Documentation map
 

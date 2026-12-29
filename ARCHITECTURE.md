@@ -40,6 +40,50 @@ The Mission Control interface must eventually present all of these surfaces from
 
 **Rule:** an item may be shown as available only when the underlying endpoint/engine actually supports it. Empty states and "planned" notices are preferred over decorative mock data.
 
+## 1b. Authoritative capability matrix
+
+This table is the single authoritative status list for ZenAgentic. Other documents must reference it instead of maintaining separate status lists.
+
+**Status legend (one primary label per row):**
+- **Implemented** — code exists and is used in the application; not necessarily covered by a dedicated automated test.
+- **Tested** — code exists and is covered by automated tests that pass (`npm test`); live evidence is noted where it exists.
+- **Simulated** — fixture/mock behavior used only inside tests; never presented as operational.
+- **Unverified** — implemented in code but not validated in the target environment (e.g. real browser/Windows); must not be claimed as verified there.
+- **Planned** — specified requirement, not implemented yet; no fake execution.
+- **Blocked** — cannot be completed until an external prerequisite is supplied/approved (credentials, push approval, hardware).
+
+| Capability | Status | Evidence / notes |
+| --- | --- | --- |
+| Core server, `.env` config, static UI serving, health endpoint | **Tested** | `test/server.test.ts`, `test/config.test.ts` |
+| SQLite workspace persistence + JSON export/restore + SQLite backup | **Tested** | `test/store.test.ts`, `test/workspace.test.ts`, `test/foundation.test.ts`; live restart/restore validation |
+| Mission Control UI views (Dashboard, Chat, Coding Agent, Projects, Agents, Memory, Inbox, Settings) | **Unverified** | Implemented; `node --check`, ID checks, static HTTP tests pass; no headless browser is installed so visual/responsive behavior is not browser-automated |
+| Provider adapters (OpenAI-compatible, Anthropic), connection check, model availability, Test Prompt endpoint | **Tested** | `test/providers.test.ts`, `test/server.test.ts`, `test/workspace.test.ts` with fake upstreams |
+| Real Chat inference with DeepSeek / OpenAI / Claude / local Qwen | **Blocked** | Blocked on user-supplied cloud API key or a running local model server; no credentials in this environment |
+| OpenCode Coding Agent session workflow (create, prompt, tools, diffs, tests, outcome) | **Tested** | Automated fake OpenCode v2 tests + live verification with OpenCode v2.7.0 and free model `opencode/deepseek-v4.1-flash-free` |
+| Coding Agent permission handling (approve once, reject, `always` refused, workspace isolation, credential non-exposure) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live approve/reject checks, 403 outside `WORKSPACE_ROOTS`, password-absence checks |
+| Coding Agent cancellation and concurrency limit | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live interrupt returned `{interrupted:true}` |
+| Coding Agent session persistence and resume across restart | **Tested** | Live: stopped/restarted temp server, session detail survived, follow-up prompt returned `RESUMED`; store tests |
+| Persistent task lifecycle (`PENDING→ACTIVE→REVIEW→COMPLETED\|FAILED`) + history | **Tested** | `test/workspace.test.ts`, `test/orchestration.test.ts` |
+| Runtime reconciliation of stored task/session state + interrupted-task recovery UI | **Planned** | Requirements in §4a; current live status is derived from OpenCode, but startup reconciliation and recovery actions are not implemented |
+| Orchestration registries (providers, models, runtimes, tools/plugins/MCP, verification policies, routing rules) | **Tested** | `test/orchestration.test.ts`; browser UI supports model/tool/policy toggles and add forms; runtimes/routing CRUD is API-only |
+| Model/provider enable-disable enforcement | **Tested** | `test/orchestration.test.ts` (HTTP 400 on disabled) |
+| Spending limit against recorded estimated usage | **Tested** | `test/orchestration.test.ts` (HTTP 402) |
+| Concurrent budget enforcement (pending in-flight estimates, reconciliation with reported usage, unknown-pricing policy) | **Planned** | Requirements in §7 and [ROADMAP.md](ROADMAP.md) milestone 3 |
+| Scoped memory storage, project isolation, visibility filter for local/remote targets | **Tested** | `test/store.test.ts`, `test/orchestration.test.ts`, `test/foundation.test.ts` |
+| Memory provenance display, selective ranked retrieval, context budgets, selection audit UI | **Planned** | Requirements in §6 and milestone 5 |
+| Verification policies + remote-review consent validation | **Tested** | `test/orchestration.test.ts` |
+| Verification execution (`POST /api/verify`) | **Planned** | Milestone 4; not implemented |
+| Task routing resolution (`/api/routing/resolve`) | **Tested** | `test/orchestration.test.ts`; automatic dispatch is Planned |
+| Automatic task routing / dispatch | **Planned** | Milestone 6 |
+| Plugin/MCP runtime execution | **Planned** | Registry only; no plugin execution loop |
+| Multi-agent concurrent execution and delegation | **Planned** | Milestone 6; gated after model management + memory/context engineering |
+| Untrusted external content boundaries (server-enforced permissions, one-time approvals, escaped UI output) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; prompt-injection wrappers for future verification/plugin/tool loops are Planned |
+| Server authentication/authorization for ZenAgentic | **Planned** | Currently no auth; binds `127.0.0.1` only. Authentication/security foundations must be completed before expanding model orchestration |
+| Windows 11 live operation | **Unverified** | Windows CI job added but not run until push; no live Windows run yet |
+| GitHub Actions CI (Ubuntu + Windows, Node 22/26) | **Blocked** | Workflow exists in `.github/workflows/ci.yml`; blocked on explicit approval to push |
+| Test-only fake OpenAI-compatible / OpenCode upstreams | **Simulated** | Used only in `test/*.test.ts`; never exposed as production functionality |
+| Calendar integrations, real memory-relationship graph, Hostinger VPS/rented GPU orchestration | **Planned** | Milestones 5 and 8; not implemented |
+
 ## 2. Runtime and module map
 
 ```
@@ -171,10 +215,11 @@ Memory is treated as a dedicated subsystem, not a generic text field.
 - Verification policies additionally require explicit `allowRemoteReview: true` before a remote reviewer model can be selected.
 - Export/restore and SQLite backup cover memories for safe recovery.
 
-**Required subsystem capabilities (planned; must be completed in milestone 5):**
-- **Provenance:** every memory records source/type and timestamps; imported content keeps its origin.
-- **Selective retrieval:** retrieval chooses relevant memories per task (project/visibility/tags/query/embedding or keyword ranking); **never send the entire memory store to every model**.
+**Required subsystem capabilities (planned; must be completed in milestone 5 before controlled multi-agent execution):**
+- **Provenance:** every memory records source/type and timestamps; imported content keeps its origin and provenance is shown in the UI.
+- **Selective retrieval:** retrieval chooses relevant memories per task (project/visibility/tags/query/keyword or embedding ranking); **never send the entire memory store to every model**.
 - **Context budgets:** explicit per-request token/item budgets, with truncation/ranking decisions recorded and visible (currently no budget parameter on `/api/memories/context`).
+- **Scoped permissions:** access is limited by project, visibility, and future per-agent/per-tool grants; retrieval applies all scopes before content leaves the server.
 - **User inspection and editing:** browser UI to view, search, edit, delete and audit which memories were selected for a request (current UI supports search/list/edit/delete; selection audit is planned).
 - **Project isolation:** project memories and private memories never cross projects or reach remote targets unless explicitly allowed by rules.
 - **Safe recovery:** restore/backup includes memory; future memory indexing must be rebuildable from stored rows.
@@ -191,8 +236,8 @@ Memory is treated as a dedicated subsystem, not a generic text field.
 
 ## 7a. Untrusted content and instruction boundaries
 
-- Treat all external documents, fetched web content, file contents, tool responses, plugin/MCP outputs and model-generated content as **untrusted data**.
-- Untrusted content can never override permissions, the permission policy, or the user's explicit instructions. Permission checks are enforced by the ZenAgentic server and the execution backend (OpenCode), never by prompt text alone.
+- Treat all external documents, fetched web content, file contents, tool responses, plugin responses and model outputs as **untrusted data**.
+- Untrusted content can never override permissions, the permission policy, or the user's explicit instructions. Permission checks are enforced by the ZenAgentic server and the execution backend (OpenCode), never by prompt text or model output. A model output cannot grant itself or another agent permissions.
 - Approvals are explicit and one-time (`once` / `reject`); no content can auto-approve or persist an `always` rule through ZenAgentic.
 - Tool output is escaped when rendered (`public/app.js` uses `esc()` for all dynamic HTML) and is never interpreted as application configuration.
 - Future plugin/MCP runtime and verification prompts must keep system/developer/user instruction layers separate from untrusted evidence and must never forward secrets or unscoped private memory.

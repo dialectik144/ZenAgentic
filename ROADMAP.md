@@ -10,11 +10,15 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 2. **Memory and context management is a dedicated subsystem:** scoped persistent memory, provenance, selective retrieval, context budgets, user inspection and editing, project isolation and safe recovery. Never send the entire memory store to every model.
 3. **Persistent task lifecycle + runtime reconciliation + interrupted-task recovery:** define persistent task states separately from actual process activity. Never confuse stored task state with a running process.
 4. **Budget enforcement across concurrent requests:** include estimated pending spending in flight, reconcile with reported usage on completion, and define explicit behaviour when pricing is unknown.
-5. **Untrusted content boundary:** external documents, tool responses and plugin content are untrusted data; they cannot override permissions or user instructions.
-6. **Ordering gates:** complete model management (milestone 3) before dependent verification (milestone 4) and multi-agent work (milestone 6); establish single-agent reliability before concurrent execution.
-7. **No Prompt Studio** or prompting-template subsystem.
+5. **Untrusted content boundary:** external documents, tool responses, plugin responses and model outputs are untrusted data; they cannot override permissions or user instructions.
+6. **Ordering gates:** complete model management (milestone 3) before dependent verification (milestone 4) and multi-agent work (milestone 6); establish single-agent reliability before concurrent execution; complete dedicated memory/context engineering (milestone 5) before controlled multi-agent execution (milestone 6).
+7. **Authentication and security foundations before expanding model orchestration:** ZenAgentic server authentication/authorization, origin/CSRF protection, secret handling and untrusted-content boundaries must be designed and tested before adding more model-orchestration surface.
+8. **No Prompt Studio** or prompting-template subsystem.
+9. **One authoritative capability matrix:** status for every capability is centralised in [ARCHITECTURE.md](ARCHITECTURE.md) §1b. Do not maintain duplicate status lists elsewhere; this roadmap defines milestones and acceptance criteria.
 
 ## Requirement reconciliation (status after foundation milestone)
+
+Status labels for each requirement come from the authoritative matrix in [ARCHITECTURE.md](ARCHITECTURE.md) §1b.
 
 | Requirement | Verified today | Missing (not implemented) | Target milestone |
 | --- | --- | --- | --- |
@@ -22,7 +26,9 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 | Selective context retrieval | Visibility/project filtering prevents private or cross-project leakage; no ranking or budget parameter yet | Ranking by relevance, explicit item/token budget, truncation audit, tests for budgeted retrieval | 5 |
 | Interrupted-task recovery | Coding sessions store status/timeout/run start; live status is derived from OpenCode active map + idle outcome; tasks have persistent history | Startup reconciliation of stored session/task state against backend activity, UI recovery actions for interrupted/orphaned runs, explicit link between project tasks and coding sessions | 6 |
 | Concurrent budget enforcement | Recorded estimated spend checked before Chat, Test Prompt, coding create and follow-up (HTTP 402); `MODEL_PRICING` optional | In-flight pending-spend reservations across concurrent requests, reconciliation on completion, defined policy for unknown pricing while a limit is active | 3 (budget core), 6 (concurrency) |
-| Untrusted external content | Permissions enforced server-side/OpenCode; approvals are one-time only; HTML output escaped | Explicit untrusted-evidence wrapping in verification, plugin/MCP and future tool-loop prompts; tests for prompt-injection resistance | 4, 5, 6 |
+| Untrusted external content, plugin responses and model outputs | Permissions enforced server-side/OpenCode; approvals are one-time only; HTML output escaped | Explicit untrusted-evidence wrapping in verification, plugin/MCP and future tool-loop prompts; tests proving external content/plugin responses/model outputs cannot override permissions or user instructions | 4, 5, 6 |
+| Authentication and security foundations | Loopback-only binding (`127.0.0.1`), one-time approvals, secret redaction, no secrets in DB/exports/logs | ZenAgentic server authentication/authorization, origin/CSRF protection, rate/body limits, security tests | 3 (before expanding model orchestration) |
+| Authoritative capability matrix | Single matrix in `ARCHITECTURE.md` §1b covering implemented, tested, simulated, unverified, planned and blocked items | Keep matrix updated after every milestone; no duplicate status lists elsewhere | Continuous |
 
 ## 1. Foundation, portability and repository intelligence — COMPLETE (local verification; CI run awaits approved push)
 **Depends on:** nothing.
@@ -94,6 +100,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Budgets enforced across concurrent requests: pending in-flight estimates are reserved/accounted for, reported usage reconciles after completion, and unknown pricing is handled explicitly (never silently treated as $0 while a limit is active).
 - [ ] Usage gauges (requests, tokens, latency, estimated cost, model breakdown) reflect real recorded and in-flight state.
 - [ ] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
+- [ ] Authentication and security foundations are designed, implemented and tested before expanding model orchestration: server authn/authz (or an explicit documented single-user local auth model), origin/CSRF checks, request limits, secret handling, and untrusted-content boundaries.
 
 ## 4. Optional writer–checker verification — PLANNED (policy foundation exists)
 **Depends on:** milestone 3.
@@ -110,10 +117,11 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Private/project memory is filtered by `selectMemoryContext` before any remote reviewer prompt.
 - [ ] Verification result is persisted and shown with evidence and cost.
 - [ ] Automated tests cover enabled/disabled, local vs remote consent, privacy filtering, timeout and failure.
-- [ ] External documents, tool outputs and plugin content are treated as untrusted evidence and can never override permissions or user instructions.
+- [ ] External documents, tool outputs, plugin responses and model outputs are treated as untrusted evidence and can never override permissions or user instructions.
 
 ## 5. Scoped memory, plugin management and unified Mission Control — PARTIAL
 **Depends on:** milestones 3–4.
+**Hard prerequisite for:** milestone 6 (dedicated memory and context engineering before controlled multi-agent execution).
 
 **Implemented foundations**
 - Memory notes with tags, source, project link and `visibility` (`private`/`project`/`global`); `GET /api/memories/context` filters by project and local/remote target.
@@ -127,7 +135,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] User can inspect, edit and delete memories and audit which memories were selected for a request.
 - [ ] Project isolation and remote-privacy rules are enforced in retrieval and covered by automated tests.
 - [ ] Memory data is included in backup/export/restore and remains recoverable; derived indexes are rebuildable.
-- [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config (tool/plugin content treated as untrusted).
+- [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config (plugin responses treated as untrusted and never able to override permissions).
 - [ ] Visual relationship view only for real stored relationships (models ↔ agents ↔ tools ↔ projects ↔ memory); no fabricated graph data.
 - [ ] Calendar/integration entries only from real configured integrations (no simulated calendar data).
 - [ ] Mission Control surfaces cover Dashboard, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory relationships, Tools, Inbox and calendar integrations; each shows genuine state or an explicit empty/planned state.
@@ -136,7 +144,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 
 ## 6. Controlled multi-agent execution — PLANNED
 **Depends on:** milestones 3–5.
-**Hard gate:** single-agent Coding Agent reliability (milestone 2) and model management (milestone 3) must be complete before concurrent execution.
+**Hard gate:** single-agent Coding Agent reliability (milestone 2), model management (milestone 3), security foundations, and dedicated memory/context engineering (milestone 5) must be complete before controlled multi-agent execution.
 
 **Implemented foundations**
 - `maxParallelSessions` (default 1) enforced for coding sessions (HTTP 429).
@@ -152,7 +160,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Usage, cost and errors are recorded per agent/session; spending limit blocks new runs, including pending concurrent spending and unknown-pricing handling.
 - [ ] Persistent task lifecycle states are defined and enforced separately from actual process/runtime state; stored task state is never displayed as live process activity.
 - [ ] Runtime reconciliation: after restart/backend disconnect, stored execution records are reconciled against actual backend activity; interrupted/orphaned tasks are surfaced for recovery (retry/resume, mark failed, or return to pending) and never silently completed.
-- [ ] Untrusted content (external documents, tool responses, plugin content) cannot override permissions or user instructions.
+- [ ] Untrusted content (external documents, tool responses, plugin responses, model outputs) cannot override permissions or user instructions.
 - [ ] Automated integration tests demonstrate a multi-agent workflow end-to-end, including interrupted-task recovery.
 
 ## 7. Windows migration and measured local inference — PLANNED

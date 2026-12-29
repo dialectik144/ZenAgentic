@@ -79,15 +79,17 @@ Ran on a disposable ZenAgentic server on port `3220` with `DATA_DIR=/tmp/opencod
 - Local branch is `master`; remote GitHub default branch is `main`. On approval, either push with `git push -u origin master` (repo would have `master`; default branch setting may stay `main`) or rename/push to `main` after explicit approval. **Nothing was pushed.**
 - CI workflow `.github/workflows/ci.yml` has not run yet (requires approved push).
 
-## Requirement reconciliation (recorded in ROADMAP.md)
+## Requirement reconciliation (recorded in ARCHITECTURE.md §1b and ROADMAP.md)
+
+The single authoritative capability matrix is **ARCHITECTURE.md §1b** (statuses: Implemented, Tested, Simulated, Unverified, Planned, Blocked). ROADMAP.md links to it and no longer duplicates status lists.
 
 | Requirement | Verified now | Missing | Target |
 | --- | --- | --- | --- |
-| Scoped memory | notes with project + `visibility`, `GET /api/memories/context` filtering, export/restore | context budgets, ranked retrieval, selection audit UI | Milestone 5 |
-| Selective context retrieval | visibility/project filter only | relevance ranking, item/token budgets, truncation audit | Milestone 5 |
-| Interrupted-task recovery | persistent task states + history; coding session status derived from OpenCode; timeout/concurrency/cancel | startup reconciliation, task↔session linkage, UI recovery actions | Milestone 6 |
-| Concurrent budget enforcement | recorded-spend check (HTTP 402) before Chat/Test Prompt/coding calls | in-flight pending reservations, completion reconciliation, unknown-pricing policy | Milestones 3 & 6 |
-| Untrusted external content | one-time approvals, server/OpenCode permission enforcement, HTML escaping | explicit untrusted-evidence wrappers in verification/plugin/tool prompts + injection tests | Milestones 4, 5, 6 |
+| Persistent task lifecycle, interruption recovery, runtime reconciliation | persistent `PENDING→ACTIVE→REVIEW→COMPLETED\|FAILED` states + event history; coding session live status derived from OpenCode; timeout/concurrency/cancel | startup reconciliation of stored state vs backend, task↔coding-session linkage, UI recovery actions for interrupted/orphaned runs | Milestone 6 |
+| Memory provenance, selective retrieval, context budgets, scoped permissions, user inspection | notes with project + `visibility`; `GET /api/memories/context` filters by project and local/remote; tags/source; UI search/edit/delete; export/restore | explicit provenance display, relevance-ranked selective retrieval, per-request item/token budgets with visible truncation, per-agent/tool memory permissions, selection audit UI | Milestone 5 (hard prerequisite for milestone 6) |
+| Concurrent budget enforcement | recorded-spend check (HTTP 402) before Chat/Test Prompt/coding calls; optional `MODEL_PRICING`; usage/cost recorded from provider/OpenCode | in-flight pending-spend reservations across concurrent requests, reconciliation on completion, explicit unknown-pricing policy while a limit is active | Milestones 3 & 6 |
+| Untrusted external content, plugin responses, model outputs | one-time approvals (no `always`), server/OpenCode permission enforcement, 400 on `always`, HTML escaping, secret redaction | explicit untrusted-evidence wrappers in verification/plugin/tool prompts; automated prompt-injection tests | Milestones 4, 5, 6 |
+| Authentication and security foundations | loopback-only default binding (`127.0.0.1`), runtime-only credentials, loopback-only OpenCode discovery, request body limit | server authentication/authorization model, origin/CSRF protection, security tests — required before expanding model orchestration | Milestone 3 (gate before 4/6) |
 
 No unrelated future milestones were implemented during this assignment.
 
