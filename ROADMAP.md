@@ -45,7 +45,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (35 tests).
+- [x] `npm test` exits 0 with no skipped tests (40 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
@@ -100,7 +100,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [ ] Budgets enforced across concurrent requests: pending in-flight estimates are reserved/accounted for, reported usage reconciles after completion, and unknown pricing is handled explicitly (never silently treated as $0 while a limit is active).
 - [ ] Usage gauges (requests, tokens, latency, estimated cost, model breakdown) reflect real recorded and in-flight state.
 - [ ] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
-- [ ] Authentication and security foundations are designed, implemented and tested before expanding model orchestration: server authn/authz (or an explicit documented single-user local auth model), origin/CSRF checks, request limits, secret handling, and untrusted-content boundaries.
+- [x] Authentication and security foundations are designed, implemented and tested before expanding model orchestration: single-user optional bearer token (`ZENAGENTIC_AUTH_TOKEN`), loopback-only Host/bind guards, Origin/Sec-Fetch-Site checks, request limits, secret handling, symlink-safe workspace/static containment (`test/security.test.ts`). Multi-user accounts/roles are not required for the local-first single-user model.
 
 ## 4. Optional writer–checker verification — PLANNED (policy foundation exists)
 **Depends on:** milestone 3.

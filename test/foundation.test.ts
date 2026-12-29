@@ -285,6 +285,7 @@ test("API: coding options retries briefly while a new OpenCode location loads mo
   const workspace = join(dir, "workspace");
   mkdirSync(workspace, { recursive: true });
   let modelCalls = 0;
+  let agentCalls = 0;
   const fake = createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const send = (payload: unknown) => {
@@ -313,9 +314,13 @@ test("API: coding options retries briefly while a new OpenCode location loads mo
       });
     }
     if (url.pathname === "/api/agent") {
+      agentCalls += 1;
       return send({
         location: { directory: workspace },
-        data: [{ id: "build", name: "Build", mode: "primary", hidden: false, description: "" }],
+        data:
+          agentCalls === 1
+            ? []
+            : [{ id: "build", name: "Build", mode: "primary", hidden: false, description: "" }],
       });
     }
     if (url.pathname === "/api/model/default") {
@@ -345,7 +350,9 @@ test("API: coding options retries briefly while a new OpenCode location loads mo
     assert.equal(res.status, 200);
     assert.equal(res.data.models.length, 1);
     assert.equal(res.data.models[0].id, "free-model");
+    assert.equal(res.data.agents[0].id, "build");
     assert.equal(modelCalls >= 2, true);
+    assert.equal(agentCalls >= 2, true);
     assert.equal(Date.now() - started >= 250, true);
     assert.equal(res.text.includes("retry-pass"), false);
   } finally {

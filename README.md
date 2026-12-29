@@ -38,7 +38,7 @@ There is intentionally no Prompt Studio or prompting-template subsystem.
 - Runtime dependencies: **none** — Node.js built-ins only (`node:http`, `fetch`, `node:sqlite`, `node:test`). Dev deps: `typescript`, `@types/node`.
 
 ### Coding Agent through OpenCode
-- Discovers the already-running authenticated OpenCode v2 service (env or `service.json`/`service-*.json` across Termux/Linux/macOS/Windows); never starts, restarts or reconfigures it.
+- Discovers the already-running authenticated OpenCode v2 service (env or `service.json`/`service-*.json` across Termux/Linux/macOS/Windows); never starts, restarts or reconfigures it. Per-location model/agent snapshots are retried briefly for brand-new project directories.
 - Credentials stay in OpenCode; the password is read at runtime and never written to ZenAgentic's DB, logs, exports or browser.
 - Select a workspace directory, choose an available model and agent, submit a coding task, watch progress and tool execution, review proposed patches and diffs, approve once or reject sensitive operations, inspect test output and outcomes, cancel, and resume saved sessions.
 - Workspace-bound session permissions: read/search/git inspection allowed; edits, shell/test commands, sensitive reads and web access require one-time approval; external directories, subagents, browser, skills, Code Mode and image generation are denied by default.
@@ -91,7 +91,7 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (35 tests)
+npm test              # build + node --test dist/test (40 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 ```
@@ -127,8 +127,8 @@ ZenAgentic/
 - Coding Agent requires a running OpenCode v2 service; no streaming (UI polls every 1.5 s).
 - No browser CRUD for runtimes/routing rules or provider editing (edit `.env` and restart).
 - No backup restore UI for the raw SQLite file (JSON restore is in the UI; SQLite restore is documented and offline).
-- No authentication on ZenAgentic; bind to `127.0.0.1` outside trusted networks.
-- Calendar integrations, real memory-relationship visualization, context budgets and runtime task reconciliation are planned, not implemented.
+- ZenAgentic defaults to loopback-only access (`127.0.0.1`); optional single-user bearer-token auth is available via `ZENAGENTIC_AUTH_TOKEN`. There are no multi-user accounts/roles. Non-loopback binding requires `ALLOW_NON_LOOPBACK=true`.
+- Calendar integrations, real memory-relationship visualization, context budgets and full runtime task reconciliation/recovery UI are planned, not implemented.
 - Visual browser testing is not automated (no headless browser installed).
 
 See [CONTINUATION.md](CONTINUATION.md) and [ROADMAP.md](ROADMAP.md) for details and next steps.

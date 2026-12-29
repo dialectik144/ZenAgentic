@@ -64,7 +64,8 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Coding Agent cancellation and concurrency limit | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live interrupt returned `{interrupted:true}` |
 | Coding Agent session persistence and resume across restart | **Tested** | Live: stopped/restarted temp server, session detail survived, follow-up prompt returned `RESUMED`; store tests |
 | Persistent task lifecycle (`PENDING→ACTIVE→REVIEW→COMPLETED\|FAILED`) + history | **Tested** | `test/workspace.test.ts`, `test/orchestration.test.ts` |
-| Runtime reconciliation of stored task/session state + interrupted-task recovery UI | **Planned** | Requirements in §4a; current live status is derived from OpenCode, but startup reconciliation and recovery actions are not implemented |
+| Coding session list reconciliation (stale stored status vs OpenCode) | **Tested** | `test/security.test.ts`: stale `running` becomes `completed`/`interrupted` from OpenCode outcome/404; still-active sessions stay `running` |
+| Full task↔session runtime reconciliation + interrupted-task recovery UI | **Planned** | Requirements in §4a; no UI recovery actions or task↔coding-session linkage yet |
 | Orchestration registries (providers, models, runtimes, tools/plugins/MCP, verification policies, routing rules) | **Tested** | `test/orchestration.test.ts`; browser UI supports model/tool/policy toggles and add forms; runtimes/routing CRUD is API-only |
 | Model/provider enable-disable enforcement | **Tested** | `test/orchestration.test.ts` (HTTP 400 on disabled) |
 | Spending limit against recorded estimated usage | **Tested** | `test/orchestration.test.ts` (HTTP 402) |
@@ -78,7 +79,9 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Plugin/MCP runtime execution | **Planned** | Registry only; no plugin execution loop |
 | Multi-agent concurrent execution and delegation | **Planned** | Milestone 6; gated after model management + memory/context engineering |
 | Untrusted external content boundaries (server-enforced permissions, one-time approvals, escaped UI output) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; prompt-injection wrappers for future verification/plugin/tool loops are Planned |
-| Server authentication/authorization for ZenAgentic | **Planned** | Currently no auth; binds `127.0.0.1` only. Authentication/security foundations must be completed before expanding model orchestration |
+| Loopback-only binding guard, Host allowlist, Origin/Sec-Fetch-Site rejection, security headers | **Tested** | `test/security.test.ts`: `createApp` refuses non-loopback HOST without `ALLOW_NON_LOOPBACK=true`; non-loopback Host and cross-origin/cross-site mutating requests return 403; `nosniff`/`DENY`/`no-referrer` headers |
+| Optional server authentication for `/api/*` (`ZENAGENTIC_AUTH_TOKEN`) | **Tested** | `test/security.test.ts`: 401 without/wrong token, Bearer and `X-ZenAgentic-Token` accepted, static UI still loads; UI prompts and sends token. Single-user token only (no multi-user accounts/roles) |
+| Workspace symlink isolation and static file containment | **Tested** | `test/security.test.ts`: realpath canonicalisation; symlink inside `WORKSPACE_ROOTS` pointing outside → 403; static symlink escape → 403; encoded traversal blocked |
 | Windows 11 live operation | **Unverified** | Windows CI job added but not run until push; no live Windows run yet |
 | GitHub Actions CI (Ubuntu + Windows, Node 22/26) | **Blocked** | Workflow exists in `.github/workflows/ci.yml`; blocked on explicit approval to push |
 | Test-only fake OpenAI-compatible / OpenCode upstreams | **Simulated** | Used only in `test/*.test.ts`; never exposed as production functionality |
@@ -250,10 +253,14 @@ Added for orchestration: `/api/registry`, `/api/registry/providers/:id`, `/api/r
 
 ## 9. Security boundaries
 
-- ZenAgentic binds to `127.0.0.1` by default and has no authentication; do not expose publicly.
-- OpenCode credentials are read from its runtime registration file / environment, held in memory only, never logged, returned, stored in SQLite, or included in exports. Only loopback OpenCode URLs are accepted.
-- Coding sessions are limited to the selected workspace, require explicit one-time approval for edits/shell/sensitive reads/web access, and disable subagents/browser/skills/Code Mode/image generation by default. `always` approval is not offered.
-- Export JSON and SQLite backups contain workspace data and should be handled as sensitive local files.
+- **Loopback-only by default:** ZenAgentic binds to `127.0.0.1`. `createApp()` refuses a non-loopback `HOST` unless `ALLOW_NON_LOOPBACK=true` is set explicitly. Request `Host` headers must be loopback (`127.0.0.1`, `localhost`, `::1`) unless non-loopback binding was explicitly allowed.
+- **Browser request protection:** state-changing requests (`POST`, `PATCH`, `PUT`, `DELETE`) with an `Origin` header must match the request's `Host`; `Sec-Fetch-Site: cross-site` is rejected; responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a restrictive `Permissions-Policy`.
+- **Optional server authentication:** setting `ZENAGENTIC_AUTH_TOKEN` protects every `/api/*` route with a constant-time bearer-token check (`Authorization: Bearer <token>` or `X-ZenAgentic-Token`). Static files remain loadable so the UI can prompt for the token; the browser stores it in sessionStorage and sends it automatically. With no token set, access is limited to loopback only. This is single-user authentication, not a multi-user account system.
+- **Workspace containment:** selected workspaces are canonicalised with `realpathSync`; symlinks pointing outside `WORKSPACE_ROOTS` are rejected (403). Static file serving also verifies the real path stays inside `public/`. Shell directory inference in OpenCode is best effort, so every shell command still requires approval.
+- **OpenCode credentials:** read from its runtime registration file / environment, held in memory only, never logged, returned, stored in SQLite, or included in exports. Only loopback OpenCode URLs are accepted. The same non-exposure is tested for `ZENAGENTIC_AUTH_TOKEN`.
+- **Agent permissions:** coding sessions are limited to the selected workspace, require explicit one-time approval for edits/shell/sensitive reads/web access, and disable subagents/browser/skills/Code Mode/image generation by default. `always` approval is not offered. Cancellation always rejects any leftover pending permission requests.
+- **Owned resources:** ZenAgentic does not spawn or manage OpenCode processes; it only talks to the existing service. Temporary backup snapshot files are removed in `finally` blocks; SQLite connections close on server close.
+- **Sensitive files:** export JSON and SQLite backups contain workspace data and should be handled as sensitive local files (they never contain API keys, OpenCode password, or the ZenAgentic auth token).
 
 ## 10. Dependencies
 
@@ -279,7 +286,8 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 | 3 | Mission Control UI + SQLite workspace (projects, tasks, agents, memory, inbox, usage, errors, export/backup) | Done |
 | 4 | OpenCode-backed Coding Agent harness (real sessions, approvals, diffs, resume, cancel) | Done & verified live with OpenCode v2.7.0 |
 | 5 | Universal orchestration foundations: separate registries, model enable/disable, tool/plugin registry, verification policies + remote consent, routing rules, memory privacy scoping, concurrency limit, timeout, spending limit | Done |
-| 5.5 | Foundation & repository intelligence: audit, Node >= 22.13 + cross-platform test script, Windows/Ubuntu CI, hardening `.gitignore`, safe JSON export/restore, documentation consolidation (AGENTS/README/ARCHITECTURE/ROADMAP/CONTINUATION/docs) | Done (this milestone) |
+| 5.5 | Foundation & repository intelligence: audit, Node >= 22.13 + cross-platform test script, Windows/Ubuntu CI, hardening `.gitignore`, safe JSON export/restore, documentation consolidation (AGENTS/README/ARCHITECTURE/ROADMAP/CONTINUATION/docs) | Done |
+| 5.6 | Execution-foundation security & reliability: optional bearer auth, Host/Origin/cross-site guards, non-loopback bind guard, symlink-safe workspace and static containment, cancellation permission cleanup, coding-session list reconciliation, OpenCode per-location snapshot retry | Done (this milestone) |
 | 6 | Browser settings CRUD for all registries, routing editor, verification execution endpoint, task→agent→model selection | Planned |
 | 7 | Agent execution and tool loop (OpenCode/own providers), per-agent model routing, independent verification with evidence and test results | Planned |
 | 8 | Multi-agent orchestration, parallel scheduling, shared project memory injection with privacy checks, cost-aware selection | Planned |

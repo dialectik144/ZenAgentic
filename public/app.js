@@ -150,13 +150,60 @@ function saveSetting(key, value) {
   }
 }
 
+function getAuthToken() {
+  try {
+    return (
+      window.sessionStorage.getItem("zenagentic.authToken") ||
+      window.localStorage.getItem("zenagentic.authToken") ||
+      ""
+    );
+  } catch {
+    return "";
+  }
+}
+
+function setAuthToken(token) {
+  try {
+    if (token) window.sessionStorage.setItem("zenagentic.authToken", token);
+    else window.sessionStorage.removeItem("zenagentic.authToken");
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function authHeaders() {
+  const token = getAuthToken();
+  return token ? { authorization: `Bearer ${token}` } : {};
+}
+
+/**
+ * Fetch with optional bearer token (when ZenAgentic was started with
+ * ZENAGENTIC_AUTH_TOKEN). Prompts once for the token on HTTP 401.
+ */
+async function authFetch(path, init = {}) {
+  const doFetch = () =>
+    fetch(path, {
+      ...init,
+      headers: { ...authHeaders(), ...(init.headers || {}) },
+    });
+  let res = await doFetch();
+  if (res.status === 401) {
+    const entered = window.prompt("ZenAgentic authentication token (leave blank to cancel):");
+    if (entered !== null && entered.trim() !== "") {
+      setAuthToken(entered.trim());
+      res = await doFetch();
+    }
+  }
+  return res;
+}
+
 async function api(path, options = {}) {
   const init = { method: options.method || "GET", headers: {} };
   if (options.body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(options.body);
   }
-  const res = await fetch(path, init);
+  const res = await authFetch(path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
@@ -1154,7 +1201,7 @@ async function sendChatMessage() {
     state.chat.messages.push({ role: "error", content: `Error: ${err.message}` });
     state.chat.history.pop();
     if (createdConversation && state.chat.activeConversationId) {
-      await fetch(`/api/conversations/${encodeURIComponent(state.chat.activeConversationId)}`, {
+      await authFetch(`/api/conversations/${encodeURIComponent(state.chat.activeConversationId)}`, {
         method: "DELETE",
       }).catch(() => {});
       state.chat.activeConversationId = null;
@@ -1993,7 +2040,7 @@ function bindInboxEvents() {
 // ---------------------------------------------------------------------------
 
 async function downloadFile(url) {
-  const res = await fetch(url);
+  const res = await authFetch(url);
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || `HTTP ${res.status}`);

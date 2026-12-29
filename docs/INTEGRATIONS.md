@@ -127,6 +127,7 @@ Registry table `tools` (`/api/registry/tools`):
 ## Secrets checklist
 
 - `.env` is gitignored; `.env.example` contains placeholders only.
+- `ZENAGENTIC_AUTH_TOKEN` (optional) protects `/api/*` with a constant-time bearer check; it is never written to SQLite, exports, logs or browser assets. The UI stores it in sessionStorage only and sends it via `Authorization: Bearer`. Static UI files stay public so the browser can prompt for it.
 - OpenCode `service.json` / `service-*.json` are gitignored and read at runtime only.
 - API responses never include secret values (`publicProviders()` returns `hasApiKey` boolean only; coding status/registry never returns the OpenCode password).
 - JSON exports and SQLite backups contain workspace data but no API keys or OpenCode password.

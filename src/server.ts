@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { statSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
@@ -68,14 +69,46 @@ export interface AppOptions {
   store?: ConversationStore;
 }
 
+function applySecurityHeaders(res: ServerResponse): void {
+  res.setHeader("x-content-type-options", "nosniff");
+  res.setHeader("x-frame-options", "DENY");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader("permissions-policy", "geolocation=(), microphone=(), camera=()");
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
+  applySecurityHeaders(res);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
     "cache-control": "no-store",
   });
   res.end(payload);
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function parseHostHeader(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    return new URL(`http://${raw}`).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
 }
 
 async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
@@ -292,24 +325,48 @@ function isDirectory(path: string): boolean {
   }
 }
 
+function isInsideRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Resolve a workspace directory to its canonical real path, rejecting
+ * non-existent paths, non-directories and symlink escapes outside the
+ * optional WORKSPACE_ROOTS allowlist.
+ */
 function resolveWorkspaceDirectory(input: unknown, roots: string[]): string {
-  if (typeof input !== "string" || input.trim() === "") {
+  if (typeof input !== "string" || input.trim() === "" || input.includes("\0")) {
     throw new ProviderError('Field "directory" is required', 400);
   }
-  const dir = resolve(input.trim());
-  if (!isDirectory(dir)) {
-    throw new ProviderError(`Workspace directory does not exist or is not a directory: ${dir}`, 400);
+  const requested = resolve(input.trim());
+  let canonical: string;
+  try {
+    canonical = realpathSync(requested);
+  } catch {
+    throw new ProviderError(`Workspace directory does not exist: ${requested}`, 400);
+  }
+  if (!isDirectory(canonical)) {
+    throw new ProviderError(`Workspace path is not a directory: ${canonical}`, 400);
   }
   if (roots.length > 0) {
     const allowed = roots.some((root) => {
-      const rel = relative(root, dir);
-      return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+      let realRoot: string;
+      try {
+        realRoot = realpathSync(root);
+      } catch {
+        return false;
+      }
+      return isInsideRoot(realRoot, canonical);
     });
     if (!allowed) {
-      throw new ProviderError(`Workspace directory is outside WORKSPACE_ROOTS: ${dir}`, 403);
+      throw new ProviderError(
+        `Workspace directory is outside WORKSPACE_ROOTS (including symlinks): ${canonical}`,
+        403,
+      );
     }
   }
-  return dir;
+  return canonical;
 }
 
 async function requireOpenCodeClient(): Promise<OpenCodeClient> {
@@ -451,7 +508,13 @@ async function serveStatic(
   publicDir: string,
   urlPath: string,
 ): Promise<void> {
-  const decoded = decodeURIComponent(urlPath);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    sendJson(res, 400, { error: "Invalid path encoding" });
+    return;
+  }
   const rel = decoded === "/" ? "/index.html" : decoded;
   const root = resolve(publicDir);
   const target = resolve(root, `.${normalize(rel)}`);
@@ -460,9 +523,16 @@ async function serveStatic(
     return;
   }
   try {
-    const data = await readFile(target);
+    const realRoot = realpathSync(root);
+    const realTarget = realpathSync(target);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+      sendJson(res, 403, { error: "Forbidden" });
+      return;
+    }
+    const data = await readFile(realTarget);
+    applySecurityHeaders(res);
     res.writeHead(200, {
-      "content-type": MIME[extname(target).toLowerCase()] ?? "application/octet-stream",
+      "content-type": MIME[extname(realTarget).toLowerCase()] ?? "application/octet-stream",
       "content-length": data.length,
       "cache-control": "no-cache",
     });
@@ -473,6 +543,11 @@ async function serveStatic(
 }
 
 export function createApp(config: AppConfig, options: AppOptions = {}): Server {
+  if (!isLoopbackHostname(config.host) && !config.allowNonLoopback) {
+    throw new Error(
+      `Refusing to bind to non-loopback HOST "${config.host}" without ALLOW_NON_LOOPBACK=true`,
+    );
+  }
   const publicDir = options.publicDir ?? DEFAULT_PUBLIC_DIR;
   const fetchImpl = options.fetchImpl ?? fetch;
   const ownsStore = options.store === undefined;
@@ -509,12 +584,26 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
     }
     let rawModels = modelsResp.data ?? [];
-    // OpenCode builds its per-location model snapshot asynchronously; the
-    // first requests for a brand-new directory can be empty. Retry briefly.
-    for (let attempt = 0; rawModels.length === 0 && attempt < 6; attempt += 1) {
+    let rawAgents = agentsResp.data ?? [];
+    // OpenCode builds per-location model and agent snapshots asynchronously;
+    // the first requests for a brand-new directory can be empty. Retry until
+    // both lists are populated (bounded to ~3 seconds).
+    for (
+      let attempt = 0;
+      (rawModels.length === 0 || rawAgents.length === 0) && attempt < 10;
+      attempt += 1
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 300));
-      const retry = await client.listModels(directory).catch(() => ({ data: [] }));
-      rawModels = retry.data ?? [];
+      const [retryModels, retryAgents] = await Promise.all([
+        rawModels.length === 0
+          ? client.listModels(directory).catch(() => ({ data: [] }))
+          : Promise.resolve({ data: rawModels }),
+        rawAgents.length === 0
+          ? client.listAgents(directory).catch(() => ({ data: [] }))
+          : Promise.resolve({ data: rawAgents }),
+      ]);
+      rawModels = retryModels.data ?? rawModels;
+      rawAgents = retryAgents.data ?? rawAgents;
     }
     const models = rawModels
       .map((m) => asRecord(m))
@@ -539,7 +628,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
               Number(asRecord(c).input ?? 0) === 0 && Number(asRecord(c).output ?? 0) === 0,
           ),
       }));
-    const agents = (agentsResp.data ?? [])
+    const agents = rawAgents
       .map((a) => asRecord(a))
       .filter(
         (a) =>
@@ -703,6 +792,47 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  async function reconcileCodingSessions(): Promise<void> {
+    const nonTerminal = store
+      .listCodingSessions()
+      .filter((s) => ["starting", "running", "waiting_approval"].includes(s.status));
+    if (nonTerminal.length === 0) return;
+    const service = await discoverOpenCodeService();
+    if (!service) return;
+    const client = new OpenCodeClient(service);
+    const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
+    const activeMap = asRecord(activeResp.data);
+    for (const session of nonTerminal) {
+      if (Object.prototype.hasOwnProperty.call(activeMap, session.id)) continue;
+      try {
+        const infoResp = await client.getSession(session.id);
+        const info = asRecord(infoResp.data);
+        let outcome = info.outcome;
+        if (!outcome) {
+          const msgs = await client.listMessages(session.id).catch(() => ({ data: [] }));
+          const lastIdle = [...(msgs.data ?? [])]
+            .reverse()
+            .map((m) => asRecord(m))
+            .find((m) => m.type === "idle");
+          outcome = lastIdle?.outcome;
+        }
+        const next =
+          outcome === "succeeded"
+            ? "completed"
+            : outcome === "failed"
+              ? "failed"
+              : outcome === "interrupted"
+                ? "interrupted"
+                : "idle";
+        store.updateCodingSession(session.id, { status: next, runStartedAt: null });
+      } catch (err) {
+        if (err instanceof OpenCodeError && err.status === 404) {
+          store.updateCodingSession(session.id, { status: "interrupted", runStartedAt: null });
+        }
+      }
+    }
+  }
+
   function syncCodingSession(
     stored: CodingSessionRecord,
     status: string,
@@ -802,6 +932,56 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
+
+    // Host allowlist: reject DNS-rebinding / non-local Host headers unless
+    // non-loopback binding was explicitly enabled.
+    const hostName = parseHostHeader(req.headers.host);
+    if (!hostName || (!config.allowNonLoopback && !isLoopbackHostname(hostName))) {
+      sendJson(res, 403, { error: "Host not allowed (localhost only)" });
+      return;
+    }
+
+    // Browser origin / cross-site request protection for state-changing calls.
+    if (method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE") {
+      const origin = req.headers.origin;
+      if (typeof origin === "string") {
+        let originHost = "";
+        try {
+          originHost = new URL(origin).host;
+        } catch {
+          originHost = "";
+        }
+        if (!originHost || originHost.toLowerCase() !== (req.headers.host ?? "").toLowerCase()) {
+          sendJson(res, 403, { error: "Cross-origin request rejected" });
+          return;
+        }
+      }
+      if (req.headers["sec-fetch-site"] === "cross-site") {
+        sendJson(res, 403, { error: "Cross-site request rejected" });
+        return;
+      }
+    }
+
+    // Optional server-side authentication for /api/* (ZENAGENTIC_AUTH_TOKEN).
+    if (config.authToken && path.startsWith("/api/")) {
+      const authHeader =
+        typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+      const tokenHeader =
+        typeof req.headers["x-zenagentic-token"] === "string"
+          ? req.headers["x-zenagentic-token"]
+          : "";
+      let provided = "";
+      if (authHeader.toLowerCase().startsWith("bearer ")) {
+        provided = authHeader.slice(7).trim();
+      } else if (tokenHeader) {
+        provided = tokenHeader.trim();
+      }
+      if (!provided || !timingSafeEqualStrings(provided, config.authToken)) {
+        res.setHeader("www-authenticate", "Bearer");
+        sendJson(res, 401, { error: "Authentication required" });
+        return;
+      }
+    }
 
     // --- Health ---------------------------------------------------------
     if (path === "/api/health" && method === "GET") {
@@ -2231,6 +2411,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     }
 
     if (path === "/api/coding/sessions" && method === "GET") {
+      await reconcileCodingSessions();
       sendJson(res, 200, { sessions: store.listCodingSessions() });
       return;
     }
@@ -2491,17 +2672,18 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const client = await requireOpenCodeClient();
       const result = await client.interrupt(id);
       let rejectedPermissions = 0;
-      if (result.interrupted) {
-        const pending = await client.listPermissions(id).catch(() => ({ data: [] }));
-        for (const perm of pending.data ?? []) {
-          const permId = String(asRecord(perm).id ?? "");
-          if (!permId) continue;
-          try {
-            await client.replyPermission(id, permId, "reject", "Interrupted by user");
-            rejectedPermissions += 1;
-          } catch {
-            /* permission may already be resolved */
-          }
+      // Always clear any pending approvals so a cancelled run cannot stay
+      // parked on a permission prompt (real OpenCode usually clears them
+      // itself, but this covers races and alternate backends).
+      const pending = await client.listPermissions(id).catch(() => ({ data: [] }));
+      for (const perm of pending.data ?? []) {
+        const permId = String(asRecord(perm).id ?? "");
+        if (!permId) continue;
+        try {
+          await client.replyPermission(id, permId, "reject", "Interrupted by user");
+          rejectedPermissions += 1;
+        } catch {
+          /* permission may already be resolved */
         }
       }
       sendJson(res, 200, { interrupted: Boolean(result.interrupted), rejectedPermissions });

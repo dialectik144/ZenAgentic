@@ -18,6 +18,10 @@ export interface AppConfig {
    * existing directory can be selected (server binds to 127.0.0.1 by default).
    */
   workspaceRoots: string[];
+  /** Optional bearer token protecting /api/* (ZENAGENTIC_AUTH_TOKEN). Empty = no token auth. */
+  authToken: string;
+  /** Must be explicitly true to bind a non-loopback HOST. */
+  allowNonLoopback: boolean;
   providers: ProviderConfig[];
 }
 
@@ -140,6 +144,8 @@ export function loadConfig(env: Env = process.env): AppConfig {
       .map((s) => s.trim())
       .filter((s) => s.length > 0)
       .map((s) => resolve(s)),
+    authToken: value(merged, "ZENAGENTIC_AUTH_TOKEN", ""),
+    allowNonLoopback: value(merged, "ALLOW_NON_LOOPBACK", "false").toLowerCase() === "true",
     providers,
   };
 }

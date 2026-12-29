@@ -30,7 +30,7 @@ termux-wake-unlock
 ```
 
 - In Ubuntu proot, `$PREFIX` may be empty and `/etc/os-release` says Ubuntu; `detectEnvironment()` reports `termux-proot`. Application logic does not depend on Termux paths except environment detection.
-- The server binds `127.0.0.1` by default. `HOST=0.0.0.0` exposes it to your LAN with **no authentication** — use only on trusted networks and never expose the OpenCode control surface publicly.
+- The server binds `127.0.0.1` by default. Setting a non-loopback `HOST` requires `ALLOW_NON_LOOPBACK=true`; even then, configure `ZENAGENTIC_AUTH_TOKEN` before exposing it to any network. Never expose the OpenCode control surface publicly.
 - Health check:
   ```sh
   curl -s http://127.0.0.1:3000/api/health
@@ -62,6 +62,8 @@ Environment variables override `.env`. `.env` is gitignored and must never be co
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Listen address |
 | `PORT` | `3000` | Listen port |
+| `ZENAGENTIC_AUTH_TOKEN` | *(empty)* | Optional bearer token protecting `/api/*`; the browser UI prompts for it on HTTP 401 |
+| `ALLOW_NON_LOOPBACK` | `false` | Must be `true` to bind `HOST` to a non-loopback address |
 | `DEFAULT_PROVIDER` | `local-qwen` | Default Chat provider |
 | `DATA_DIR` | `./data` | Folder for `zenagentic.db` |
 | `LOCAL_BASE_URL` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible server |
@@ -179,6 +181,9 @@ Automated coverage: `test/foundation.test.ts` exports from one store and restore
 
 - **`No such built-in module: node:sqlite` or missing sqlite** → upgrade Node.js to >= 22.13.0.
 - **`EADDRINUSE`** → another process is using the port; set `PORT=3001` in `.env` or stop the other server.
+- **HTTP 401 `Authentication required`** → the server was started with `ZENAGENTIC_AUTH_TOKEN`; enter that token in the browser prompt (it is stored in sessionStorage and sent as `Authorization: Bearer ...`). API clients must send the same header or `X-ZenAgentic-Token`.
+- **HTTP 403 `Host not allowed` / `Cross-origin request rejected`** → requests must use a loopback Host (`127.0.0.1`, `localhost`) and a same-origin browser Origin; cross-site requests are blocked by design.
+- **`Refusing to bind to non-loopback HOST`** → set `ALLOW_NON_LOOPBACK=true` only if you intentionally bind a LAN address (and configure `ZENAGENTIC_AUTH_TOKEN`).
 - **Coding Agent says OpenCode service not found** → make sure OpenCode is running (`opencode service status`), or set `OPENCODE_SERVICE_FILE` / `OPENCODE_SERVER_URL` + `OPENCODE_PASSWORD` in `.env`.
 - **Connection statuses** → `Disconnected` = unreachable address; `Error` = server answered with an HTTP error (e.g. bad key, wrong model name); `Not configured` = missing cloud API key; `Authenticated` = address + credentials + model listing checked; `Inference ready` = a real test prompt succeeded.
 - **Windows tests/gates** → CI workflow `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22 and 26 after the repository is pushed (push requires explicit approval).
