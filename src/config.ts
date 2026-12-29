@@ -1,0 +1,120 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { ProviderConfig } from "./types.js";
+
+export interface AppConfig {
+  host: string;
+  port: number;
+  defaultProvider: string;
+  providers: ProviderConfig[];
+}
+
+export type Env = Record<string, string | undefined>;
+
+/**
+ * Minimal .env parser (no dependency). Supports KEY=VALUE, optional quotes,
+ * comments and blank lines. Existing process env values win.
+ */
+export function parseDotEnv(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function loadDotEnv(dir = process.cwd(), filename = ".env"): Record<string, string> {
+  const path = resolve(dir, filename);
+  if (!existsSync(path)) return {};
+  return parseDotEnv(readFileSync(path, "utf8"));
+}
+
+function value(env: Env, key: string, fallback = ""): string {
+  const v = env[key];
+  return v === undefined || v === "" ? fallback : v;
+}
+
+export function buildProviderConfigs(env: Env): ProviderConfig[] {
+  const localBase = value(env, "LOCAL_BASE_URL", "http://127.0.0.1:8080/v1");
+  const deepseekKey = value(env, "DEEPSEEK_API_KEY");
+  const openaiKey = value(env, "OPENAI_API_KEY");
+  const claudeKey = value(env, "CLAUDE_API_KEY");
+
+  return [
+    {
+      id: "local-qwen",
+      label: "Local Qwen (OpenAI-compatible)",
+      kind: "openai-compatible",
+      baseUrl: localBase,
+      model: value(env, "LOCAL_MODEL", "qwen2.5-7b-instruct"),
+      apiKey: value(env, "LOCAL_API_KEY", "not-needed"),
+      available: true,
+    },
+    {
+      id: "deepseek",
+      label: "DeepSeek",
+      kind: "openai-compatible",
+      baseUrl: value(env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+      model: value(env, "DEEPSEEK_MODEL", "deepseek-chat"),
+      apiKey: deepseekKey,
+      available: deepseekKey.length > 0,
+    },
+    {
+      id: "openai",
+      label: "OpenAI",
+      kind: "openai-compatible",
+      baseUrl: value(env, "OPENAI_BASE_URL", "https://api.openai.com/v1"),
+      model: value(env, "OPENAI_MODEL", "gpt-4o-mini"),
+      apiKey: openaiKey,
+      available: openaiKey.length > 0,
+    },
+    {
+      id: "claude",
+      label: "Claude (Anthropic)",
+      kind: "anthropic",
+      baseUrl: value(env, "CLAUDE_BASE_URL", "https://api.anthropic.com"),
+      model: value(env, "CLAUDE_MODEL", "claude-3-5-haiku-latest"),
+      apiKey: claudeKey,
+      available: claudeKey.length > 0,
+    },
+  ];
+}
+
+export function loadConfig(env: Env = process.env): AppConfig {
+  const merged: Env = { ...loadDotEnv(), ...env };
+  const providers = buildProviderConfigs(merged);
+  const portRaw = value(merged, "PORT", "3000");
+  const port = Number.parseInt(portRaw, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT: ${portRaw}`);
+  }
+  const defaultProvider = value(merged, "DEFAULT_PROVIDER", providers[0]!.id);
+  return {
+    host: value(merged, "HOST", "127.0.0.1"),
+    port,
+    defaultProvider,
+    providers,
+  };
+}
+
+/** Safe shape exposed to the browser (never includes API keys). */
+export function publicProviders(config: AppConfig) {
+  return config.providers.map((p) => ({
+    id: p.id,
+    label: p.label,
+    model: p.model,
+    available: p.available,
+  }));
+}

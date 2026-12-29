@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AgentFoundry</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">◆</span>
+        <span>AgentFoundry</span>
+      </div>
+      <div class="controls">
+        <label for="provider">Provider</label>
+        <select id="provider" aria-label="Model provider"></select>
+        <button id="clear" type="button" class="ghost" title="Clear conversation">Clear</button>
+      </div>
+    </header>
+
+    <main id="messages" class="messages" aria-live="polite">
+      <div class="empty" id="empty">
+        <h1>AgentFoundry</h1>
+        <p>Local-first AI agent workshop. Pick a provider above and start chatting.</p>
+      </div>
+    </main>
+
+    <form id="composer" class="composer">
+      <textarea
+        id="input"
+        rows="2"
+        placeholder="Send a message… (Enter to send, Shift+Enter for new line)"
+        aria-label="Message"
+      ></textarea>
+      <button id="send" type="submit">Send</button>
+    </form>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
