@@ -13,6 +13,8 @@ export interface McpToolInfo {
   name: string;
   description?: string;
   inputSchema?: unknown;
+  /** True only when the server declares annotations.readOnlyHint === true. Absent/false means not eligible for read-only task calls. */
+  readOnly?: boolean;
 }
 
 export interface McpCallResult {
@@ -196,12 +198,18 @@ export class McpStdioClient {
     const tools: McpToolInfo[] = [];
     for (const entry of result.tools) {
       if (entry && typeof entry === "object") {
-        const rec = entry as { name?: unknown; description?: unknown; inputSchema?: unknown };
+        const rec = entry as {
+          name?: unknown;
+          description?: unknown;
+          inputSchema?: unknown;
+          annotations?: { readOnlyHint?: unknown };
+        };
         if (typeof rec.name === "string" && rec.name.length > 0) {
           tools.push({
             name: rec.name,
             ...(typeof rec.description === "string" ? { description: rec.description } : {}),
             ...(rec.inputSchema !== undefined ? { inputSchema: rec.inputSchema } : {}),
+            ...(rec.annotations?.readOnlyHint === true ? { readOnly: true } : {}),
           });
         }
       }
@@ -250,6 +258,33 @@ export async function listMcpTools(
   const client = await McpStdioClient.connect(command, opts);
   try {
     return await client.listTools();
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * Call one tool only when a fresh tools/list in the same session declares
+ * annotations.readOnlyHint === true for it. Anything else (undeclared,
+ * write-capable, or unknown) is refused before any call is made.
+ */
+export async function callReadOnlyMcpTool(
+  command: string,
+  tool: string,
+  args: Record<string, unknown>,
+  opts: { env?: Record<string, string>; timeoutMs?: number } = {},
+): Promise<McpCallResult> {
+  const client = await McpStdioClient.connect(command, opts);
+  try {
+    const tools = await client.listTools();
+    const info = tools.find((t) => t.name === tool);
+    if (!info) throw new McpError(`MCP tool "${tool}" was not discovered on this server.`);
+    if (info.readOnly !== true) {
+      throw new McpError(
+        `MCP tool "${tool}" is not declared read-only (annotations.readOnlyHint) and will not be called for a task.`,
+      );
+    }
+    return await client.callTool(tool, args);
   } finally {
     client.close();
   }

@@ -323,6 +323,8 @@ export function buildReviewMessages(input: {
   diff: ReviewDiffFile[];
   checks: DeterministicCheckResult[] | null;
   checksStatus: string;
+  /** User-stated task contract to judge against (task flow only). */
+  taskContract?: { goal: string; successCondition: string; successChecks: readonly string[] };
 }): Array<{ role: "system" | "user"; content: string }> {
   const system = [
     "You are an independent code reviewer. You only review; you cannot edit files, run commands, or alter deterministic test results.",
@@ -335,6 +337,17 @@ export function buildReviewMessages(input: {
     `Coding task: ${input.sessionTitle}`,
     `Workspace: ${input.directory}`,
     `Authoritative deterministic check status: ${input.checksStatus}`,
+    ...(input.taskContract
+      ? [
+          "",
+          "=== TASK CONTRACT (user-stated; judge the work against it) ===",
+          `Goal: ${input.taskContract.goal}`,
+          `Success condition: ${input.taskContract.successCondition.trim() !== "" ? input.taskContract.successCondition : "(none stated)"}`,
+          `Required checks: ${input.taskContract.successChecks.length > 0 ? input.taskContract.successChecks.join(", ") : "(none stated)"}`,
+          "A missing, failed, or inconclusive required check means the task is not verified, whatever the diff looks like.",
+          "=== END TASK CONTRACT ===",
+        ]
+      : []),
     "",
     "=== DETERMINISTIC CHECK RESULTS (authoritative) ===",
     boundedCheckResults(input.checks),

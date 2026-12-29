@@ -102,6 +102,7 @@ const state = {
   graphSelected: null,
   taskDetails: {},
   taskProposals: {},
+  taskMcpSelections: [],
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
   memoryFilters: { q: "", tag: "", projectId: "" },
@@ -2297,7 +2298,7 @@ function taskDisplayState(t) {
     return { label: "Cancelled", cls: "FAILED", next: "Retry resets this work to pending and runs it again." };
   }
   if (t.status === "PENDING") {
-    return { label: "Pending", cls: "PENDING", next: "Run tree when you are ready to start." };
+    return { label: "Pending", cls: "PENDING", next: t.clarificationStatus === "proposed" ? "Clarify the proposed contract in History before running." : "Run tree when you are ready to start." };
   }
   if (t.status === "ACTIVE") {
     const executionStatus = t.execution?.status;
@@ -2310,6 +2311,9 @@ function taskDisplayState(t) {
     return { label: "Running", cls: "ACTIVE", next: "Watch progress in Coding Agent (Open session)." };
   }
   if (t.status === "REVIEW") {
+    if (t.execution?.modelReview && t.execution.modelReview.status !== "complete") {
+      return { label: "Review — reviewer inconclusive", cls: "REVIEW", next: "Request the reviewer again from History; the task stays unverified until checks and (if assigned) review pass." };
+    }
     if (t.verification === "verified") {
       return { label: "Review — checks passed", cls: "REVIEW", next: "Approve & complete when satisfied, or send it back." };
     }
@@ -2458,6 +2462,18 @@ function renderProjects() {
             </select>
             <p class="hint" id="taskPlaybookHint">${state.playbooksConfigured ? "A clear deterministic match is suggested as you type (no model call); you can override it. A selected playbook is loaded only for this task and sent to the coding model/provider recorded in the task history." : "No playbook folder configured (set PLAYBOOK_DIR). Your personal playbooks stay outside this repository."}</p>
           </div>
+          <div class="field">
+            <label for="taskMcpIntegration">MCP read-only tool (optional)</label>
+            <select id="taskMcpIntegration">
+              <option value="">No MCP tool</option>
+              ${(state.integrations || []).filter((i) => i.kind === "mcp").map((i) => `<option value="${esc(i.id)}">${esc(i.name)} (${i.enabled ? "enabled" : "disabled"})</option>`).join("")}
+            </select>
+            <input id="taskMcpTool" type="text" maxlength="120" placeholder="Discovered tool name, e.g. echo (run Integrations → Test first)" />
+            <input id="taskMcpArgs" type="text" maxlength="4000" placeholder='Arguments as JSON object, e.g. {"text":"hello"}' />
+            <button type="button" class="btn sm" id="taskMcpAdd">Add selected MCP tool</button>
+            <div id="taskMcpList" class="item-meta small muted"></div>
+            <p class="hint">Only tools the MCP server itself declares read-only are called, server-side, at run; results enter the task as data. Everything else stays unavailable. Check the pre-run receipt in History before running.</p>
+          </div>
           <div class="form-grid">
             <div class="field">
               <label for="taskProject">Project</label>
@@ -2598,7 +2614,7 @@ function renderProjects() {
                           ? `<div class="item-meta small muted">
                                <span>Coding session: ${esc(detail.execution.status)} · ${esc(detail.execution.agent)} · ${esc(detail.execution.providerId)}/${esc(detail.execution.modelId)}</span>
                                <span>Recorded tokens: ${formatTokens(detail.execution.recordedInputTokens || 0)} in / ${formatTokens(detail.execution.recordedOutputTokens || 0)} out</span>
-                               <span>Recorded cost: ${detail.execution.recordedCostUsd === null || detail.execution.recordedCostUsd === undefined ? "unknown" : `$${Number(detail.execution.recordedCostUsd).toFixed(4)}`}</span>
+                               <span>Recorded cost: ${detail.execution.recordedCostState === "reported" ? `$${Number(detail.execution.recordedCostUsd || 0).toFixed(4)} (reported by OpenCode)` : "unknown (none recorded)"}</span>
                                ${(detail.execution.changedFiles || []).length ? `<span>Changed files: ${esc(detail.execution.changedFiles.join(", "))}</span>` : ""}
                              </div>`
                           : ""
@@ -2613,6 +2629,54 @@ function renderProjects() {
                           ? `<div class="item-meta small muted"><span>Checks: ${detail.verificationDetail.checks.map((c) => `${esc(c.script)}=${esc(c.status)}`).join(", ")}${detail.verificationDetail.checksRanAt ? ` · ran ${esc(formatDate(detail.verificationDetail.checksRanAt))}` : ""}</span></div>`
                           : ""
                       }
+                      ${
+                        detail.clarificationStatus === "proposed"
+                          ? `<div class="item-meta"><strong>Clarify before run</strong> <span class="muted">(proposed contract — not yet approved; execution is blocked)</span></div>
+                      <div class="item-meta small muted"><span>Goal: ${esc(detail.title)}; Success condition: ${esc(detail.successCondition || "(none stated)")}; Checks: ${detail.successChecks && detail.successChecks.length > 0 ? esc(detail.successChecks.join(", ")) : "(none stated)"}</span></div>
+                      <div class="item-meta small muted"><span>${esc(detail.clarificationQuestion || "")}</span></div>
+                      <div class="field">
+                        <label for="clarificationSuccess-${esc(t.id)}">Corrected success condition (optional)</label>
+                        <input id="clarificationSuccess-${esc(t.id)}" type="text" maxlength="2000" value="${esc(detail.successCondition || "")}" />
+                      </div>
+                      <div class="field">
+                        <label for="clarificationAnswer-${esc(t.id)}">Your answer</label>
+                        <textarea id="clarificationAnswer-${esc(t.id)}" maxlength="2000" rows="2" placeholder="Confirm as proposed, or describe what done looks like"></textarea>
+                      </div>
+                      <div class="item-actions">
+                        <button type="button" class="btn sm primary" data-clarification-approve="${esc(t.id)}">Approve contract</button>
+                      </div>`
+                          : ""
+                      }
+                      ${detail.execution?.modelReview ? `<div class="item-meta"><span>Reviewer: ${esc(detail.execution.modelReview.status)} — policy ${esc(detail.execution.modelReview.policyName || "")} · ${esc(detail.execution.modelReview.providerId || "")}/${esc(detail.execution.modelReview.modelId || "")}${Array.isArray(detail.execution.modelReview.issues) && detail.execution.modelReview.issues.length > 0 ? ` · ${detail.execution.modelReview.issues.length} issue(s)` : ""}${detail.execution.modelReview.summary ? ` — ${esc(detail.execution.modelReview.summary)}` : ""}${detail.execution.modelReview.error ? ` — ${esc(detail.execution.modelReview.error)}` : ""}</span></div>
+                      ${Array.isArray(detail.execution.modelReview.issues) && detail.execution.modelReview.issues.length > 0 ? `<ul class="history-list">${detail.execution.modelReview.issues.map((i) => `<li><span>${esc(i.severity || "medium")}: ${esc(i.description || "")}</span><span>${esc(i.evidence || "")}</span></li>`).join("")}</ul>` : ""}` : ""}
+                      ${detail.executionSessionId ? `<div class="item-actions"><button type="button" class="btn sm" data-task-review="${esc(t.id)}">Request reviewer</button></div>` : ""}
+                      ${detail.contextReceipt ? (() => {
+                        const r = detail.contextReceipt;
+                        const money = (v) => (v === null || v === undefined ? "none configured" : `$${Number(v).toFixed(4)}`);
+                        return `
+                      <details class="context-receipt">
+                        <summary>Pre-run context receipt — ${r.model ? esc(`${r.model.providerId}/${r.model.modelId}`) : "no model configured"} · ceiling ${esc(money(r.cost.effectiveCeilingUsd))}</summary>
+                        <div class="item-meta small muted"><span>Model: ${r.model ? esc(`${r.model.providerId}/${r.model.modelId}`) : "none configured"} — ${esc(r.model ? r.model.state : "no agent model configured; live default chosen at run")}</span></div>
+                        <div class="item-meta small muted"><span>Agent: ${r.agent ? esc(`${r.agent.name} (${r.agent.runtime})`) : "unassigned — execution needs an agent with an OpenCode runtime"}</span></div>
+                        <div class="item-meta small muted"><span>Playbook: ${r.playbook ? esc(`${r.playbook.selected} — ${r.playbook.state}; ${r.playbook.toolboxFiles.length} toolbox file(s)`) : "none selected"}</span></div>
+                        <div class="item-meta small muted"><span>Memory: ${r.memory ? `${r.memory.memories.length} note(s) would be included — ${esc(r.memory.state)}` : "no agent configured"}</span></div>
+                        <div class="item-meta small muted"><span>MCP tools: ${r.mcp && r.mcp.calls.length > 0 ? esc(r.mcp.calls.map((c) => `${c.server}/${c.tool}`).join(", ")) + ` — ${esc(r.mcp.state)}` : "none selected (unavailable by default)"}</span></div>
+                        <div class="item-meta small muted"><span>Workspace: ${esc(r.workspace.resolved || r.workspace.configured || "not configured")} — ${esc(r.workspace.state)}</span></div>
+                        <div class="item-meta small muted"><span>Tools: ${r.tools ? `${r.tools.deniedTools.length} denied — ${esc(r.tools.state)}` : "no agent configured"}</span></div>
+                        <div class="item-meta small muted"><span>Privacy: ${[r.privacy.localOnly ? "local-only" : null, r.privacy.privacyRestricted ? "privacy-restricted" : null, r.privacy.effectiveMemoryAccess ? `memory access ${r.privacy.effectiveMemoryAccess}` : null].filter(Boolean).join("; ") || "no restrictions stated"} — ${esc(r.privacy.state)}</span></div>
+                        <div class="item-meta small muted"><span>Cost ceiling: ${esc(money(r.cost.effectiveCeilingUsd))} effective (${r.cost.caps.map((c) => `${esc(c.source)} ${esc(money(c.usd))}`).join(", ") || "no per-task caps"}; global spending limit ${esc(money(r.cost.globalSpendingLimitUsd))}) — ${esc(r.cost.state)}</span></div>
+                        <div class="item-meta small muted"><span>Estimated cost: ${r.estimate && r.estimate.usd !== null && r.estimate.usd !== undefined ? `~$${Number(r.estimate.usd).toFixed(4)} (${esc(r.estimate.basis)}; ${esc(r.estimate.state)})` : `unknown (${esc(r.estimate ? r.estimate.basis : "no usable pricing")})`}</span></div>
+                        ${r.estimate && r.estimate.exceedsCeiling ? `<div class="item-meta"><span class="danger-text">Warning: the estimate exceeds the configured ceiling — execution will be blocked unless the limit is raised.</span></div>` : ""}
+                        <details>
+                          <summary>Receipt details</summary>
+                          ${r.playbook && (r.playbook.toolboxFiles.length > 0 || r.playbook.skippedToolboxRefs.length > 0) ? `<div class="item-meta small muted"><span>Toolbox files: ${esc(r.playbook.toolboxFiles.join(", ") || "none loaded")}${r.playbook.skippedToolboxRefs.length ? `; skipped: ${esc(r.playbook.skippedToolboxRefs.join(", "))}` : ""}</span></div>` : ""}
+                          ${r.memory && r.memory.memories.length > 0 ? `<ul class="history-list">${r.memory.memories.map((m) => `<li><span>${esc(m.title)}</span><span>${esc(m.visibility)} — ${esc(m.reason)}</span></li>`).join("")}</ul>` : ""}
+                          ${r.memory ? `<div class="item-meta small muted"><span>Memory skipped at preview: ${r.memory.irrelevantSkipped} irrelevant, ${r.memory.skippedForBudget} over context budget</span></div>` : ""}
+                          ${r.tools ? `<div class="item-meta small muted"><span>Denied tools: ${esc(r.tools.deniedTools.join(", ") || "none")}</span></div><div class="item-meta small muted"><span>Tool policy: ${esc(Object.entries(r.tools.policy).map(([name, effect]) => `${name}=${effect}`).join(", ") || "none")}</span></div>` : ""}
+                          ${r.model && r.model.configuredProviderLocationClass ? `<div class="item-meta small muted"><span>Configured provider location class: ${esc(r.model.configuredProviderLocationClass)} (live destination checked at run)</span></div>` : ""}
+                        </details>
+                      </details>`;
+                      })() : ""}
                       ${(() => {
                         const proposal = state.taskProposals[t.id]?.proposal;
                         if (!proposal) return "";
@@ -2834,6 +2898,7 @@ function bindProjectsEvents() {
           successChecks: [...document.querySelectorAll(".task-success-check:checked")].map((el) => el.value),
           ...(document.getElementById("taskLocalOnly").checked ? { localOnly: true } : {}),
           ...(document.getElementById("taskPrivacyRestricted").checked ? { privacyRestricted: true } : {}),
+          ...(state.taskMcpSelections.length > 0 ? { mcpToolCalls: state.taskMcpSelections } : {}),
           projectId,
           agentId,
           workspace,
@@ -2842,10 +2907,56 @@ function bindProjectsEvents() {
         },
       });
       toast("Task created", "ok");
+      state.taskMcpSelections = [];
       await reloadCurrentView();
     } catch (err) {
       toast(err.message, "error");
     }
+  });
+
+  // MCP selection: user picks integration + tool + JSON arguments for this
+  // task only. Read-only eligibility is enforced at run, not by this list.
+  const renderTaskMcpList = () => {
+    const listEl = document.getElementById("taskMcpList");
+    if (!listEl) return;
+    listEl.innerHTML = state.taskMcpSelections.length > 0
+      ? `Selected: ${state.taskMcpSelections.map((s, idx) => `${esc(s.integrationId)}/${esc(s.tool)} <button type="button" class="btn sm ghost" data-mcp-remove="${idx}">Remove</button>`).join("; ")}`
+      : "";
+    listEl.querySelectorAll("[data-mcp-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.taskMcpSelections.splice(Number(btn.getAttribute("data-mcp-remove")), 1);
+        renderTaskMcpList();
+      });
+    });
+  };
+  renderTaskMcpList();
+  document.getElementById("taskMcpAdd")?.addEventListener("click", () => {
+    const integrationId = document.getElementById("taskMcpIntegration")?.value || "";
+    const tool = document.getElementById("taskMcpTool")?.value.trim() || "";
+    const argsRaw = document.getElementById("taskMcpArgs")?.value.trim() || "";
+    if (!integrationId || !tool) {
+      toast("Choose an MCP integration and type a discovered tool name first", "error");
+      return;
+    }
+    if (state.taskMcpSelections.length >= 5) {
+      toast("At most 5 MCP tools per task", "error");
+      return;
+    }
+    let args = {};
+    if (argsRaw) {
+      try {
+        args = JSON.parse(argsRaw);
+      } catch {
+        toast("MCP arguments must be a JSON object", "error");
+        return;
+      }
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        toast("MCP arguments must be a JSON object", "error");
+        return;
+      }
+    }
+    state.taskMcpSelections.push({ integrationId, tool, arguments: args });
+    renderTaskMcpList();
   });
 
   // Playbook suggestion: deterministic (no model call). A clear match is
@@ -3101,6 +3212,49 @@ function bindProjectsEvents() {
         toast(err.message, "error");
       }
       await refreshTaskProposal(taskId);
+    });
+  });
+
+  document.querySelectorAll("[data-clarification-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-clarification-approve");
+      const answerEl = document.getElementById(`clarificationAnswer-${id}`);
+      const successEl = document.getElementById(`clarificationSuccess-${id}`);
+      const answer = answerEl ? answerEl.value.trim() : "";
+      const success = successEl ? successEl.value.trim() : "";
+      try {
+        await api(`/api/tasks/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: {
+            clarificationAnswer: answer || "Confirmed as proposed",
+            ...(success ? { successCondition: success } : {}),
+          },
+        });
+        toast("Contract approved — task can now run", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await reloadCurrentView();
+    });
+  });
+
+  document.querySelectorAll("[data-task-review]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-task-review");
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(id)}/model-review`, { method: "POST" });
+        const mr = res.review?.modelReview;
+        if (res.ok && mr && (mr.issues || []).length === 0) {
+          toast("Reviewer passed with no issues — deterministic checks remain authoritative", "ok");
+        } else if (res.ok) {
+          toast(`Reviewer reported ${(mr?.issues || []).length} issue(s) — see History`, "error");
+        } else {
+          toast("Reviewer verdict inconclusive — see History", "error");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await reloadCurrentView();
     });
   });
 
