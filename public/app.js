@@ -82,6 +82,9 @@ const state = {
   errors: null,
   health: null,
   registry: null,
+  registryModels: [],
+  modelChecks: {},
+  routingPreview: null,
   taskDetails: {},
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
@@ -236,10 +239,14 @@ function formatTokens(n) {
 
 function formatCost(usage) {
   if (!usage || usage.requests === 0) return "No usage yet";
-  if (usage.estimatedCostUsd === null || usage.estimatedCostUsd === undefined) {
-    return "Pricing not configured";
+  const value =
+    usage.totalCostUsd !== null && usage.totalCostUsd !== undefined
+      ? usage.totalCostUsd
+      : usage.estimatedCostUsd;
+  if (value === null || value === undefined) {
+    return usage.unknownCostRequests > 0 ? "Unknown (no pricing)" : "Pricing not configured";
   }
-  return `$${usage.estimatedCostUsd.toFixed(4)}`;
+  return `$${Number(value).toFixed(4)}`;
 }
 
 function readTags(value) {
@@ -307,7 +314,6 @@ function applyProviders(providers, defaultProvider) {
 }
 
 async function loadProviders() {
-  if (state.providers.length > 0) return;
   const data = await api("/api/providers");
   applyProviders(data.providers, data.defaultProvider);
 }
@@ -487,7 +493,7 @@ function providerPanelHtml() {
         <button type="button" class="provider-option ${isSelected ? "selected" : ""}" data-provider="${esc(p.id)}">
           <span class="provider-name">
             <span class="dot ${statusDotClass(st?.status)}"></span>
-            ${esc(p.label)}
+            ${esc(p.label)}${p.enabled === false ? " (disabled)" : ""}
           </span>
           <span class="provider-model">Model: ${esc(p.model)}</span>
           <span class="provider-url">${esc(p.baseUrl)}</span>
@@ -635,8 +641,9 @@ async function loadViewData(view) {
     state.agents = a.agents || [];
   } else if (view === "agents") {
     await loadProviders();
-    const data = await api("/api/agents");
+    const [data, modelsData] = await Promise.all([api("/api/agents"), api("/api/models")]);
     state.agents = data.agents || [];
+    state.registryModels = modelsData.models || [];
   } else if (view === "memory") {
     await loadProviders();
     const p = await api("/api/projects");
@@ -652,16 +659,18 @@ async function loadViewData(view) {
     setInboxBadge(data.unreadCount);
   } else if (view === "settings") {
     await loadProviders();
-    const [usage, health, errors, registry] = await Promise.all([
+    const [usage, health, errors, registry, agentsData] = await Promise.all([
       api("/api/usage"),
       api("/api/health"),
       api("/api/errors"),
       api("/api/registry"),
+      api("/api/agents"),
     ]);
     state.usage = usage;
     state.health = health;
     state.errors = errors;
     state.registry = registry;
+    state.agents = agentsData.agents || [];
   }
 }
 
@@ -761,9 +770,9 @@ function renderDashboard() {
         <div class="stat-hint">Prompt ${formatTokens(usage.promptTokens)} · Completion ${formatTokens(usage.completionTokens)}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Est. API spend</div>
+        <div class="stat-label">Estimated / reported spend</div>
         <div class="stat-value">${esc(formatCost(usage))}</div>
-        <div class="stat-hint">${usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No MODEL_PRICING configured"}</div>
+        <div class="stat-hint">${usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} request(s) with unknown cost` : usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No MODEL_PRICING configured"}</div>
       </div>
     </div>
 
@@ -867,7 +876,9 @@ function renderDashboard() {
               <span class="item-meta">
                 <span>${formatTokens(m.requests)} request(s)</span>
                 <span>${formatTokens(m.totalTokens)} tokens</span>
-                <span>${m.estimatedCostUsd === null ? "No pricing" : `$${m.estimatedCostUsd.toFixed(4)}`}</span>
+                <span>${m.totalCostUsd === null || m.totalCostUsd === undefined ? (m.unknownCostRequests > 0 ? "Cost unknown" : "No pricing") : `$${Number(m.totalCostUsd).toFixed(4)}`}</span>
+                <span>avg latency: ${m.avgLatencyMs === null || m.avgLatencyMs === undefined ? "unknown" : `${Math.round(m.avgLatencyMs)} ms`}</span>
+                <span>throughput: ${m.avgThroughputTps === null || m.avgThroughputTps === undefined ? "unknown" : `${m.avgThroughputTps.toFixed(1)} tok/s`}</span>
               </span>
             </div>`,
               )
@@ -939,7 +950,7 @@ function chatProviderOptionsHtml() {
   return state.providers
     .map(
       (p) =>
-        `<option value="${esc(p.id)}" ${p.id === state.selectedProviderId ? "selected" : ""}>${esc(p.label)} — ${esc(p.model)}</option>`,
+        `<option value="${esc(p.id)}" ${p.id === state.selectedProviderId ? "selected" : ""}>${esc(p.label)} — ${esc(p.model)}${p.enabled === false ? " (disabled)" : ""}</option>`,
     )
     .join("");
 }
@@ -1634,6 +1645,13 @@ function renderAgents() {
   const roleOptions = AGENT_ROLES.map(
     (r) => `<option value="${r}" ${r === editing?.role ? "selected" : ""}>${r[0].toUpperCase() + r.slice(1)}</option>`,
   ).join("");
+  const registryModelOptions = [
+    `<option value="">None (use provider + override below)</option>`,
+    ...(state.registryModels || []).map(
+      (m) =>
+        `<option value="${esc(m.id)}" ${m.id === editing?.modelRegistryId ? "selected" : ""}>${esc(m.label)} (${esc(m.providerId)}/${esc(m.modelId)})${m.enabled ? "" : " (disabled)"}</option>`,
+    ),
+  ].join("");
 
   viewRoot.innerHTML = `
     <div class="notice section">
@@ -1653,8 +1671,12 @@ function renderAgents() {
             <select id="agentRole">${roleOptions}</select>
           </div>
           <div class="field">
-            <label for="agentProvider">Model provider</label>
+            <label for="agentProvider">Model provider (fallback)</label>
             <select id="agentProvider">${providerOptions}</select>
+          </div>
+          <div class="field">
+            <label for="agentRegistryModel">Registered model (optional)</label>
+            <select id="agentRegistryModel">${registryModelOptions}</select>
           </div>
           <div class="field">
             <label for="agentModel">Model override (optional)</label>
@@ -1691,7 +1713,7 @@ function renderAgents() {
             <div class="item-body">${esc(a.description || "No description")}</div>
             <dl class="kv">
               <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
-              <dt>Model</dt><dd>${esc(a.effectiveModel || "provider default")} ${a.model ? "(override)" : "(provider default)"}</dd>
+              <dt>Model</dt><dd>${esc(a.effectiveModel || "provider default")} ${a.registryModel ? `(registry: ${esc(a.registryModel.label)})` : a.model ? "(override)" : "(provider default)"}</dd>
               <dt>Permissions</dt><dd>${
                 a.permissions && a.permissions.length > 0
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
@@ -1721,6 +1743,7 @@ function bindAgentsEvents() {
       name: document.getElementById("agentName").value.trim(),
       role: document.getElementById("agentRole").value,
       providerId: document.getElementById("agentProvider").value,
+      modelRegistryId: document.getElementById("agentRegistryModel").value || null,
       model: document.getElementById("agentModel").value.trim(),
       description: document.getElementById("agentDescription").value.trim(),
       permissions: readTags(document.getElementById("agentPermissions").value),
@@ -2134,7 +2157,10 @@ function renderSettings() {
           <dt>Prompt tokens</dt><dd>${formatTokens(usage.promptTokens)}</dd>
           <dt>Completion tokens</dt><dd>${formatTokens(usage.completionTokens)}</dd>
           <dt>Total tokens</dt><dd>${formatTokens(usage.totalTokens)}</dd>
-          <dt>Estimated API spend</dt><dd>${esc(formatCost(usage))}</dd>
+          <dt>Estimated API spend</dt><dd>${usage.estimatedCostUsd === null || usage.estimatedCostUsd === undefined ? "unavailable" : `$${Number(usage.estimatedCostUsd).toFixed(4)}`}</dd>
+          <dt>Reported API spend</dt><dd>${usage.reportedCostUsd === null || usage.reportedCostUsd === undefined ? "unavailable" : `$${Number(usage.reportedCostUsd).toFixed(4)}`}</dd>
+          <dt>Total spend (reported else estimated)</dt><dd>${esc(formatCost(usage))}</dd>
+          <dt>Unknown-cost requests</dt><dd>${formatTokens(usage.unknownCostRequests || 0)}</dd>
           <dt>Pricing configured for</dt><dd>${usage.pricingModels && usage.pricingModels.length > 0 ? esc(usage.pricingModels.join(", ")) : "No model pricing configured"}</dd>
         </dl>
         ${
@@ -2144,7 +2170,7 @@ function renderSettings() {
                   (m) => `
                 <div class="list-item">
                   <span class="item-title">${esc(m.provider)} · ${esc(m.model)}</span>
-                  <span class="item-meta"><span>${formatTokens(m.requests)} request(s)</span><span>${formatTokens(m.totalTokens)} tokens</span><span>${m.estimatedCostUsd === null ? "No pricing" : `$${m.estimatedCostUsd.toFixed(4)}`}</span></span>
+                  <span class="item-meta"><span>${formatTokens(m.requests)} request(s)</span><span>${formatTokens(m.totalTokens)} tokens</span><span>${m.totalCostUsd === null || m.totalCostUsd === undefined ? "Cost unknown" : `$${Number(m.totalCostUsd).toFixed(4)}`}</span><span>latency: ${m.avgLatencyMs === null || m.avgLatencyMs === undefined ? "unknown" : Math.round(m.avgLatencyMs) + " ms"}</span><span>throughput: ${m.avgThroughputTps === null || m.avgThroughputTps === undefined ? "unknown" : m.avgThroughputTps.toFixed(1) + " tok/s"}</span></span>
                 </div>`,
                 )
                 .join("")}</div>`
@@ -2245,6 +2271,7 @@ function registrySectionHtml(registry) {
     maxParallelSessions: 1,
     defaultTimeoutMs: 120000,
     spendingLimitUsd: null,
+    perTaskSpendingLimitUsd: null,
   };
   const providers = registry.providers || [];
   const models = registry.models || [];
@@ -2252,6 +2279,7 @@ function registrySectionHtml(registry) {
   const tools = registry.tools || [];
   const policies = registry.verificationPolicies || [];
   const routes = registry.routingRules || [];
+  const agents = state.agents || [];
   const providerOptions =
     providers.length === 0
       ? `<option value="">No providers</option>`
@@ -2267,19 +2295,33 @@ function registrySectionHtml(registry) {
               `<option value="${esc(m.id)}">${esc(m.label)}${m.enabled ? "" : " (disabled)"}</option>`,
           )
           .join("");
+  const agentOptions =
+    agents.length === 0
+      ? `<option value="">No agents</option>`
+      : agents
+          .map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.role)})</option>`)
+          .join("");
+  const runtimeOptions = runtimes
+    .map((r) => `<option value="${esc(r.id)}">${esc(r.name)} (${esc(r.kind)})</option>`)
+    .join("");
+  const statusFor = (id) => state.providerStatuses[id] || null;
+  const formatNum = (v, suffix = "") =>
+    v === null || v === undefined ? "unknown" : `${Number(v).toFixed(2)}${suffix}`;
+  const modelCheckFor = (id) => (state.modelChecks || {})[id] || null;
+
   return `
     <div class="card section">
       <h3 class="card-title">Universal orchestration foundation</h3>
       <p class="hint">
-        Separate registries hold providers, models, runtimes, agents, tools/plugins and verification policies.
-        Automatic multi-agent orchestration and automatic verification are <strong>not implemented yet</strong>;
-        the persisted controls below are enforced where they already exist (model/provider enable switches,
-        concurrency limit, timeouts, spending limit, tool policy).
+        Separate registries hold providers/endpoints, models, runtimes, agents, tools/plugins/MCP and verification policies.
+        Automatic multi-agent orchestration and automatic verification are <strong>not implemented yet</strong>.
+        Enforced today: provider/model enable switches, concurrency limit, per-session timeout, aggregate and per-task spending limits,
+        built-in tool policy overlay, per-agent model assignment and privacy-scoped memory context.
       </p>
 
       <div class="grid two-col" style="margin-top: 0.75rem">
         <div class="item-card">
-          <strong class="item-title">Execution limits</strong>
+          <strong class="item-title">Execution and budget limits</strong>
           <form id="orchForm" class="stack">
             <div class="form-grid">
               <div class="field">
@@ -2291,8 +2333,12 @@ function registrySectionHtml(registry) {
                 <input id="orchTimeoutMs" type="number" min="100" max="86400000" step="1" value="${esc(orch.defaultTimeoutMs)}" />
               </div>
               <div class="field">
-                <label for="orchSpendingLimit">Spending limit USD (blank = none)</label>
+                <label for="orchSpendingLimit">Aggregate spending limit USD (blank = none)</label>
                 <input id="orchSpendingLimit" type="number" min="0" step="0.0001" value="${orch.spendingLimitUsd === null || orch.spendingLimitUsd === undefined ? "" : esc(orch.spendingLimitUsd)}" />
+              </div>
+              <div class="field">
+                <label for="orchPerTaskLimit">Per-task spending limit USD (blank = none)</label>
+                <input id="orchPerTaskLimit" type="number" min="0" step="0.0001" value="${orch.perTaskSpendingLimitUsd === null || orch.perTaskSpendingLimitUsd === undefined ? "" : esc(orch.perTaskSpendingLimitUsd)}" />
               </div>
             </div>
             <div class="form-actions">
@@ -2308,57 +2354,132 @@ function registrySectionHtml(registry) {
             <dt>Runtimes</dt><dd>${runtimes.length} total · ${runtimes.filter((r) => r.enabled).length} enabled</dd>
             <dt>Tools / plugins / MCP</dt><dd>${tools.length} total · ${tools.filter((t) => t.enabled).length} enabled</dd>
             <dt>Verification policies</dt><dd>${policies.length} total · ${policies.filter((p) => p.enabled).length} enabled</dd>
-            <dt>Routing rules</dt><dd>${routes.length} total</dd>
+            <dt>Routing rules</dt><dd>${routes.length} total · ${routes.filter((r) => r.enabled).length} enabled</dd>
+            <dt>Agents</dt><dd>${agents.length}</dd>
           </dl>
         </div>
       </div>
 
+      <div class="item-card" style="margin-top: 0.75rem">
+        <strong class="item-title">Provider registry (endpoints)</strong>
+        <p class="hint">Built-in providers are configured from .env and can be enabled/disabled here. Custom providers support OpenAI-compatible or Anthropic APIs (e.g. Ollama, self-hosted/rented GPU). API keys are never stored — only the environment variable name.</p>
+        <div class="stack">
+          ${providers
+            .map((p) => {
+              const st = statusFor(p.id);
+              return `
+            <div class="list-item">
+              <div class="row spread">
+                <span class="item-title">${esc(p.label)} <span class="pill">${esc(p.kind)}</span> <span class="pill">${esc(p.category)}</span></span>
+                <div class="row">
+                  <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
+                  <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-provider="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
+                  <button type="button" class="btn sm" data-check-provider="${esc(p.id)}">Check connection</button>
+                </div>
+              </div>
+              <span class="item-meta">
+                <span class="mono">${esc(p.id)}</span>
+                <span class="mono">${esc(p.baseUrl)}</span>
+                <span>default model: ${esc(p.model)}</span>
+                <span>${p.isBuiltin ? "built-in (.env)" : "custom registry"}</span>
+                <span>${!p.requiresApiKey ? "no API key needed" : p.hasApiKey ? `API key via ${esc(p.apiKeyEnv)}` : `missing API key (${esc(p.apiKeyEnv || "not set")})`}</span>
+              </span>
+              ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
+            </div>`;
+            })
+            .join("")}
+        </div>
+        <form id="providerForm" class="stack" style="margin-top: 0.6rem">
+          <div class="form-grid">
+            <div class="field"><label for="provLabel">Label</label><input id="provLabel" type="text" placeholder="e.g. Rented GPU Qwen" /></div>
+            <div class="field"><label for="provId">Id (optional)</label><input id="provId" type="text" placeholder="auto from label" /></div>
+            <div class="field"><label for="provKind">API type</label><select id="provKind"><option value="openai-compatible">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
+            <div class="field"><label for="provCategory">Category</label><select id="provCategory"><option value="cloud">Cloud / remote</option><option value="local">Local</option></select></div>
+            <div class="field"><label for="provBaseUrl">Base URL</label><input id="provBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1" /></div>
+            <div class="field"><label for="provModel">Default model id</label><input id="provModel" type="text" placeholder="qwen2.5:7b" /></div>
+            <div class="field"><label for="provApiKeyEnv">API key env var (optional)</label><input id="provApiKeyEnv" type="text" placeholder="MY_GPU_API_KEY" /></div>
+            <div class="field"><label for="provRequiresKey">Requires API key</label><select id="provRequiresKey"><option value="0">No</option><option value="1">Yes</option></select></div>
+            <div class="field"><label for="provRuntime">Runtime</label><select id="provRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+            <div class="field"><label for="provDescription">Description</label><input id="provDescription" type="text" placeholder="Optional" /></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm">Add provider</button></div>
+        </form>
+      </div>
+
+      <div class="item-card" style="margin-top: 0.75rem">
+        <strong class="item-title">Model registry</strong>
+        <p class="hint">Each model is individually configurable and enable/disable. Unknown limits, capabilities, prices and measurements stay explicitly unknown; nothing is inferred from names. "Check connection" only reads the provider model list and never runs inference.</p>
+        <div class="stack">
+          ${
+            models.length === 0
+              ? `<div class="empty-state">No models registered.</div>`
+              : models
+                  .map((m) => {
+                    const obs = m.observations || {};
+                    const check = modelCheckFor(m.id);
+                    return `
+              <div class="list-item">
+                <div class="row spread">
+                  <span class="item-title">${esc(m.label)}</span>
+                  <div class="row">
+                    <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
+                    <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
+                    <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
+                    <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
+                  </div>
+                </div>
+                <span class="item-meta">
+                  <span>${esc(m.provider?.label || m.providerId)}</span>
+                  <span class="pill">${esc(m.provider?.category || "unknown")}</span>
+                  <span class="mono">${esc(m.providerId)}/${esc(m.modelId)}</span>
+                  ${m.runtime ? `<span class="pill">${esc(m.runtime.kind)}: ${esc(m.runtime.name)}</span>` : `<span class="pill">no runtime</span>`}
+                  ${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
+                </span>
+                <span class="item-meta">
+                  <span>context: ${m.contextLimit === null ? "unknown" : formatTokens(m.contextLimit)}</span>
+                  <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
+                  <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
+                  <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
+                  <span>declared: ${esc(JSON.stringify(m.capabilities || {}))}</span>
+                  <span>verified: ${esc(JSON.stringify(m.verifiedCapabilities || {}))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>
+                </span>
+                <span class="item-meta">
+                  <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
+                  <span>observed requests: ${formatTokens(obs.requests || 0)}</span>
+                  <span>failures: ${formatTokens(obs.failures || 0)}</span>
+                  <span>avg latency: ${formatNum(obs.avgLatencyMs, " ms")}</span>
+                  <span>avg throughput: ${formatNum(obs.avgThroughputTps, " tok/s")}</span>
+                  <span>unknown-cost requests: ${formatTokens(obs.unknownCostRequests || 0)}</span>
+                </span>
+                ${check ? `<span class="item-meta"><span class="status ${esc(check.status)}">${esc(statusLabel(check.status))}</span><span>${esc(check.message || "")}</span></span>` : ""}
+                <span class="item-meta"><span class="mono">${esc(m.id)}</span></span>
+              </div>`;
+                  })
+                  .join("")
+          }
+        </div>
+        <form id="modelForm" class="stack" style="margin-top: 0.6rem">
+          <div class="form-grid">
+            <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
+            <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
+            <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
+            <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
+            <div class="field"><label for="modelContextLimit">Context limit</label><input id="modelContextLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+            <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+            <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+            <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+            <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
+        </form>
+      </div>
+
       <div class="grid two-col" style="margin-top: 0.75rem">
         <div class="item-card">
-          <strong class="item-title">Model registry</strong>
-          <p class="hint">Each model can be enabled or disabled independently. Disabling a model blocks new Chat and Test Prompt requests that use it.</p>
-          <div class="stack">
-            ${
-              models.length === 0
-                ? `<div class="empty-state">No models registered.</div>`
-                : models
-                    .map(
-                      (m) => `
-                <div class="list-item">
-                  <div class="row spread">
-                    <span class="item-title">${esc(m.label)}</span>
-                    <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
-                  </div>
-                  <span class="item-meta">
-                    <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
-                    <span>${esc(m.providerId)} / ${esc(m.modelId)}</span>
-                    ${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
-                  </span>
-                  <span class="item-meta">
-                    <span>Price: ${m.inputPricePer1M === null && m.outputPricePer1M === null ? "not set" : `in $${m.inputPricePer1M ?? 0} · out $${m.outputPricePer1M ?? 0} per 1M tokens`}</span>
-                    <span class="mono">${esc(m.id)}</span>
-                  </span>
-                </div>`,
-                    )
-                    .join("")
-            }
-          </div>
-          <form id="modelForm" class="stack" style="margin-top: 0.6rem">
-            <div class="form-grid">
-              <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
-              <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
-              <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
-              <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
-              <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="Optional" /></div>
-              <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="Optional" /></div>
-            </div>
-            <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
-          </form>
-        </div>
-
-        <div class="item-card">
           <strong class="item-title">Tools, plugins &amp; MCP registry</strong>
-          <p class="hint">Each entry has its own enabled state, permissions and JSON configuration. Built-in toggles affect new coding sessions; plugin/MCP execution is not wired to a runtime yet.</p>
+          <p class="hint">Each entry has its own enabled state, permissions and JSON configuration. Built-in toggles affect new coding sessions; plugin/MCP runtime execution is not wired to a runtime yet.</p>
           <div class="stack">
             ${tools
               .map(
@@ -2386,6 +2507,30 @@ function registrySectionHtml(registry) {
               <div class="field"><label for="toolDescription">Description</label><input id="toolDescription" type="text" placeholder="Optional" /></div>
             </div>
             <div class="form-actions"><button type="submit" class="btn sm">Add tool / plugin</button></div>
+          </form>
+        </div>
+
+        <div class="item-card">
+          <strong class="item-title">Runtimes</strong>
+          <div class="stack">
+            ${runtimes
+              .map(
+                (r) => `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">${esc(r.name)}</span><span class="pill">${esc(r.kind)}</span></div>
+                <span class="item-meta"><span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span><span class="mono">${esc(r.address || "address not set")}</span></span>
+                <span class="item-meta"><span>${esc(r.notes || "")}</span></span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+          <form id="runtimeForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="runtimeName">Name</label><input id="runtimeName" type="text" placeholder="e.g. Rented GPU" /></div>
+              <div class="field"><label for="runtimeKind">Kind</label><select id="runtimeKind"><option value="self-hosted-gpu">self-hosted-gpu</option><option value="local">local</option><option value="lan">lan</option><option value="cloud-api">cloud-api</option><option value="opencode">opencode</option></select></div>
+              <div class="field"><label for="runtimeAddress">Address</label><input id="runtimeAddress" type="text" placeholder="Optional URL/host" /></div>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add runtime</button></div>
           </form>
         </div>
       </div>
@@ -2430,31 +2575,106 @@ function registrySectionHtml(registry) {
         </div>
 
         <div class="item-card">
-          <strong class="item-title">Runtimes &amp; routing rules</strong>
+          <strong class="item-title">Task routing rules</strong>
+          <p class="hint">Deterministic routing: gates (permissions, privacy, declared capabilities, availability, budget) run before cost/latency optimisation. No extra AI call is used.</p>
           <div class="stack">
-            ${runtimes
-              .map(
-                (r) => `
-              <div class="list-item">
-                <div class="row spread"><span class="item-title">${esc(r.name)}</span><span class="pill">${esc(r.kind)}</span></div>
-                <span class="item-meta"><span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span><span class="mono">${esc(r.address || "address not set")}</span></span>
-                <span class="item-meta"><span>${esc(r.notes || "")}</span></span>
-              </div>`,
-              )
-              .join("")}
-          </div>
-          <div class="stack" style="margin-top: 0.6rem">
             ${routes
               .map(
                 (r) => `
               <div class="list-item">
-                <div class="row spread"><span class="item-title">Route: ${esc(r.taskType)}</span><span class="pill">${r.enabled ? "enabled" : "disabled"}</span></div>
-                <span class="item-meta"><span>Agent: ${esc(r.agentId || "none")}</span><span>Model: ${esc(r.modelRegistryId || "agent default")}</span></span>
+                <div class="row spread">
+                  <span class="item-title">Route: ${esc(r.taskType)} <span class="pill">${esc(r.strategy || "manual")}</span></span>
+                  <div class="row">
+                    <span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span>
+                    <button type="button" class="btn sm ${r.enabled ? "" : "ghost"}" data-toggle-route="${esc(r.id)}" data-enabled="${r.enabled ? "1" : "0"}">${r.enabled ? "Disable" : "Enable"}</button>
+                  </div>
+                </div>
+                <span class="item-meta">
+                  <span>agent: ${esc(r.agentId || "none")}</span>
+                  <span>model: ${esc(r.modelRegistryId || "agent default")}</span>
+                  <span>requirements: ${esc(JSON.stringify(r.requirements || {}))}</span>
+                  <span>fallbacks: ${esc((r.fallbackModelIds || []).join(", ") || "none")}</span>
+                </span>
               </div>`,
               )
               .join("")}
           </div>
+          <form id="routingForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="routeTaskType">Task type</label><input id="routeTaskType" type="text" placeholder="e.g. coding" /></div>
+              <div class="field"><label for="routeAgent">Agent</label><select id="routeAgent"><option value="">None</option>${agentOptions}</select></div>
+              <div class="field"><label for="routeModel">Model</label><select id="routeModel"><option value="">Agent default</option>${modelOptions}</select></div>
+              <div class="field"><label for="routeStrategy">Strategy</label><select id="routeStrategy"><option value="manual">manual</option><option value="low_cost">low_cost</option><option value="low_latency">low_latency</option><option value="local_only">local_only</option><option value="privacy_restricted">privacy_restricted</option></select></div>
+              <div class="field"><label for="routeMinContext">Min context tokens</label><input id="routeMinContext" type="number" min="0" step="1" placeholder="optional" /></div>
+              <div class="field"><label for="routeFallback">Fallback model</label><select id="routeFallback"><option value="">None</option>${modelOptions}</select></div>
+            </div>
+            <div class="row">
+              <label class="small"><input type="checkbox" id="routeNeedsTools" /> needs tools</label>
+              <label class="small"><input type="checkbox" id="routeNeedsStructured" /> needs structured output</label>
+              <label class="small"><input type="checkbox" id="routeLocalOnly" /> local only</label>
+              <label class="small"><input type="checkbox" id="routePrivacy" /> privacy restricted</label>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add routing rule</button></div>
+          </form>
+
+          <form id="routingPreviewForm" class="stack" style="margin-top: 0.8rem">
+            <strong class="field-label">Preview route (no inference)</strong>
+            <div class="form-grid">
+              <div class="field"><label for="previewTaskType">Task type</label><input id="previewTaskType" type="text" value="coding" /></div>
+              <div class="field"><label for="previewStrategy">Strategy override</label><select id="previewStrategy"><option value="">Use rule strategy</option><option value="manual">manual</option><option value="low_cost">low_cost</option><option value="low_latency">low_latency</option><option value="local_only">local_only</option><option value="privacy_restricted">privacy_restricted</option></select></div>
+              <div class="field"><label for="previewModel">Manual model override</label><select id="previewModel"><option value="">None</option>${modelOptions}</select></div>
+              <div class="field"><label for="previewMinContext">Min context tokens</label><input id="previewMinContext" type="number" min="0" step="1" placeholder="optional" /></div>
+            </div>
+            <div class="row">
+              <label class="small"><input type="checkbox" id="previewNeedsTools" /> needs tools</label>
+              <label class="small"><input type="checkbox" id="previewNeedsStructured" /> needs structured output</label>
+              <label class="small"><input type="checkbox" id="previewLocalOnly" /> local only</label>
+              <label class="small"><input type="checkbox" id="previewPrivacy" /> privacy restricted</label>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm primary">Preview route</button></div>
+          </form>
+          ${routingPreviewHtml(state.routingPreview)}
         </div>
+      </div>
+    </div>`;
+}
+
+function routingPreviewHtml(preview) {
+  if (!preview) return "";
+  const sel = preview.selected;
+  const budget = preview.budget || {};
+  return `
+    <div class="item-card" style="margin-top: 0.6rem" id="routingPreviewResult">
+      <strong class="item-title">Routing result for "${esc(preview.taskType)}" (${esc(preview.strategy)})</strong>
+      <div class="item-meta">
+        <span class="chip ${sel ? "COMPLETED" : "FAILED"}">${sel ? "selected" : "no eligible model"}</span>
+        <span>${esc(preview.selectionReason || "")}</span>
+      </div>
+      ${sel ? `<div class="item-meta"><span><strong>Selected:</strong> ${esc(sel.label)}</span><span class="mono">${esc(sel.providerId)}/${esc(sel.modelId)}</span><span class="pill">${esc(sel.category)}</span><span>${sel.price ? `$${sel.price.inputPer1M} in / $${sel.price.outputPer1M} out (${esc(sel.price.source)})` : "price unknown"}</span><span>latency: ${sel.observedLatencyMs === null ? "unknown" : Math.round(sel.observedLatencyMs) + " ms"}</span></div>` : ""}
+      <div class="item-meta"><span>Budget: recorded $${Number(budget.recordedCostUsd || 0).toFixed(4)} · pending $${Number(budget.pendingCostUsd || 0).toFixed(4)} · limit ${budget.spendingLimitUsd === null || budget.spendingLimitUsd === undefined ? "none" : "$" + Number(budget.spendingLimitUsd).toFixed(4)} · unknown-cost requests ${budget.unknownCostRequests || 0}</span></div>
+      ${preview.fallback ? `<div class="item-meta"><span>Fallback: ${esc(preview.fallback.label)} — ${esc(preview.fallback.reason)}</span></div>` : ""}
+      ${preview.escalation ? `<div class="notice" style="margin-top:0.4rem">Escalation recommended (requires approval): <strong>${esc(preview.escalation.label)}</strong> — ${esc(preview.escalation.reason)}</div>` : ""}
+      <div class="stack" style="margin-top: 0.4rem">
+        ${(preview.candidates || [])
+          .map(
+            (c) => `
+          <div class="list-item">
+            <div class="row spread">
+              <span class="item-title">${esc(c.label)} <span class="pill">${esc(c.category)}</span></span>
+              <span class="chip ${c.eligible ? "COMPLETED" : "FAILED"}">${c.eligible ? "eligible" : "excluded"}</span>
+            </div>
+            <span class="item-meta">
+              <span class="mono">${esc(c.providerId)}/${esc(c.modelId)}</span>
+              <span>cost score: ${c.costScoreUsd === null ? "unknown" : "$" + Number(c.costScoreUsd).toFixed(6)}</span>
+              <span>latency: ${c.observedLatencyMs === null ? "unknown" : Math.round(c.observedLatencyMs) + " ms"}</span>
+              <span>tools: ${c.supportsTools === null ? "unknown" : c.supportsTools ? "yes" : "no"}</span>
+              <span>structured: ${c.supportsStructuredOutput === null ? "unknown" : c.supportsStructuredOutput ? "yes" : "no"}</span>
+              <span>context: ${c.contextLimit === null ? "unknown" : formatTokens(c.contextLimit)}</span>
+            </span>
+            ${c.excludedReasons && c.excludedReasons.length > 0 ? `<span class="item-meta"><span class="danger-text">Excluded:</span><span>${esc(c.excludedReasons.join("; "))}</span></span>` : `<span class="item-meta"><span>${esc(c.selectionNote || "eligible")}</span></span>`}
+          </div>`,
+          )
+          .join("")}
       </div>
     </div>`;
 }
@@ -2465,6 +2685,7 @@ function bindRegistryEvents() {
     orchForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const limitRaw = document.getElementById("orchSpendingLimit").value.trim();
+      const perTaskRaw = document.getElementById("orchPerTaskLimit").value.trim();
       try {
         await api("/api/registry/orchestration", {
           method: "PATCH",
@@ -2472,24 +2693,49 @@ function bindRegistryEvents() {
             maxParallelSessions: Number(document.getElementById("orchMaxParallel").value),
             defaultTimeoutMs: Number(document.getElementById("orchTimeoutMs").value),
             spendingLimitUsd: limitRaw === "" ? null : Number(limitRaw),
+            perTaskSpendingLimitUsd: perTaskRaw === "" ? null : Number(perTaskRaw),
           },
         });
-        toast("Execution limits saved", "ok");
+        toast("Execution and budget limits saved", "ok");
         await reloadCurrentView();
       } catch (err) {
         toast(err.message, "error");
       }
     });
   }
+
+  document.querySelectorAll("[data-toggle-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-provider");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/registry/providers/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
+        toast(`Provider ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-check-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-check-provider");
+      try {
+        const data = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: "POST" });
+        state.providerStatuses[id] = data;
+        renderSettings();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
   document.querySelectorAll("[data-toggle-model]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-toggle-model");
       const enabled = btn.getAttribute("data-enabled") !== "1";
       try {
-        await api(`/api/registry/models/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: { enabled },
-        });
+        await api(`/api/registry/models/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
         toast(`Model ${enabled ? "enabled" : "disabled"}`, "ok");
         await reloadCurrentView();
       } catch (err) {
@@ -2497,15 +2743,39 @@ function bindRegistryEvents() {
       }
     });
   });
+  document.querySelectorAll("[data-check-model]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-check-model");
+      try {
+        const data = await api(`/api/models/${encodeURIComponent(id)}/check`, { method: "POST" });
+        state.modelChecks = state.modelChecks || {};
+        state.modelChecks[id] = data.status;
+        renderSettings();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-delete-model]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-model");
+      if (!window.confirm(`Delete model profile "${id}"? Built-in models are re-seeded on next start from .env.`)) return;
+      try {
+        await api(`/api/registry/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+        toast("Model deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
   document.querySelectorAll("[data-toggle-tool]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-toggle-tool");
       const enabled = btn.getAttribute("data-enabled") !== "1";
       try {
-        await api(`/api/registry/tools/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: { enabled },
-        });
+        await api(`/api/registry/tools/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
         toast(`Tool ${enabled ? "enabled" : "disabled"}`, "ok");
         await reloadCurrentView();
       } catch (err) {
@@ -2518,10 +2788,7 @@ function bindRegistryEvents() {
       const id = btn.getAttribute("data-toggle-policy");
       const enabled = btn.getAttribute("data-enabled") !== "1";
       try {
-        await api(`/api/registry/verification-policies/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: { enabled },
-        });
+        await api(`/api/registry/verification-policies/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
         toast(`Verification policy ${enabled ? "enabled" : "disabled"}`, "ok");
         await reloadCurrentView();
       } catch (err) {
@@ -2529,6 +2796,55 @@ function bindRegistryEvents() {
       }
     });
   });
+  document.querySelectorAll("[data-toggle-route]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-route");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/registry/routing-rules/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
+        toast(`Routing rule ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  const providerForm = document.getElementById("providerForm");
+  if (providerForm) {
+    providerForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = document.getElementById("provLabel").value.trim();
+      const baseUrl = document.getElementById("provBaseUrl").value.trim();
+      const model = document.getElementById("provModel").value.trim();
+      if (!label || !baseUrl || !model) {
+        toast("Label, base URL and default model are required", "error");
+        return;
+      }
+      try {
+        await api("/api/registry/providers", {
+          method: "POST",
+          body: {
+            label,
+            id: document.getElementById("provId").value.trim() || undefined,
+            kind: document.getElementById("provKind").value,
+            category: document.getElementById("provCategory").value,
+            baseUrl,
+            model,
+            apiKeyEnv: document.getElementById("provApiKeyEnv").value.trim() || undefined,
+            requiresApiKey: document.getElementById("provRequiresKey").value === "1",
+            runtimeId: document.getElementById("provRuntime").value || null,
+            description: document.getElementById("provDescription").value.trim(),
+          },
+        });
+        toast("Provider added", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
   const modelForm = document.getElementById("modelForm");
   if (modelForm) {
     modelForm.addEventListener("submit", async (e) => {
@@ -2539,8 +2855,14 @@ function bindRegistryEvents() {
         toast("Choose a provider and enter a model id", "error");
         return;
       }
-      const inputPrice = document.getElementById("modelInputPrice").value.trim();
-      const outputPrice = document.getElementById("modelOutputPrice").value.trim();
+      const numOrNull = (id) => {
+        const v = document.getElementById(id).value.trim();
+        return v === "" ? null : Number(v);
+      };
+      const boolOrNull = (id) => {
+        const v = document.getElementById(id).value;
+        return v === "" ? null : v === "1";
+      };
       try {
         await api("/api/registry/models", {
           method: "POST",
@@ -2549,8 +2871,13 @@ function bindRegistryEvents() {
             modelId,
             label: document.getElementById("modelLabel").value.trim() || undefined,
             tags: readTags(document.getElementById("modelTags").value),
-            inputPricePer1M: inputPrice === "" ? null : Number(inputPrice),
-            outputPricePer1M: outputPrice === "" ? null : Number(outputPrice),
+            contextLimit: numOrNull("modelContextLimit"),
+            outputLimit: numOrNull("modelOutputLimit"),
+            supportsTools: boolOrNull("modelSupportsTools"),
+            supportsStructuredOutput: boolOrNull("modelSupportsStructured"),
+            inputPricePer1M: numOrNull("modelInputPrice"),
+            outputPricePer1M: numOrNull("modelOutputPrice"),
+            runtimeId: document.getElementById("modelRuntime").value || null,
           },
         });
         toast("Model added", "ok");
@@ -2560,6 +2887,7 @@ function bindRegistryEvents() {
       }
     });
   }
+
   const toolForm = document.getElementById("toolForm");
   if (toolForm) {
     toolForm.addEventListener("submit", async (e) => {
@@ -2587,6 +2915,33 @@ function bindRegistryEvents() {
       }
     });
   }
+
+  const runtimeForm = document.getElementById("runtimeForm");
+  if (runtimeForm) {
+    runtimeForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("runtimeName").value.trim();
+      if (!name) {
+        toast("Enter a runtime name", "error");
+        return;
+      }
+      try {
+        await api("/api/registry/runtimes", {
+          method: "POST",
+          body: {
+            name,
+            kind: document.getElementById("runtimeKind").value,
+            address: document.getElementById("runtimeAddress").value.trim(),
+          },
+        });
+        toast("Runtime added", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
   const verificationForm = document.getElementById("verificationForm");
   if (verificationForm) {
     verificationForm.addEventListener("submit", async (e) => {
@@ -2608,6 +2963,69 @@ function bindRegistryEvents() {
         });
         toast("Verification policy added", "ok");
         await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  const routingForm = document.getElementById("routingForm");
+  if (routingForm) {
+    routingForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const taskType = document.getElementById("routeTaskType").value.trim();
+      if (!taskType) {
+        toast("Enter a task type", "error");
+        return;
+      }
+      const minCtx = document.getElementById("routeMinContext").value.trim();
+      const fallback = document.getElementById("routeFallback").value;
+      try {
+        await api("/api/registry/routing-rules", {
+          method: "POST",
+          body: {
+            taskType,
+            agentId: document.getElementById("routeAgent").value || null,
+            modelRegistryId: document.getElementById("routeModel").value || null,
+            strategy: document.getElementById("routeStrategy").value,
+            requirements: {
+              needsTools: document.getElementById("routeNeedsTools").checked,
+              needsStructuredOutput: document.getElementById("routeNeedsStructured").checked,
+              localOnly: document.getElementById("routeLocalOnly").checked,
+              privacyRestricted: document.getElementById("routePrivacy").checked,
+              ...(minCtx === "" ? {} : { minContextTokens: Number(minCtx) }),
+            },
+            fallbackModelIds: fallback ? [fallback] : [],
+          },
+        });
+        toast("Routing rule added", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  const previewForm = document.getElementById("routingPreviewForm");
+  if (previewForm) {
+    previewForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const minCtx = document.getElementById("previewMinContext").value.trim();
+      try {
+        state.routingPreview = await api("/api/routing/select", {
+          method: "POST",
+          body: {
+            taskType: document.getElementById("previewTaskType").value.trim() || "coding",
+            ...(document.getElementById("previewStrategy").value ? { strategy: document.getElementById("previewStrategy").value } : {}),
+            modelRegistryId: document.getElementById("previewModel").value || null,
+            needsTools: document.getElementById("previewNeedsTools").checked,
+            needsStructuredOutput: document.getElementById("previewNeedsStructured").checked,
+            localOnly: document.getElementById("previewLocalOnly").checked,
+            privacyRestricted: document.getElementById("previewPrivacy").checked,
+            ...(minCtx === "" ? {} : { minContextTokens: Number(minCtx) }),
+          },
+        });
+        renderSettings();
       } catch (err) {
         toast(err.message, "error");
       }

@@ -147,7 +147,7 @@ test("store: seeded agent roles, CRUD and persistence across reopen", () => {
       assert.equal(reopened.getAgent(agent.id)?.name, "Renamed reviewer");
       assert.equal(reopened.getMemory(memory.id)?.content, "Updated content");
       assert.equal(reopened.listInbox().length, 1);
-      assert.equal(reopened.listProviderConfigs().length, 4);
+      assert.equal(reopened.listProviderConfigs().length, 5);
     } finally {
       reopened.close();
     }
@@ -276,7 +276,7 @@ test("API: mission control workspace CRUD, inbox events, usage/cost, export/back
     assert.equal(dash0.data.usage.requests, 0);
     assert.equal(dash0.data.usage.estimatedCostUsd, null);
     assert.deepEqual(dash0.data.usage.pricingModels, ["fake-qwen"]);
-    assert.equal(dash0.data.providers.length, 4);
+    assert.equal(dash0.data.providers.length, 5);
 
     // --- Projects ---
     const p1 = await jsonRequest(`${base}/api/projects`, "POST", {
@@ -494,7 +494,7 @@ test("API: mission control workspace CRUD, inbox events, usage/cost, export/back
     assert.equal(exported.data.agents.length, 5);
     assert.equal(exported.data.usageEvents.length, 1);
     assert.equal(exported.data.errors.length, 1);
-    assert.equal(exported.data.providerConfigs.length, 4);
+    assert.equal(exported.data.providerConfigs.length, 5);
     assert.equal(exported.data.inbox.length, 4);
 
     // --- SQLite backup download + system inbox entry ---

@@ -1,11 +1,12 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, publicProviders } from "./config.js";
+import { loadConfig } from "./config.js";
 import type { AppConfig } from "./config.js";
 import {
   assessPermission,
@@ -17,7 +18,11 @@ import {
   OpenCodeError,
 } from "./opencode.js";
 import type { PermissionRule } from "./opencode.js";
-import { estimateCostUsd } from "./pricing.js";
+import { estimateCostFromPrice, estimateReservationUsd, resolveModelPrice } from "./pricing.js";
+import type { ResolvedPrice } from "./pricing.js";
+import { BudgetTracker, checkBudgetOrThrow } from "./budget.js";
+import { selectRoute } from "./routing.js";
+import type { RouteModelInput, RouteRequirements } from "./routing.js";
 import {
   applySecurityHeaders,
   checkRequestSecurity,
@@ -31,6 +36,7 @@ import {
   isAgentRole,
   isMemoryVisibility,
   isTaskStatus,
+  ROUTING_STRATEGIES,
   RUNTIME_KINDS,
   SCHEMA_VERSION,
   TASK_STATUSES,
@@ -40,13 +46,16 @@ import {
 import type {
   AgentRole,
   CodingSessionRecord,
+  ModelRecord,
+  ProviderConfigRecord,
+  RoutingStrategy,
   RuntimeKind,
   TaskStatus,
   ToolKind,
   VerificationTrigger,
 } from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
-import type { ChatMessage, ChatResult } from "./types.js";
+import type { ChatMessage, ChatResult, ProviderConfig, ProviderStatus } from "./types.js";
 
 const MAX_BODY_BYTES = 1_000_000;
 const MAX_RESTORE_BYTES = 50_000_000;
@@ -196,12 +205,93 @@ function getStringArray(
   return cleaned;
 }
 
+function parseRoutingStrategy(value: unknown, fallback: RoutingStrategy): RoutingStrategy {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (
+    typeof value !== "string" ||
+    !ROUTING_STRATEGIES.includes(value as RoutingStrategy)
+  ) {
+    throw new ProviderError(
+      `Field "strategy" must be one of: ${ROUTING_STRATEGIES.join(", ")}`,
+      400,
+    );
+  }
+  return value as RoutingStrategy;
+}
+
+function parseRouteRequirements(raw: unknown): Record<string, unknown> {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ProviderError('Field "requirements" must be a JSON object', 400);
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of [
+    "needsTools",
+    "needsStructuredOutput",
+    "localOnly",
+    "privacyRestricted",
+  ]) {
+    if (obj[key] !== undefined && typeof obj[key] !== "boolean") {
+      throw new ProviderError(`Field "requirements.${key}" must be a boolean`, 400);
+    }
+  }
+  if (obj.minContextTokens !== undefined) {
+    if (
+      typeof obj.minContextTokens !== "number" ||
+      !Number.isInteger(obj.minContextTokens) ||
+      obj.minContextTokens < 0
+    ) {
+      throw new ProviderError(
+        'Field "requirements.minContextTokens" must be a non-negative integer',
+        400,
+      );
+    }
+  }
+  return obj;
+}
+
+function parseFallbackModels(raw: unknown, store: ConversationStore): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || !raw.every((v) => typeof v === "string")) {
+    throw new ProviderError('Field "fallbackModelIds" must be an array of model ids', 400);
+  }
+  const ids = raw.map((v) => v.trim()).filter((v) => v.length > 0);
+  if (ids.length > 20) {
+    throw new ProviderError('Field "fallbackModelIds" can have at most 20 entries', 400);
+  }
+  for (const id of ids) {
+    if (!store.getModel(id)) throw new ProviderError(`Unknown fallback model: ${id}`, 400);
+  }
+  return ids;
+}
+
 function getBooleanField(body: Record<string, unknown>, field: string): boolean | undefined {
   if (body[field] === undefined) return undefined;
   if (typeof body[field] !== "boolean") {
     throw new ProviderError(`Field "${field}" must be a boolean`, 400);
   }
   return body[field] as boolean;
+}
+
+function getNullableBooleanField(
+  body: Record<string, unknown>,
+  field: string,
+): boolean | null | undefined {
+  if (body[field] === undefined) return undefined;
+  if (body[field] === null) return null;
+  if (typeof body[field] !== "boolean") {
+    throw new ProviderError(`Field "${field}" must be a boolean or null`, 400);
+  }
+  return body[field] as boolean;
+}
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
 }
 
 function getObjectField(
@@ -252,24 +342,57 @@ function recordUsageFor(
   store: ConversationStore,
   config: AppConfig,
   result: ChatResult,
-  source: string,
+  opts: {
+    source: string;
+    requestId?: string;
+    taskId?: string | null;
+    price?: ResolvedPrice | null;
+    modelRecord?: ModelRecord | null;
+    configuredModelId?: string;
+    latencyMs?: number | null;
+    retries?: number;
+  },
 ): void {
   const usage = result.usage;
+  const configuredModel = opts.configuredModelId ?? result.model;
+  const modelRecord =
+    opts.modelRecord !== undefined
+      ? opts.modelRecord
+      : store.findModel(result.provider, configuredModel);
+  const price =
+    opts.price !== undefined
+      ? opts.price
+      : resolveModelPrice(modelRecord, configuredModel, config.pricing);
+  const estimated = estimateCostFromPrice(usage, price);
+  const completion = usage?.completionTokens ?? null;
+  const latency = opts.latencyMs ?? null;
+  const throughput =
+    latency !== null && latency > 0 && completion !== null
+      ? completion / (latency / 1000)
+      : null;
   const totalTokens =
     usage?.totalTokens !== undefined
       ? usage.totalTokens
-      : usage && (usage.promptTokens !== undefined || usage.completionTokens !== undefined)
-        ? (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0)
-        : undefined;
+      : usage && (usage.promptTokens !== undefined || completion !== null)
+        ? (usage.promptTokens ?? 0) + (completion ?? 0)
+        : null;
   store.recordUsage({
+    requestId: opts.requestId ?? null,
+    taskId: opts.taskId ?? null,
     provider: result.provider,
-    model: result.model,
-    source,
+    model: configuredModel,
+    source: opts.source,
     promptTokens: usage?.promptTokens ?? null,
-    completionTokens: usage?.completionTokens ?? null,
-    totalTokens: totalTokens ?? null,
-    estimatedCostUsd: estimateCostUsd(result.model, usage, config.pricing),
+    completionTokens: completion,
+    totalTokens,
+    estimatedCostUsd: estimated,
+    reportedCostUsd: null,
+    costSource: estimated !== null ? "estimated" : "unavailable",
+    latencyMs: latency,
+    throughputTps: throughput,
+    retries: opts.retries ?? 0,
   });
+  store.markModelVerified(result.provider, configuredModel, "chat");
 }
 
 function recordProviderFailure(
@@ -277,9 +400,10 @@ function recordProviderFailure(
   providerId: string,
   status: number,
   message: string,
+  model: string | null = null,
 ): void {
   const clean = sanitizeMessage(message);
-  store.recordError(providerId, status, clean);
+  store.recordError(providerId, status, clean, model);
   store.createInbox("error", `Model request failed (${providerId})`, clean);
 }
 
@@ -530,12 +654,135 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   store.syncProviderConfigs(config.providers);
   store.seedModelsFromConfig(config.providers, config.pricing);
 
+  const budgetTracker = new BudgetTracker();
+
+  function resolveProviders() {
+    return store.listProviderConfigs().map((record) => {
+      const configured = config.providers.find((p) => p.id === record.id);
+      const envKeyName = record.apiKeyEnv ?? configured?.apiKeyEnv;
+      const envKey = envKeyName
+        ? (config.env[envKeyName] ?? process.env[envKeyName] ?? "")
+        : "";
+      const apiKey = configured?.apiKey || envKey || (record.requiresApiKey ? "" : "not-needed");
+      const available = record.requiresApiKey
+        ? apiKey.length > 0 && apiKey !== "not-needed"
+        : true;
+      const runtime = record.runtimeId ? store.getRuntime(record.runtimeId) : null;
+      return {
+        ...record,
+        description: record.description || configured?.description || "",
+        apiKey,
+        apiKeyEnv: envKeyName ?? null,
+        available,
+        configured: Boolean(configured),
+        runtime,
+      };
+    });
+  }
+
+  function resolveProvider(id: string) {
+    return resolveProviders().find((p) => p.id === id) ?? null;
+  }
+
+  function toProviderConfig(p: ReturnType<typeof resolveProviders>[number]): ProviderConfig {
+    return { ...p, apiKeyEnv: p.apiKeyEnv ?? undefined };
+  }
+
+  function configuredPricingModels(): string[] {
+    const fromConfig = Object.keys(config.pricing);
+    const fromRegistry = store
+      .listModels()
+      .filter((m) => m.inputPricePer1M !== null && m.outputPricePer1M !== null)
+      .map((m) => m.modelId);
+    return [...new Set([...fromConfig, ...fromRegistry])];
+  }
+
+  function publicProviderView(
+    p: ReturnType<typeof resolveProviders>[number],
+  ) {
+    return {
+      id: p.id,
+      label: p.label,
+      description: p.description,
+      kind: p.kind,
+      category: p.category,
+      model: p.model,
+      baseUrl: p.baseUrl,
+      available: p.available,
+      requiresApiKey: p.requiresApiKey,
+      apiKeyEnv: p.apiKeyEnv ?? null,
+      hasApiKey: Boolean(p.requiresApiKey && p.available),
+      enabled: p.enabled,
+      builtin: p.isBuiltin,
+      runtimeId: p.runtimeId,
+      runtime: p.runtime
+        ? {
+            id: p.runtime.id,
+            name: p.runtime.name,
+            kind: p.runtime.kind,
+            enabled: p.runtime.enabled,
+          }
+        : null,
+    };
+  }
+
+  function enrichModel(model: ModelRecord) {
+    const provider = store.getProviderConfig(model.providerId);
+    const resolvedProvider = resolveProvider(model.providerId);
+    const runtimeId = model.runtimeId ?? provider?.runtimeId ?? null;
+    const runtime = runtimeId ? store.getRuntime(runtimeId) : null;
+    const price = resolveModelPrice(model, model.modelId, config.pricing);
+    return {
+      ...model,
+      provider: provider
+        ? {
+            id: provider.id,
+            label: provider.label,
+            kind: provider.kind,
+            category: provider.category,
+            enabled: provider.enabled,
+            available: resolvedProvider?.available ?? false,
+            builtin: provider.isBuiltin,
+          }
+        : null,
+      runtime: runtime
+        ? {
+            id: runtime.id,
+            name: runtime.name,
+            kind: runtime.kind,
+            address: runtime.address,
+            enabled: runtime.enabled,
+          }
+        : null,
+      price: price
+        ? {
+            inputPer1M: price.inputPer1M,
+            outputPer1M: price.outputPer1M,
+            currency: price.currency,
+            source: price.source,
+          }
+        : null,
+      observations: store.getModelObservations(model.providerId, model.modelId),
+    };
+  }
+
   const enrichAgent = (agent: ReturnType<ConversationStore["getAgent"]> & object) => {
-    const provider = config.providers.find((p) => p.id === agent.providerId);
+    const registryModel = agent.modelRegistryId ? store.getModel(agent.modelRegistryId) : null;
+    const provider = store.getProviderConfig(registryModel?.providerId ?? agent.providerId);
     return {
       ...agent,
       providerLabel: provider ? provider.label : agent.providerId,
-      effectiveModel: agent.model.length > 0 ? agent.model : (provider?.model ?? ""),
+      effectiveModel:
+        registryModel?.modelId ?? (agent.model.length > 0 ? agent.model : (provider?.model ?? "")),
+      registryModel: registryModel
+        ? {
+            id: registryModel.id,
+            label: registryModel.label,
+            providerId: registryModel.providerId,
+            modelId: registryModel.modelId,
+            enabled: registryModel.enabled,
+          }
+        : null,
     };
   };
 
@@ -637,18 +884,6 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return matches.some((m) => m.enabled);
   }
 
-  function enforceSpendingLimit(): void {
-    const settings = store.getOrchestrationSettings();
-    if (settings.spendingLimitUsd === null) return;
-    const spent = store.usageSummary().estimatedCostUsd ?? 0;
-    if (spent >= settings.spendingLimitUsd) {
-      throw new ProviderError(
-        `Spending limit reached ($${spent.toFixed(4)} of $${settings.spendingLimitUsd.toFixed(4)}). Increase or clear spendingLimitUsd in Settings before making more model calls.`,
-        402,
-      );
-    }
-  }
-
   /** Overlay built-in tool registry state onto the baseline OpenCode ruleset. */
   function buildEffectiveCodingPermissions(): PermissionRule[] {
     const rules: PermissionRule[] = CODING_PERMISSIONS.map((r) => ({ ...r }));
@@ -721,9 +956,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     }
   }
 
+  function findRoutingRuleForTask(taskType: string) {
+    const rules = store
+      .listRoutingRules()
+      .filter((r) => r.taskType === taskType && r.enabled)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return rules[0] ?? null;
+  }
+
   function resolveRoute(taskType: string) {
-    const rules = store.listRoutingRules().filter((r) => r.taskType === taskType);
-    const rule = rules.find((r) => r.enabled) ?? null;
+    const rule = findRoutingRuleForTask(taskType);
     if (!rule) {
       return {
         taskType,
@@ -841,13 +1083,18 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const dCost = Math.max(0, totalCost - stored.recordedCostUsd);
       if (dIn > 0 || dOut > 0 || dCost > 0) {
         store.recordUsage({
+          requestId: randomUUID(),
+          taskId: stored.id,
           provider: stored.providerId,
           model: stored.modelId,
           source: "opencode-coding-agent",
           promptTokens: dIn,
           completionTokens: dOut,
           totalTokens: dIn + dOut,
-          estimatedCostUsd: dCost,
+          reportedCostUsd: dCost,
+          costSource: "reported",
+          latencyMs: null,
+          throughputTps: null,
         });
         store.updateCodingSession(stored.id, {
           recordedInputTokens: totalIn,
@@ -864,7 +1111,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       } else if (status === "failed") {
         const clean = sanitizeMessage(errorDetail);
         store.createInbox("task_failed", `Coding agent failed: ${stored.title}`, clean);
-        store.recordError(stored.providerId, 502, clean);
+        store.recordError(stored.providerId, 502, clean, stored.modelId);
       } else {
         store.createInbox(
           "system",
@@ -874,10 +1121,142 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
     }
     const terminal = status === "completed" || status === "failed" || status === "interrupted";
+    if (terminal) budgetTracker.release(`coding-${stored.id}`);
     store.updateCodingSession(
       stored.id,
       terminal ? { status, runStartedAt: null } : { status },
     );
+  }
+
+  async function runRouteSelection(params: Record<string, unknown>) {
+    const taskType =
+      typeof params.taskType === "string" && params.taskType.trim()
+        ? params.taskType.trim().slice(0, 80)
+        : "general";
+    const rule = findRoutingRuleForTask(taskType);
+    const ruleReq = rule?.requirements ?? {};
+    const boolFrom = (key: string): boolean | undefined => {
+      const v = params[key] !== undefined ? params[key] : ruleReq[key];
+      if (v === true || v === "true" || v === "1") return true;
+      if (v === false || v === "false" || v === "0") return false;
+      return undefined;
+    };
+    const requirements: RouteRequirements = {};
+    const needsTools = boolFrom("needsTools");
+    if (needsTools !== undefined) requirements.needsTools = needsTools;
+    const needsStructuredOutput = boolFrom("needsStructuredOutput");
+    if (needsStructuredOutput !== undefined) requirements.needsStructuredOutput = needsStructuredOutput;
+    const localOnly = boolFrom("localOnly");
+    if (localOnly !== undefined) requirements.localOnly = localOnly;
+    const privacyRestricted = boolFrom("privacyRestricted");
+    if (privacyRestricted !== undefined) requirements.privacyRestricted = privacyRestricted;
+    const minCtxRaw =
+      params.minContextTokens !== undefined ? params.minContextTokens : ruleReq.minContextTokens;
+    if (minCtxRaw !== undefined && minCtxRaw !== null && minCtxRaw !== "") {
+      const minCtx = Number(minCtxRaw);
+      if (!Number.isInteger(minCtx) || minCtx < 0 || minCtx > 100_000_000) {
+        throw new ProviderError('Field "minContextTokens" must be a non-negative integer', 400);
+      }
+      requirements.minContextTokens = minCtx;
+    }
+    const strategy = parseRoutingStrategy(
+      params.strategy !== undefined ? params.strategy : rule?.strategy,
+      params.modelRegistryId ? "manual" : "low_cost",
+    );
+    const requestedManual =
+      typeof params.modelRegistryId === "string" && params.modelRegistryId.trim()
+        ? params.modelRegistryId.trim()
+        : null;
+    if (requestedManual && !store.getModel(requestedManual)) {
+      throw new ProviderError(`Unknown model profile: ${requestedManual}`, 400);
+    }
+    let effectiveManual = requestedManual ?? rule?.modelRegistryId ?? null;
+    if (strategy === "manual" && !effectiveManual && rule?.agentId) {
+      const agent = store.getAgent(rule.agentId);
+      if (agent) {
+        if (agent.modelRegistryId) effectiveManual = agent.modelRegistryId;
+        else {
+          const provider = agent.providerId ? resolveProvider(agent.providerId) : null;
+          const match = store.findModel(agent.providerId, agent.model || provider?.model || "");
+          if (match) effectiveManual = match.id;
+        }
+      }
+    }
+
+    const resolvedProviders = new Map(resolveProviders().map((p) => [p.id, p]));
+    const allModels = store.listModels();
+    const uniqueProviderIds = [
+      ...new Set(
+        allModels
+          .filter((m) => m.enabled)
+          .map((m) => m.providerId)
+          .filter((pid) => {
+            const p = resolvedProviders.get(pid);
+            return Boolean(p && p.enabled && p.available);
+          }),
+      ),
+    ];
+    const statusEntries = await Promise.all(
+      uniqueProviderIds.map(async (pid) => {
+        const p = resolvedProviders.get(pid)!;
+        return [pid, await testProviderConnection(toProviderConfig(p), fetchImpl)] as const;
+      }),
+    );
+    const statusMap = new Map<string, ProviderStatus>(statusEntries);
+    const routeModels: RouteModelInput[] = allModels.map((model) => {
+      const provider = resolvedProviders.get(model.providerId);
+      const runtime = model.runtimeId
+        ? store.getRuntime(model.runtimeId)
+        : provider?.runtimeId
+          ? store.getRuntime(provider.runtimeId)
+          : null;
+      if (!provider) {
+        return {
+          model,
+          provider: {
+            id: model.providerId,
+            label: model.providerId,
+            kind: "openai-compatible" as const,
+            baseUrl: "",
+            model: model.modelId,
+            requiresApiKey: false,
+            enabled: false,
+            category: "cloud" as const,
+            description: "Missing provider",
+            apiKeyEnv: null,
+            runtimeId: null,
+            isBuiltin: false,
+            updatedAt: "",
+            available: false,
+          },
+          runtime,
+          status: null,
+          observations: store.getModelObservations(model.providerId, model.modelId),
+          price: resolveModelPrice(model, model.modelId, config.pricing),
+        };
+      }
+      return {
+        model,
+        provider,
+        runtime,
+        status: statusMap.get(model.providerId) ?? null,
+        observations: store.getModelObservations(model.providerId, model.modelId),
+        price: resolveModelPrice(model, model.modelId, config.pricing),
+      };
+    });
+    const usage = store.usageSummary();
+    const settings = store.getOrchestrationSettings();
+    const budget = budgetTracker.snapshot(usage, settings);
+    const result = selectRoute({
+      taskType,
+      strategy,
+      requirements,
+      models: routeModels,
+      rule,
+      manualModelRegistryId: effectiveManual,
+      budget,
+    });
+    return { ...result, rule };
   }
 
   const server = createServer((req, res) => {
@@ -928,20 +1307,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     // --- Providers ------------------------------------------------------
     if (path === "/api/providers" && method === "GET") {
-      const registry = new Map(store.listProviderConfigs().map((p) => [p.id, p]));
       sendJson(res, 200, {
         defaultProvider: config.defaultProvider,
-        providers: publicProviders(config).map((p) => ({
-          ...p,
-          enabled: registry.get(p.id)?.enabled ?? true,
-        })),
+        providers: resolveProviders().map(publicProviderView),
       });
       return;
     }
 
     if (path === "/api/providers/status" && (method === "POST" || method === "GET")) {
       const statuses = await Promise.all(
-        config.providers.map((p) => testProviderConnection(p, fetchImpl)),
+        resolveProviders().map((p) => testProviderConnection(toProviderConfig(p), fetchImpl)),
       );
       sendJson(res, 200, { statuses });
       return;
@@ -959,14 +1334,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 405, { error: "Method not allowed" });
         return;
       }
-      const provider = config.providers.find((p) => p.id === providerId);
+      const provider = resolveProvider(providerId);
       if (!provider) {
         sendJson(res, 404, { error: `Unknown provider: ${providerId}` });
         return;
       }
       if (action === "infer") {
         if (!provider.available) {
-          sendJson(res, 200, await testProviderInference(provider, fetchImpl));
+          sendJson(res, 200, await testProviderInference(toProviderConfig(provider), fetchImpl));
           return;
         }
         if (!isProviderEnabled(provider.id)) {
@@ -978,35 +1353,66 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             400,
           );
         }
-        enforceSpendingLimit();
-        const result = await testProviderInference(provider, fetchImpl);
-        if (result.status === "inference-ready") {
-          recordUsageFor(
-            store,
-            config,
-            {
-              provider: provider.id,
-              model: provider.model,
-              reply: result.reply ?? "",
-              ...(result.usage ? { usage: result.usage } : {}),
-            },
-            "inference-test",
-          );
-        } else if (result.status === "error" || result.status === "disconnected") {
-          recordProviderFailure(store, provider.id, 502, result.message);
+        const modelRecord = store.findModel(provider.id, provider.model);
+        const price = resolveModelPrice(modelRecord, provider.model, config.pricing);
+        const requestId = randomUUID();
+        const settings = store.getOrchestrationSettings();
+        const reservation = estimateReservationUsd(price, 34, 8);
+        checkBudgetOrThrow({
+          tracker: budgetTracker,
+          usage: store.usageSummary(),
+          settings,
+          reservedUsd: reservation,
+          requestKey: requestId,
+          modelLabel: `${provider.id}/${provider.model}`,
+        });
+        const inferStartedAt = Date.now();
+        try {
+          const result = await testProviderInference(toProviderConfig(provider), fetchImpl);
+          if (result.status === "inference-ready") {
+            recordUsageFor(
+              store,
+              config,
+              {
+                provider: provider.id,
+                model: provider.model,
+                reply: result.reply ?? "",
+                ...(result.usage ? { usage: result.usage } : {}),
+              },
+              {
+                source: "inference-test",
+                requestId,
+                price,
+                modelRecord,
+                configuredModelId: provider.model,
+                latencyMs: Date.now() - inferStartedAt,
+              },
+            );
+          } else if (result.status === "error" || result.status === "disconnected") {
+            recordProviderFailure(store, provider.id, 502, result.message, provider.model);
+          }
+          sendJson(res, 200, result);
+        } finally {
+          budgetTracker.release(requestId);
         }
-        sendJson(res, 200, result);
         return;
       }
-      sendJson(res, 200, await testProviderConnection(provider, fetchImpl));
+      sendJson(res, 200, await testProviderConnection(toProviderConfig(provider), fetchImpl));
       return;
     }
 
     // --- Universal orchestration registries -----------------------------
     if (path === "/api/registry" && method === "GET") {
       sendJson(res, 200, {
-        providers: store.listProviderConfigs(),
-        models: store.listModels(),
+        providers: store.listProviderConfigs().map((record) => {
+          const resolved = resolveProvider(record.id);
+          return {
+            ...record,
+            available: resolved?.available ?? false,
+            hasApiKey: Boolean(resolved?.available && record.requiresApiKey),
+          };
+        }),
+        models: store.listModels().map(enrichModel),
         runtimes: store.listRuntimes(),
         tools: store.listTools(),
         verificationPolicies: store.listVerificationPolicies(),
@@ -1016,22 +1422,215 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
-    const registryProviderMatch = /^\/api\/registry\/providers\/([^/]+)$/.exec(path);
-    if (registryProviderMatch && method === "PATCH") {
-      const id = decodeParam(registryProviderMatch[1]!);
-      if (id === null) throw new ProviderError("Invalid provider id", 400);
+    if (path === "/api/registry/providers" && method === "GET") {
+      sendJson(res, 200, {
+        providers: store.listProviderConfigs().map((record) => {
+          const resolved = resolveProvider(record.id);
+          return {
+            ...record,
+            available: resolved?.available ?? false,
+            hasApiKey: Boolean(resolved?.available && record.requiresApiKey),
+          };
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/registry/providers" && method === "POST") {
       const body = await readJsonObject(req, res);
       if (body === null) return;
-      const enabled = getBooleanField(body, "enabled");
-      if (enabled === undefined) {
-        throw new ProviderError('Field "enabled" is required', 400);
+      const label = getString(body, "label", { required: true, max: 120 })!;
+      const rawId = getString(body, "id", { max: 80 });
+      const id = rawId && rawId.length > 0 ? rawId : slugify(label);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+        throw new ProviderError(
+          'Provider id must start with a lowercase letter/digit and contain only a-z, 0-9, dot, underscore or hyphen',
+          400,
+        );
       }
-      const updated = store.updateProviderConfig(id, { enabled });
-      if (!updated) {
-        sendJson(res, 404, { error: `Unknown provider: ${id}` });
+      const kind = body.kind;
+      if (kind !== "openai-compatible" && kind !== "anthropic") {
+        throw new ProviderError('Field "kind" must be "openai-compatible" or "anthropic"', 400);
+      }
+      const category = body.category === "local" ? "local" : "cloud";
+      const baseUrl = getString(body, "baseUrl", { required: true, max: 500 })!;
+      try {
+        const parsed = new URL(baseUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("bad protocol");
+      } catch {
+        throw new ProviderError('Field "baseUrl" must be an http(s) URL', 400);
+      }
+      const model = getString(body, "model", { required: true, max: 200 })!;
+      const requiresApiKey = getBooleanField(body, "requiresApiKey") ?? false;
+      const apiKeyEnv = getString(body, "apiKeyEnv", { max: 120 }) || null;
+      if (apiKeyEnv !== null && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
+        throw new ProviderError(
+          'Field "apiKeyEnv" must be an environment variable name (letters, digits, underscore)',
+          400,
+        );
+      }
+      if (requiresApiKey && apiKeyEnv === null) {
+        throw new ProviderError(
+          'Field "apiKeyEnv" is required when "requiresApiKey" is true',
+          400,
+        );
+      }
+      const description = getString(body, "description", { max: 1000 }) ?? "";
+      const runtimeId = getNullableId(body, "runtimeId") ?? null;
+      if (runtimeId && !store.getRuntime(runtimeId)) {
+        throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
+      }
+      const enabled = getBooleanField(body, "enabled");
+      let created;
+      try {
+        created = store.createProviderConfig({
+          id,
+          label,
+          kind,
+          category,
+          baseUrl,
+          model,
+          requiresApiKey,
+          apiKeyEnv,
+          description,
+          runtimeId,
+          enabled,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Provider already exists")) {
+          throw new ProviderError(err.message, 409);
+        }
+        if (err instanceof Error && err.message.startsWith("Unknown runtime")) {
+          throw new ProviderError(err.message, 400);
+        }
+        throw err;
+      }
+      let modelProfile = store.findModel(id, model);
+      if (!modelProfile) {
+        modelProfile = store.createModel({
+          providerId: id,
+          modelId: model,
+          label: `${label} (${model})`,
+          tags: [category],
+          runtimeId,
+        });
+      }
+      sendJson(res, 201, { provider: created, model: modelProfile });
+      return;
+    }
+
+    const registryProviderMatch = /^\/api\/registry\/providers\/([^/]+)$/.exec(path);
+    if (registryProviderMatch) {
+      const id = decodeParam(registryProviderMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid provider id", 400);
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const existing = store.getProviderConfig(id);
+        if (!existing) {
+          sendJson(res, 404, { error: `Unknown provider: ${id}` });
+          return;
+        }
+        if (existing.isBuiltin) {
+          const extraKeys = Object.keys(body).filter((k) => k !== "enabled");
+          if (extraKeys.length > 0) {
+            throw new ProviderError(
+              `Built-in provider "${id}" settings come from .env; only "enabled" can be changed here`,
+              400,
+            );
+          }
+          const enabled = getBooleanField(body, "enabled");
+          if (enabled === undefined) {
+            throw new ProviderError('Field "enabled" is required', 400);
+          }
+          sendJson(res, 200, store.updateProviderConfig(id, { enabled }));
+          return;
+        }
+        const changes: Parameters<ConversationStore["updateProviderConfig"]>[1] = {};
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        if (body.label !== undefined) {
+          changes.label = getString(body, "label", { required: true, max: 120 });
+        }
+        if (body.kind !== undefined) {
+          if (body.kind !== "openai-compatible" && body.kind !== "anthropic") {
+            throw new ProviderError(
+              'Field "kind" must be "openai-compatible" or "anthropic"',
+              400,
+            );
+          }
+          changes.kind = body.kind;
+        }
+        if (body.category !== undefined) {
+          if (body.category !== "local" && body.category !== "cloud") {
+            throw new ProviderError('Field "category" must be "local" or "cloud"', 400);
+          }
+          changes.category = body.category;
+        }
+        if (body.baseUrl !== undefined) {
+          const baseUrl = getString(body, "baseUrl", { required: true, max: 500 })!;
+          try {
+            const parsed = new URL(baseUrl);
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+              throw new Error("bad protocol");
+            }
+          } catch {
+            throw new ProviderError('Field "baseUrl" must be an http(s) URL', 400);
+          }
+          changes.baseUrl = baseUrl;
+        }
+        if (body.model !== undefined) {
+          changes.model = getString(body, "model", { required: true, max: 200 });
+        }
+        if (body.requiresApiKey !== undefined) {
+          changes.requiresApiKey = getBooleanField(body, "requiresApiKey");
+        }
+        if (body.apiKeyEnv !== undefined) {
+          const apiKeyEnv = getString(body, "apiKeyEnv", { max: 120 });
+          if (apiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
+            throw new ProviderError(
+              'Field "apiKeyEnv" must be an environment variable name (letters, digits, underscore)',
+              400,
+            );
+          }
+          changes.apiKeyEnv = apiKeyEnv || null;
+        }
+        if (body.description !== undefined) {
+          changes.description = getString(body, "description", { max: 1000 });
+        }
+        if (body.runtimeId !== undefined) {
+          const runtimeId = getNullableId(body, "runtimeId");
+          if (runtimeId && !store.getRuntime(runtimeId)) {
+            throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
+          }
+          changes.runtimeId = runtimeId;
+        }
+        sendJson(res, 200, store.updateProviderConfig(id, changes));
         return;
       }
-      sendJson(res, 200, updated);
+      if (method === "DELETE") {
+        const existing = store.getProviderConfig(id);
+        if (!existing) {
+          sendJson(res, 404, { error: `Unknown provider: ${id}` });
+          return;
+        }
+        if (existing.isBuiltin) {
+          throw new ProviderError(
+            `Built-in provider "${id}" cannot be deleted; disable it instead`,
+            400,
+          );
+        }
+        const referencing = store.listModels().filter((m) => m.providerId === id);
+        if (referencing.length > 0) {
+          throw new ProviderError(
+            `Provider "${id}" still has ${referencing.length} model profile(s); delete or reassign them first`,
+            400,
+          );
+        }
+        store.deleteProviderConfig(id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
       return;
     }
 
@@ -1050,8 +1649,27 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const capabilities = getObjectField(body, "capabilities");
       const settings = getObjectField(body, "settings");
       const tags = getStringArray(body, "tags");
+      const contextLimit = getNumberField(body, "contextLimit", {
+        min: 1,
+        max: 100_000_000,
+        integer: true,
+        allowNull: true,
+      });
+      const outputLimit = getNumberField(body, "outputLimit", {
+        min: 1,
+        max: 100_000_000,
+        integer: true,
+        allowNull: true,
+      });
+      const supportsTools = getNullableBooleanField(body, "supportsTools");
+      const supportsStructuredOutput = getNullableBooleanField(body, "supportsStructuredOutput");
       const inputPricePer1M = getNumberField(body, "inputPricePer1M", { allowNull: true });
       const outputPricePer1M = getNumberField(body, "outputPricePer1M", { allowNull: true });
+      const pricingCurrency = getString(body, "pricingCurrency", { max: 3 }) || "USD";
+      if (!/^[A-Z]{3}$/.test(pricingCurrency)) {
+        throw new ProviderError('Field "pricingCurrency" must be a 3-letter code like USD', 400);
+      }
+      const pricingSource = getString(body, "pricingSource", { max: 60 }) || (inputPricePer1M !== null && inputPricePer1M !== undefined ? "manual" : "unknown");
       const runtimeId = getNullableId(body, "runtimeId");
       if (runtimeId && !store.getRuntime(runtimeId)) {
         throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
@@ -1065,8 +1683,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           capabilities,
           settings,
           tags,
+          contextLimit,
+          outputLimit,
+          supportsTools,
+          supportsStructuredOutput,
           inputPricePer1M,
           outputPricePer1M,
+          pricingCurrency,
+          pricingSource,
           runtimeId,
         });
         sendJson(res, 201, created);
@@ -1109,6 +1733,38 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (body.capabilities !== undefined) changes.capabilities = getObjectField(body, "capabilities");
         if (body.settings !== undefined) changes.settings = getObjectField(body, "settings");
         if (body.tags !== undefined) changes.tags = getStringArray(body, "tags") ?? [];
+        if (body.contextLimit !== undefined) {
+          changes.contextLimit = getNumberField(body, "contextLimit", {
+            min: 1,
+            max: 100_000_000,
+            integer: true,
+            allowNull: true,
+          });
+        }
+        if (body.outputLimit !== undefined) {
+          changes.outputLimit = getNumberField(body, "outputLimit", {
+            min: 1,
+            max: 100_000_000,
+            integer: true,
+            allowNull: true,
+          });
+        }
+        if (body.supportsTools !== undefined) {
+          changes.supportsTools = getNullableBooleanField(body, "supportsTools");
+        }
+        if (body.supportsStructuredOutput !== undefined) {
+          changes.supportsStructuredOutput = getNullableBooleanField(body, "supportsStructuredOutput");
+        }
+        if (body.pricingCurrency !== undefined) {
+          const currency = getString(body, "pricingCurrency", { required: true, max: 3 })!;
+          if (!/^[A-Z]{3}$/.test(currency)) {
+            throw new ProviderError('Field "pricingCurrency" must be a 3-letter code like USD', 400);
+          }
+          changes.pricingCurrency = currency;
+        }
+        if (body.pricingSource !== undefined) {
+          changes.pricingSource = getString(body, "pricingSource", { required: true, max: 60 });
+        }
         if (body.inputPricePer1M !== undefined) {
           changes.inputPricePer1M = getNumberField(body, "inputPricePer1M", { allowNull: true });
         }
@@ -1146,6 +1802,46 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/models" && method === "GET") {
+      sendJson(res, 200, { models: store.listModels().map(enrichModel) });
+      return;
+    }
+
+    const modelCheckMatch = /^\/api\/models\/([^/]+)\/check$/.exec(path);
+    if (modelCheckMatch && (method === "POST" || method === "GET")) {
+      const id = decodeParam(modelCheckMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid model id", 400);
+      const model = store.getModel(id);
+      if (!model) {
+        sendJson(res, 404, { error: `Unknown model: ${id}` });
+        return;
+      }
+      const provider = resolveProvider(model.providerId);
+      if (!provider) {
+        throw new ProviderError(`Unknown provider for model: ${model.providerId}`, 400);
+      }
+      // Connection check only (GET /models or /v1/models); never sends an inference prompt.
+      const status = await testProviderConnection(
+        toProviderConfig({ ...provider, model: model.modelId }),
+        fetchImpl,
+      );
+      sendJson(res, 200, { model: enrichModel(model), status });
+      return;
+    }
+
+    const modelDetailMatch = /^\/api\/models\/([^/]+)$/.exec(path);
+    if (modelDetailMatch && method === "GET") {
+      const id = decodeParam(modelDetailMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid model id", 400);
+      const model = store.getModel(id);
+      if (!model) {
+        sendJson(res, 404, { error: `Unknown model: ${id}` });
+        return;
+      }
+      sendJson(res, 200, enrichModel(model));
       return;
     }
 
@@ -1416,12 +2112,24 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const agentId = getNullableId(body, "agentId") ?? null;
       const modelRegistryId = getNullableId(body, "modelRegistryId") ?? null;
       validateRoutingRefs(agentId, modelRegistryId);
+      const strategy = parseRoutingStrategy(body.strategy, "manual");
+      const requirements = parseRouteRequirements(body.requirements);
+      const fallbackModelIds = parseFallbackModels(body.fallbackModelIds, store);
       const enabled = getBooleanField(body, "enabled");
       const notes = getString(body, "notes", { max: 1000 }) ?? "";
       sendJson(
         res,
         201,
-        store.createRoutingRule({ taskType, agentId, modelRegistryId, enabled, notes }),
+        store.createRoutingRule({
+          taskType,
+          agentId,
+          modelRegistryId,
+          strategy,
+          requirements,
+          fallbackModelIds,
+          enabled,
+          notes,
+        }),
       );
       return;
     }
@@ -1440,6 +2148,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (body.agentId !== undefined) changes.agentId = getNullableId(body, "agentId");
         if (body.modelRegistryId !== undefined) {
           changes.modelRegistryId = getNullableId(body, "modelRegistryId");
+        }
+        if (body.strategy !== undefined) {
+          changes.strategy = parseRoutingStrategy(body.strategy, "manual");
+        }
+        if (body.requirements !== undefined) {
+          changes.requirements = parseRouteRequirements(body.requirements);
+        }
+        if (body.fallbackModelIds !== undefined) {
+          changes.fallbackModelIds = parseFallbackModels(body.fallbackModelIds, store);
         }
         if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
         if (body.notes !== undefined) changes.notes = getString(body, "notes", { max: 1000 });
@@ -1476,6 +2193,31 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    if (path === "/api/routing/select" && (method === "GET" || method === "POST")) {
+      const params: Record<string, unknown> = {};
+      if (method === "GET") {
+        for (const key of [
+          "taskType",
+          "strategy",
+          "modelRegistryId",
+          "needsTools",
+          "needsStructuredOutput",
+          "minContextTokens",
+          "localOnly",
+          "privacyRestricted",
+        ]) {
+          const v = url.searchParams.get(key);
+          if (v !== null) params[key] = v;
+        }
+      } else {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        Object.assign(params, body);
+      }
+      sendJson(res, 200, await runRouteSelection(params));
+      return;
+    }
+
     if (path === "/api/registry/orchestration" && method === "GET") {
       sendJson(res, 200, store.getOrchestrationSettings());
       return;
@@ -1505,6 +2247,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           max: 1_000_000,
         });
       }
+      if (body.perTaskSpendingLimitUsd !== undefined) {
+        changes.perTaskSpendingLimitUsd = getNumberField(body, "perTaskSpendingLimitUsd", {
+          allowNull: true,
+          min: 0,
+          max: 1_000_000,
+        });
+      }
       sendJson(res, 200, store.updateOrchestrationSettings(changes));
       return;
     }
@@ -1516,10 +2265,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         app: "ZenAgentic",
         version: APP_VERSION,
         counts: store.dashboardCounts(),
-        providers: publicProviders(config).map((p) => ({
-          ...p,
-          enabled: store.getProviderConfig(p.id)?.enabled ?? true,
-        })),
+        providers: resolveProviders().map(publicProviderView),
         defaultProvider: config.defaultProvider,
         orchestration: store.getOrchestrationSettings(),
         recentConversations: store.listConversations().slice(0, 5),
@@ -1528,7 +2274,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         agents: store.listAgents(),
         usage: {
           ...usage,
-          pricingModels: Object.keys(config.pricing),
+          pricingModels: configuredPricingModels(),
         },
         recentErrors: store.listErrors(5),
         errorCount: store.errorCount(),
@@ -1750,11 +2496,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       const role: AgentRole = body.role;
       const description = getString(body, "description", { max: 2000 }) ?? "";
-      const providerId = getString(body, "providerId", { max: 80 }) ?? "local-qwen";
-      if (!config.providers.some((p) => p.id === providerId)) {
+      const modelRegistryId = getNullableId(body, "modelRegistryId") ?? null;
+      const registryModel = modelRegistryId ? store.getModel(modelRegistryId) : null;
+      if (modelRegistryId && !registryModel) {
+        throw new ProviderError(`Unknown model profile: ${modelRegistryId}`, 400);
+      }
+      const providerId =
+        getString(body, "providerId", { max: 80 }) ?? registryModel?.providerId ?? "local-qwen";
+      if (!resolveProvider(providerId)) {
         throw new ProviderError(`Unknown provider: ${providerId}`, 400);
       }
-      const model = getString(body, "model", { max: 120 }) ?? "";
+      const model = getString(body, "model", { max: 120 }) ?? registryModel?.modelId ?? "";
       const permissions = getStringArray(body, "permissions") ?? [];
       const created = store.createAgent({
         name,
@@ -1762,6 +2514,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         description,
         providerId,
         model,
+        modelRegistryId,
         permissions,
       });
       sendJson(res, 201, enrichAgent(created));
@@ -1793,6 +2546,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           description?: string;
           providerId?: string;
           model?: string;
+          modelRegistryId?: string | null;
           permissions?: string[];
         } = {};
         if (body.name !== undefined) {
@@ -1809,13 +2563,27 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         if (body.providerId !== undefined) {
           const providerId = getString(body, "providerId", { required: true, max: 80 })!;
-          if (!config.providers.some((p) => p.id === providerId)) {
+          if (!resolveProvider(providerId)) {
             throw new ProviderError(`Unknown provider: ${providerId}`, 400);
           }
           changes.providerId = providerId;
         }
         if (body.model !== undefined) {
           changes.model = getString(body, "model", { max: 120 });
+        }
+        if (body.modelRegistryId !== undefined) {
+          const modelRegistryId = getNullableId(body, "modelRegistryId");
+          if (modelRegistryId) {
+            const registryModel = store.getModel(modelRegistryId);
+            if (!registryModel) {
+              throw new ProviderError(`Unknown model profile: ${modelRegistryId}`, 400);
+            }
+            changes.modelRegistryId = modelRegistryId;
+            if (body.providerId === undefined) changes.providerId = registryModel.providerId;
+            if (body.model === undefined) changes.model = registryModel.modelId;
+          } else {
+            changes.modelRegistryId = null;
+          }
         }
         if (body.permissions !== undefined) {
           changes.permissions = getStringArray(body, "permissions") ?? [];
@@ -2016,7 +2784,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (path === "/api/usage" && method === "GET") {
       sendJson(res, 200, {
         ...store.usageSummary(),
-        pricingModels: Object.keys(config.pricing),
+        pricingModels: configuredPricingModels(),
       });
       return;
     }
@@ -2218,28 +2986,123 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         conversationId = body.conversationId;
       }
 
-      const providerId =
-        typeof body.provider === "string" && body.provider.length > 0
+      let registryModel: ModelRecord | null = null;
+      let routingMeta: Record<string, unknown> | null = null;
+      if (
+        body.routeTaskType !== undefined &&
+        body.routeTaskType !== null &&
+        (body.modelRegistryId === undefined || body.modelRegistryId === null)
+      ) {
+        if (typeof body.routeTaskType !== "string" || body.routeTaskType.trim() === "") {
+          throw new ProviderError('Field "routeTaskType" must be a non-empty string', 400);
+        }
+        const routeParams: Record<string, unknown> = { taskType: body.routeTaskType.trim() };
+        if (
+          typeof body.routeRequirements === "object" &&
+          body.routeRequirements !== null &&
+          !Array.isArray(body.routeRequirements)
+        ) {
+          Object.assign(routeParams, body.routeRequirements as Record<string, unknown>);
+        }
+        const routeResult = await runRouteSelection(routeParams);
+        if (!routeResult.selected) {
+          const escalation = routeResult.escalation
+            ? ` Escalation recommendation (requires approval): ${routeResult.escalation.label} — ${routeResult.escalation.reason}`
+            : "";
+          throw new ProviderError(
+            `No eligible model for route "${String(routeParams.taskType)}": ${routeResult.selectionReason}.${escalation}`,
+            400,
+          );
+        }
+        registryModel = store.getModel(routeResult.selected.id);
+        if (!registryModel) {
+          throw new ProviderError(
+            `Route selected a model that is no longer in the registry: ${routeResult.selected.id}`,
+            400,
+          );
+        }
+        routingMeta = {
+          taskType: routeResult.taskType,
+          strategy: routeResult.strategy,
+          selectedModelId: routeResult.selected.id,
+          selectedLabel: routeResult.selected.label,
+          reason: routeResult.selectionReason,
+          requirements: routeResult.requirements,
+        };
+      } else if (body.modelRegistryId !== undefined && body.modelRegistryId !== null) {
+        if (typeof body.modelRegistryId !== "string" || body.modelRegistryId.length === 0) {
+          throw new ProviderError('Field "modelRegistryId" must be a non-empty string', 400);
+        }
+        registryModel = store.getModel(body.modelRegistryId);
+        if (!registryModel) {
+          throw new ProviderError(`Unknown model profile: ${body.modelRegistryId}`, 400);
+        }
+      }
+      const providerId = registryModel
+        ? registryModel.providerId
+        : typeof body.provider === "string" && body.provider.length > 0
           ? body.provider
           : config.defaultProvider;
-      const provider = config.providers.find((p) => p.id === providerId);
-      if (!provider) {
+      const resolved = resolveProvider(providerId);
+      if (!resolved) {
         sendJson(res, 400, { error: `Unknown provider: ${providerId}` });
         return;
       }
-      if (!isProviderEnabled(provider.id)) {
-        throw new ProviderError(`Provider "${provider.id}" is disabled in the provider registry.`, 400);
+      if (!resolved.enabled) {
+        throw new ProviderError(`Provider "${resolved.id}" is disabled in the provider registry.`, 400);
       }
-      if (!isModelEnabled(provider.id, provider.model)) {
+      const targetModelId = registryModel ? registryModel.modelId : resolved.model;
+      if (registryModel && !registryModel.enabled) {
         throw new ProviderError(
-          `Model "${provider.id}/${provider.model}" is disabled in the model registry.`,
+          `Model "${registryModel.id}" is disabled in the model registry.`,
           400,
         );
       }
-      enforceSpendingLimit();
+      if (!isModelEnabled(resolved.id, targetModelId)) {
+        throw new ProviderError(
+          `Model "${resolved.id}/${targetModelId}" is disabled in the model registry.`,
+          400,
+        );
+      }
+      const provider = { ...resolved, model: targetModelId };
+      const modelRecord = registryModel ?? store.findModel(resolved.id, targetModelId);
+      const price = resolveModelPrice(modelRecord, targetModelId, config.pricing);
+      const promptChars = typedMessages.reduce((n, m) => n + m.content.length, 0);
+      const maxOutput = modelRecord?.outputLimit ?? 1024;
+      const reservation = estimateReservationUsd(price, promptChars, maxOutput);
+      const requestId = randomUUID();
+      const taskId =
+        typeof body.taskId === "string" && body.taskId.trim().length > 0
+          ? body.taskId.trim()
+          : (conversationId ?? null);
+      const settings = store.getOrchestrationSettings();
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        taskUsage: taskId ? store.usageForTask(taskId) : null,
+        settings,
+        reservedUsd: reservation,
+        taskId,
+        requestKey: requestId,
+        modelLabel: `${provider.id}/${provider.model}`,
+      });
+      const startedAt = Date.now();
       try {
-        const result = await chat(provider, typedMessages, fetchImpl);
-        recordUsageFor(store, config, result, "chat");
+        const result = await chat(toProviderConfig(provider), typedMessages, fetchImpl, {
+          timeoutMs: settings.defaultTimeoutMs,
+          maxRetries: 1,
+        });
+        const latencyMs = Date.now() - startedAt;
+        recordUsageFor(store, config, result, {
+          source: "chat",
+          requestId,
+          taskId,
+          price,
+          modelRecord,
+          configuredModelId: provider.model,
+          latencyMs,
+          retries: result.retries ?? 0,
+        });
         if (conversationId) {
           const lastUser = typedMessages[typedMessages.length - 1]!;
           try {
@@ -2257,23 +3120,29 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             }
             throw err;
           }
-          sendJson(res, 200, { ...result, conversationId });
+          sendJson(res, 200, {
+            ...result,
+            conversationId,
+            ...(routingMeta ? { routing: routingMeta } : {}),
+          });
         } else {
-          sendJson(res, 200, result);
+          sendJson(res, 200, { ...result, ...(routingMeta ? { routing: routingMeta } : {}) });
         }
       } catch (err) {
         if (err instanceof ProviderError) {
           if (provider.available) {
-            recordProviderFailure(store, provider.id, err.status, err.message);
+            recordProviderFailure(store, provider.id, err.status, err.message, provider.model);
           }
           throw err;
         }
         const message = err instanceof Error ? err.message : String(err);
         const wrapped = `Provider request failed: ${message}`;
         if (provider.available) {
-          recordProviderFailure(store, provider.id, 502, wrapped);
+          recordProviderFailure(store, provider.id, 502, wrapped, provider.model);
         }
         throw new ProviderError(wrapped, 502);
+      } finally {
+        budgetTracker.release(requestId);
       }
       return;
     }
@@ -2398,7 +3267,6 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (!optionsData.agents.some((a) => a.id === agent)) {
         throw new ProviderError(`Agent not available: ${agent}`, 400);
       }
-      enforceSpendingLimit();
       const orchestration = store.getOrchestrationSettings();
       const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
       const activeMap = asRecord(activeResp.data);
@@ -2411,44 +3279,80 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           429,
         );
       }
-      const title = promptText.replace(/\s+/g, " ").trim().slice(0, 80);
-      const created = await client.createSession({
-        title,
-        agent,
-        model: { providerID: model.providerID, id: model.id },
-        directory,
-        permissions: buildEffectiveCodingPermissions(),
-        metadata: { zenagentic: true },
+      const codingModelRecord =
+        store
+          .listModels()
+          .find((m) => m.providerId === model.providerID && m.modelId === model.id) ?? null;
+      const codingPrice = resolveModelPrice(codingModelRecord, model.id, config.pricing);
+      const codingReservation = estimateReservationUsd(
+        codingPrice,
+        promptText.length,
+        codingModelRecord?.outputLimit ?? 2048,
+      );
+      const pendingKey = `coding-pending-${randomUUID()}`;
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        settings: orchestration,
+        reservedUsd: codingReservation,
+        requestKey: pendingKey,
+        modelLabel: `${model.providerID}/${model.id}`,
       });
-      const ocSession = asRecord(created.data);
-      const sessionId = String(ocSession.id ?? "");
-      if (!sessionId) throw new ProviderError("OpenCode did not return a session id", 502);
-      const stored = store.createCodingSession({
-        id: sessionId,
-        title: typeof ocSession.title === "string" && ocSession.title ? ocSession.title : title,
-        directory,
-        agent,
-        providerId: model.providerID,
-        modelId: model.id,
-        status: "starting",
-        latestPrompt: promptText,
-        timeoutMs: orchestration.defaultTimeoutMs,
-      });
+      let reservationSwapped = false;
+      let createdSessionId = "";
       try {
-        await client.prompt(sessionId, promptText);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        store.updateCodingSession(sessionId, { status: "failed" });
-        store.recordError(model.providerID, 502, sanitizeMessage(message));
-        store.createInbox(
-          "task_failed",
-          `Coding agent failed to start: ${stored.title}`,
-          sanitizeMessage(message),
-        );
-        throw err;
+        const title = promptText.replace(/\s+/g, " ").trim().slice(0, 80);
+        const created = await client.createSession({
+          title,
+          agent,
+          model: { providerID: model.providerID, id: model.id },
+          directory,
+          permissions: buildEffectiveCodingPermissions(),
+          metadata: { zenagentic: true },
+        });
+        const ocSession = asRecord(created.data);
+        const sessionId = String(ocSession.id ?? "");
+        if (!sessionId) throw new ProviderError("OpenCode did not return a session id", 502);
+        createdSessionId = sessionId;
+        budgetTracker.release(pendingKey);
+        budgetTracker.reserve(`coding-${sessionId}`, codingReservation ?? 0, sessionId);
+        reservationSwapped = true;
+        const stored = store.createCodingSession({
+          id: sessionId,
+          title: typeof ocSession.title === "string" && ocSession.title ? ocSession.title : title,
+          directory,
+          agent,
+          providerId: model.providerID,
+          modelId: model.id,
+          status: "starting",
+          latestPrompt: promptText,
+          timeoutMs: orchestration.defaultTimeoutMs,
+        });
+        try {
+          await client.prompt(sessionId, promptText);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          budgetTracker.release(`coding-${sessionId}`);
+          store.updateCodingSession(sessionId, { status: "failed" });
+          store.recordError(model.providerID, 502, sanitizeMessage(message), model.id);
+          store.createInbox(
+            "task_failed",
+            `Coding agent failed to start: ${stored.title}`,
+            sanitizeMessage(message),
+          );
+          throw err;
+        }
+        store.updateCodingSession(sessionId, {
+          status: "running",
+          runStartedAt: new Date().toISOString(),
+        });
+        sendJson(res, 201, { id: sessionId, session: store.getCodingSession(sessionId) });
+      } finally {
+        if (!reservationSwapped) budgetTracker.release(pendingKey);
+        if (createdSessionId && !store.getCodingSession(createdSessionId)) {
+          budgetTracker.release(`coding-${createdSessionId}`);
+        }
       }
-      store.updateCodingSession(sessionId, { status: "running" });
-      sendJson(res, 201, { id: sessionId, session: store.getCodingSession(sessionId) });
       return;
     }
 
@@ -2576,9 +3480,31 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const body = await readJsonObject(req, res);
       if (body === null) return;
       const text = getString(body, "text", { required: true, max: 20000 })!;
-      enforceSpendingLimit();
       const client = await requireOpenCodeClient();
-      await client.prompt(id, text);
+      const orchestration = store.getOrchestrationSettings();
+      const modelRecord = store.findModel(stored.providerId, stored.modelId);
+      const price = resolveModelPrice(modelRecord, stored.modelId, config.pricing);
+      const reservation = estimateReservationUsd(
+        price,
+        text.length,
+        modelRecord?.outputLimit ?? 2048,
+      );
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        taskUsage: store.usageForTask(id),
+        settings: orchestration,
+        reservedUsd: reservation,
+        taskId: id,
+        requestKey: `coding-${id}`,
+        modelLabel: `${stored.providerId}/${stored.modelId}`,
+      });
+      try {
+        await client.prompt(id, text);
+      } catch (err) {
+        budgetTracker.release(`coding-${id}`);
+        throw err;
+      }
       store.updateCodingSession(id, {
         status: "running",
         latestPrompt: text,

@@ -19,6 +19,7 @@ Built-in providers (`src/config.ts`):
 | Provider id | Label | Kind | Category | Default base URL | Default model | API key env |
 | --- | --- | --- | --- | --- | --- | --- |
 | `local-qwen` | Local Qwen | `openai-compatible` | `local` | `http://127.0.0.1:8080/v1` | `qwen2.5-7b-instruct` | none (`LOCAL_API_KEY` default `not-needed`) |
+| `ollama` | Ollama (local) | `openai-compatible` | `local` | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` | none (`OLLAMA_API_KEY` default `not-needed`) |
 | `deepseek` | DeepSeek | `openai-compatible` | `cloud` | `https://api.deepseek.com` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
 | `openai` | OpenAI | `openai-compatible` | `cloud` | `https://api.openai.com/v1` | `gpt-4o-mini` | `OPENAI_API_KEY` |
 | `claude` | Claude (Anthropic) | `anthropic` | `cloud` | `https://api.anthropic.com` | `claude-3-5-haiku-latest` | `CLAUDE_API_KEY` |
@@ -30,6 +31,64 @@ Built-in providers (`src/config.ts`):
 - Upstream HTTP errors become HTTP 502 in ZenAgentic. Chat errors are recorded in `error_records` (sanitized: `Bearer ...` and `sk-...` redacted) and added to the Inbox.
 - Optional pricing: `MODEL_PRICING` JSON in `.env`, USD per 1M tokens; see `src/pricing.ts`. Without pricing, `estimatedCostUsd` is `null` and the UI says pricing is not configured.
 - New backends: add a `ProviderKind` in `src/types.ts`, implement `chat`/`check`, call `registerBackend(...)`, and add a provider definition in `src/config.ts`.
+- Bounded retries: `/api/chat` calls `chat()` with `maxRetries: 1` and `timeoutMs` from orchestration settings (default 120000 ms); retries happen only for network errors or 429/5xx upstream responses, with a short backoff. Usage records store `retries` and latency.
+
+### Custom providers and API key resolution
+
+- `POST /api/registry/providers` registers a custom OpenAI-compatible or Anthropic endpoint (self-hosted, rented GPU, LAN server, etc.) with id, label, kind, category, base URL, default model, required API key flag, `apiKeyEnv` name, description and optional runtime. The API key itself is **never** stored.
+- Built-in providers are defined in `.env`; only their `enabled` flag can be toggled via the registry. Custom providers are fully persisted and editable via the registry API; deleting a custom provider requires deleting/reassigning its model profiles first.
+- API keys for custom providers are resolved at request time from `apiKeyEnv` in the merged `.env`/process environment. Adding a new key to `.env` requires a server restart to reload `.env`.
+- Model pricing resolution: model-registry input/output price wins when both are set (`source` = its `pricingSource` or `registry`); otherwise `MODEL_PRICING[modelId]` from config is used (`source` = `config`); otherwise pricing is unknown (null) and never treated as $0 while a spending limit is active.
+
+### Model registry profile fields
+
+Persisted per model in `models` (`/api/models`, `/api/registry/models`):
+- `providerId`, `modelId`, `label`, `enabled`
+- `capabilities` (declared JSON), `verifiedCapabilities` (JSON; `chat: true` is only set after a real successful reply), `lastVerifiedAt`
+- `settings` JSON
+- `contextLimit` / `outputLimit` (integer or `null` = unknown)
+- `supportsTools` / `supportsStructuredOutput` (boolean or `null` = unknown; never inferred from model names)
+- `inputPricePer1M` / `outputPricePer1M` (or `null`), `pricingCurrency` (default USD), `pricingSource`
+- `tags` (overlapping attributes: `open-weight`, `abliterated`, `frontier`, `local`, `cloud`, `self-hosted-gpu`, …)
+- `runtimeId` (deployment location; falls back to provider runtime)
+- `observations` (computed from usage/error records): requests/successes, failures, average latency ms, average throughput tok/s, estimated/reported/total cost, unknown-cost request count.
+- Enrichment by API: provider label/category/enabled/available, runtime id/kind/name.
+- `POST /api/models/:id/check` performs only the free connection check (`GET /models` or `/v1/models`) and never runs inference.
+
+## Intelligent routing
+
+Implemented in `src/routing.ts` (pure, deterministic, no AI call) and exposed via `POST/GET /api/routing/select`, optional `routeTaskType` on `/api/chat`, and the Settings routing preview. Precedence:
+
+1. **Hard gates** for every model profile:
+   - model `enabled`
+   - provider `enabled`, configured credentials (`available`), live connection status (`connected && authenticated`, model not reported missing)
+   - local-only/privacy-restricted ⇒ provider `category` must be `local`
+   - declared capabilities: `needsTools` requires `supportsTools === true`; `needsStructuredOutput` requires `supportsStructuredOutput === true`; `minContextTokens` requires a known `contextLimit >= required`
+   - budget: no unknown-pricing exclusion bypass; no model with unknown price when a limit is active; no overspend given recorded + pending costs
+2. **Strategy** among eligible models only:
+   - `manual` — rule/manual `modelRegistryId`; if ineligible, tries configured `fallbackModelIds` with explanation
+   - `low_cost` — lowest estimated cost score (`1000 input + 500 output` tokens at the model's price; unknown price sorts last)
+   - `low_latency` — lowest measured average latency from recorded usage (unknown latency sorts last)
+   - `local_only` / `privacy_restricted` — only local providers, then lowest cost/latency
+3. **Outputs**: `selected`, `selectionReason`, per-candidate `eligible`/`excludedReasons`/`selectionNote`, `fallback`, `escalation` (when nothing is eligible: recommended hard-capable model, reason, `requiresApproval: true`), `budget`, and the matched `rule`.
+4. Routing rules (`routing_rules`) persist `taskType`, `agentId`, `modelRegistryId`, `strategy`, `requirements` (`needsTools`, `needsStructuredOutput`, `minContextTokens`, `localOnly`, `privacyRestricted`) and `fallbackModelIds`. When multiple enabled rules share a `taskType`, the most recently updated one wins.
+- Per-agent model assignment: agents can store `modelRegistryId` (validated) in addition to `providerId`/`model`; effective model is shown in the Agents UI.
+- Automatic multi-agent dispatch of project tasks is **not implemented yet** (milestone 6); Chat supports `routeTaskType` to use the selector for a single request.
+
+## Usage, cost and budget management
+
+- `usage_events` records: `requestId`, `taskId` (conversation id or explicit chat `taskId`; coding session id for OpenCode), provider, model, source (`chat`, `inference-test`, `opencode-coding-agent`), prompt/completion/total tokens, estimated cost, reported cost, `costSource` (`estimated` / `reported` / `unavailable`), latency ms, throughput tok/s, retries, timestamp.
+- Provider responses supply tokens; OpenAI-compatible/Anthropic responses do not report a monetary cost, so their cost is **estimated** from pricing. OpenCode session cost is **reported** by OpenCode. Missing usage/pricing is stored as `null` and counted in `unknownCostRequests` — never silently $0.
+- `GET /api/usage` summary: total requests/tokens, `estimatedCostUsd`, `reportedCostUsd`, `totalCostUsd` (reported preferred, else estimated), `pricedRequests`, `unknownCostRequests`, per-model breakdown with average latency/throughput and cost fields.
+- `BudgetTracker` + `checkBudgetOrThrow` (`src/budget.ts`):
+  - reserves a conservative USD estimate before each Chat/Test Prompt/coding request (prompt chars / 4 input tokens + configured output limit or 1024 / 2048 default), keyed by request id
+  - concurrent requests see each other's pending reservations (so parallel calls cannot jointly exceed the limit)
+  - releases the reservation in `finally`; actual usage is recorded after completion and becomes the basis for the next request
+  - aggregate limit `spendingLimitUsd` and per-task limit `perTaskSpendingLimitUsd` (chat `taskId` or `conversationId`; coding session id)
+  - while a limit is active, unknown model pricing or any previous unknown-cost request is blocked with HTTP 402 and an explicit reason
+  - failed/excess requests return HTTP 402 before invoking the provider; no silent substitution or escalation occurs
+- Routing escalation recommendations are explicit and marked `requiresApproval: true`; requested model selection remains deterministic and never silently upgrades to a more expensive model.
+- `error_records` stores provider, model, HTTP status and sanitized message; errors also create Inbox notifications.
 
 ## OpenCode coding backend
 
@@ -127,6 +186,8 @@ Registry table `tools` (`/api/registry/tools`):
 ## Secrets checklist
 
 - `.env` is gitignored; `.env.example` contains placeholders only.
+- Custom provider `apiKeyEnv` stores only the variable name; values are read server-side from env and never returned in API responses.
+- OpenCode service registration (`service.json`/`service-*.json`) is never copied or modified; only loopback URLs are accepted.
 - `ZENAGENTIC_AUTH_TOKEN` (optional) protects `/api/*` with a constant-time bearer check; it is never written to SQLite, exports, logs or browser assets. The UI stores it in sessionStorage only and sends it via `Authorization: Bearer`. Static UI files stay public so the browser can prompt for it.
 - OpenCode `service.json` / `service-*.json` are gitignored and read at runtime only.
 - API responses never include secret values (`publicProviders()` returns `hasApiKey` boolean only; coding status/registry never returns the OpenCode password).

@@ -69,6 +69,9 @@ Environment variables override `.env`. `.env` is gitignored and must never be co
 | `LOCAL_BASE_URL` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible server |
 | `LOCAL_MODEL` | `qwen2.5-7b-instruct` | Local model name |
 | `LOCAL_API_KEY` | `not-needed` | Local API key (most servers ignore it) |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` | Ollama OpenAI-compatible endpoint |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model name |
+| `OLLAMA_API_KEY` | `not-needed` | Ollama API key (usually ignored) |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek base URL |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model |
 | `DEEPSEEK_API_KEY` | *(empty)* | Required to enable DeepSeek |

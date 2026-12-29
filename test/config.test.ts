@@ -26,6 +26,9 @@ test("provider availability follows API key presence", () => {
   const providers = buildProviderConfigs({ DEEPSEEK_API_KEY: "sk-test" });
   const byId = Object.fromEntries(providers.map((p) => [p.id, p]));
   assert.equal(byId["local-qwen"]!.available, true);
+  assert.equal(byId["ollama"]!.available, true);
+  assert.equal(byId["ollama"]!.category, "local");
+  assert.equal(byId["ollama"]!.baseUrl, "http://127.0.0.1:11434/v1");
   assert.equal(byId["deepseek"]!.available, true);
   assert.equal(byId["openai"]!.available, false);
   assert.equal(byId["claude"]!.available, false);

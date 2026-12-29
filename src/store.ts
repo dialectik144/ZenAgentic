@@ -114,6 +114,7 @@ export interface Agent {
   description: string;
   providerId: string;
   model: string;
+  modelRegistryId: string | null;
   permissions: string[];
   createdAt: string;
   updatedAt: string;
@@ -148,8 +149,12 @@ export interface InboxNotification {
   createdAt: string;
 }
 
+export type CostSource = "reported" | "estimated" | "unavailable";
+
 export interface UsageEvent {
   id: number;
+  requestId: string | null;
+  taskId: string | null;
   provider: string;
   model: string;
   source: string;
@@ -157,6 +162,11 @@ export interface UsageEvent {
   completionTokens: number | null;
   totalTokens: number | null;
   estimatedCostUsd: number | null;
+  reportedCostUsd: number | null;
+  costSource: CostSource;
+  latencyMs: number | null;
+  throughputTps: number | null;
+  retries: number;
   createdAt: string;
 }
 
@@ -169,6 +179,11 @@ export interface UsageByModel {
   totalTokens: number;
   pricedRequests: number;
   estimatedCostUsd: number | null;
+  reportedCostUsd: number | null;
+  totalCostUsd: number | null;
+  unknownCostRequests: number;
+  avgLatencyMs: number | null;
+  avgThroughputTps: number | null;
 }
 
 export interface UsageSummary {
@@ -178,7 +193,22 @@ export interface UsageSummary {
   totalTokens: number;
   pricedRequests: number;
   estimatedCostUsd: number | null;
+  reportedCostUsd: number | null;
+  totalCostUsd: number | null;
+  unknownCostRequests: number;
   byModel: UsageByModel[];
+}
+
+export interface ModelObservations {
+  requests: number;
+  successes: number;
+  failures: number;
+  avgLatencyMs: number | null;
+  avgThroughputTps: number | null;
+  estimatedCostUsd: number | null;
+  reportedCostUsd: number | null;
+  totalCostUsd: number | null;
+  unknownCostRequests: number;
 }
 
 export interface ProviderConfigRecord {
@@ -193,12 +223,14 @@ export interface ProviderConfigRecord {
   description: string;
   apiKeyEnv: string | null;
   runtimeId: string | null;
+  isBuiltin: boolean;
   updatedAt: string;
 }
 
 export interface ErrorRecord {
   id: number;
   provider: string | null;
+  model: string | null;
   status: number | null;
   message: string;
   createdAt: string;
@@ -259,11 +291,21 @@ export interface ModelRecord {
   modelId: string;
   label: string;
   enabled: boolean;
+  /** User-declared capabilities (e.g. tools, structuredOutput). Unknown stays absent. */
   capabilities: Record<string, unknown>;
+  /** Capabilities actually verified (e.g. chat: true after a successful inference). */
+  verifiedCapabilities: Record<string, unknown>;
+  lastVerifiedAt: string | null;
   settings: Record<string, unknown>;
   tags: string[];
+  contextLimit: number | null;
+  outputLimit: number | null;
+  supportsTools: boolean | null;
+  supportsStructuredOutput: boolean | null;
   inputPricePer1M: number | null;
   outputPricePer1M: number | null;
+  pricingCurrency: string;
+  pricingSource: string;
   runtimeId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -302,11 +344,23 @@ export interface VerificationPolicy {
   updatedAt: string;
 }
 
+export const ROUTING_STRATEGIES = [
+  "manual",
+  "low_cost",
+  "low_latency",
+  "local_only",
+  "privacy_restricted",
+] as const;
+export type RoutingStrategy = (typeof ROUTING_STRATEGIES)[number];
+
 export interface RoutingRule {
   id: string;
   taskType: string;
   agentId: string | null;
   modelRegistryId: string | null;
+  strategy: RoutingStrategy;
+  requirements: Record<string, unknown>;
+  fallbackModelIds: string[];
   enabled: boolean;
   notes: string;
   createdAt: string;
@@ -318,6 +372,7 @@ export interface OrchestrationSettings {
   maxParallelSessions: number;
   defaultTimeoutMs: number;
   spendingLimitUsd: number | null;
+  perTaskSpendingLimitUsd: number | null;
   updatedAt: string;
 }
 
@@ -494,6 +549,7 @@ export class ConversationStore {
         description TEXT NOT NULL DEFAULT '',
         provider_id TEXT NOT NULL DEFAULT 'local-qwen',
         model TEXT NOT NULL DEFAULT '',
+        model_registry_id TEXT,
         permissions TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -560,7 +616,8 @@ export class ConversationStore {
         category TEXT NOT NULL DEFAULT 'cloud',
         description TEXT NOT NULL DEFAULT '',
         api_key_env TEXT,
-        runtime_id TEXT
+        runtime_id TEXT,
+        is_builtin INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS runtimes (
@@ -581,10 +638,18 @@ export class ConversationStore {
         label TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
         capabilities TEXT NOT NULL DEFAULT '{}',
+        verified_capabilities TEXT NOT NULL DEFAULT '{}',
+        last_verified_at TEXT,
         settings TEXT NOT NULL DEFAULT '{}',
         tags TEXT NOT NULL DEFAULT '[]',
+        context_limit INTEGER,
+        output_limit INTEGER,
+        supports_tools INTEGER,
+        supports_structured_output INTEGER,
         input_price_per_1m REAL,
         output_price_per_1m REAL,
+        pricing_currency TEXT NOT NULL DEFAULT 'USD',
+        pricing_source TEXT NOT NULL DEFAULT 'unknown',
         runtime_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -623,6 +688,9 @@ export class ConversationStore {
         task_type TEXT NOT NULL,
         agent_id TEXT,
         model_registry_id TEXT,
+        strategy TEXT NOT NULL DEFAULT 'manual',
+        requirements TEXT NOT NULL DEFAULT '{}',
+        fallback_model_ids TEXT NOT NULL DEFAULT '[]',
         enabled INTEGER NOT NULL DEFAULT 1,
         notes TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
@@ -634,11 +702,14 @@ export class ConversationStore {
         max_parallel_sessions INTEGER NOT NULL DEFAULT 1,
         default_timeout_ms INTEGER NOT NULL DEFAULT 120000,
         spending_limit_usd REAL,
+        per_task_spending_limit_usd REAL,
         updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id TEXT,
+        task_id TEXT,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'chat',
@@ -646,6 +717,11 @@ export class ConversationStore {
         completion_tokens INTEGER,
         total_tokens INTEGER,
         estimated_cost_usd REAL,
+        reported_cost_usd REAL,
+        cost_source TEXT NOT NULL DEFAULT 'unavailable',
+        latency_ms INTEGER,
+        throughput_tps REAL,
+        retries INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events (created_at DESC);
@@ -653,6 +729,7 @@ export class ConversationStore {
       CREATE TABLE IF NOT EXISTS error_records (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         provider TEXT,
+        model TEXT,
         status INTEGER,
         message TEXT NOT NULL,
         created_at TEXT NOT NULL
@@ -695,9 +772,32 @@ export class ConversationStore {
     this.ensureColumn("provider_configs", "description", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("provider_configs", "api_key_env", "TEXT");
     this.ensureColumn("provider_configs", "runtime_id", "TEXT");
+    this.ensureColumn("provider_configs", "is_builtin", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("agents", "model_registry_id", "TEXT");
+    this.ensureColumn("models", "verified_capabilities", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn("models", "last_verified_at", "TEXT");
+    this.ensureColumn("models", "context_limit", "INTEGER");
+    this.ensureColumn("models", "output_limit", "INTEGER");
+    this.ensureColumn("models", "supports_tools", "INTEGER");
+    this.ensureColumn("models", "supports_structured_output", "INTEGER");
+    this.ensureColumn("models", "pricing_currency", "TEXT NOT NULL DEFAULT 'USD'");
+    this.ensureColumn("models", "pricing_source", "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn("routing_rules", "strategy", "TEXT NOT NULL DEFAULT 'manual'");
+    this.ensureColumn("routing_rules", "requirements", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn("routing_rules", "fallback_model_ids", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("orchestration_settings", "per_task_spending_limit_usd", "REAL");
+    this.ensureColumn("usage_events", "request_id", "TEXT");
+    this.ensureColumn("usage_events", "task_id", "TEXT");
+    this.ensureColumn("usage_events", "reported_cost_usd", "REAL");
+    this.ensureColumn("usage_events", "cost_source", "TEXT NOT NULL DEFAULT 'unavailable'");
+    this.ensureColumn("usage_events", "latency_ms", "INTEGER");
+    this.ensureColumn("usage_events", "throughput_tps", "REAL");
+    this.ensureColumn("usage_events", "retries", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("error_records", "model", "TEXT");
     this.ensureColumn("memories", "visibility", "TEXT NOT NULL DEFAULT 'private'");
     this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
     this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_usage_task ON usage_events (task_id);");
     const migrated = this.db
       .prepare("SELECT value FROM meta WHERE key = 'memory_visibility_migrated'")
       .get();
@@ -707,6 +807,21 @@ export class ConversationStore {
       );
       this.db
         .prepare("INSERT INTO meta (key, value) VALUES ('memory_visibility_migrated', '1')")
+        .run();
+    }
+    // Earlier seeds declared {tools:true} for every built-in model without
+    // testing it. Reset only the untouched default seed to unknown.
+    const capabilitiesMigrated = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'model_capabilities_unknown_v1'")
+      .get();
+    if (!capabilitiesMigrated) {
+      this.db.exec(
+        `UPDATE models SET capabilities = '{}'
+         WHERE capabilities = '{"tools":true}' AND settings = '{}' AND verified_capabilities = '{}'
+           AND id IN ('local-qwen:qwen2.5-7b-instruct', 'deepseek:deepseek-chat', 'openai:gpt-4o-mini', 'claude:claude-3-5-haiku-latest')`,
+      );
+      this.db
+        .prepare("INSERT INTO meta (key, value) VALUES ('model_capabilities_unknown_v1', '1')")
         .run();
     }
     this.seedRegistries();
@@ -1336,6 +1451,7 @@ export class ConversationStore {
     description: string;
     provider_id: string;
     model: string;
+    model_registry_id: string | null;
     permissions: string;
     created_at: string;
     updated_at: string;
@@ -1347,6 +1463,7 @@ export class ConversationStore {
       description: row.description,
       providerId: row.provider_id,
       model: row.model,
+      modelRegistryId: row.model_registry_id,
       permissions: parseStringArray(row.permissions),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1356,7 +1473,7 @@ export class ConversationStore {
   listAgents(): Agent[] {
     const rows = this.db
       .prepare(
-        "SELECT id, name, role, description, provider_id, model, permissions, created_at, updated_at FROM agents ORDER BY created_at ASC",
+        "SELECT id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at FROM agents ORDER BY created_at ASC",
       )
       .all() as Array<Parameters<ConversationStore["mapAgent"]>[0]>;
     return rows.map((row) => this.mapAgent(row));
@@ -1365,7 +1482,7 @@ export class ConversationStore {
   getAgent(id: string): Agent | null {
     const row = this.db
       .prepare(
-        "SELECT id, name, role, description, provider_id, model, permissions, created_at, updated_at FROM agents WHERE id = ?",
+        "SELECT id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at FROM agents WHERE id = ?",
       )
       .get(id) as Parameters<ConversationStore["mapAgent"]>[0] | undefined;
     return row ? this.mapAgent(row) : null;
@@ -1378,14 +1495,15 @@ export class ConversationStore {
     description?: string;
     providerId?: string;
     model?: string;
+    modelRegistryId?: string | null;
     permissions?: string[];
   }): Agent {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO agents (id, name, role, description, provider_id, model, permissions, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents (id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1394,6 +1512,7 @@ export class ConversationStore {
         input.description ?? "",
         input.providerId ?? "local-qwen",
         input.model ?? "",
+        input.modelRegistryId ?? null,
         JSON.stringify(input.permissions ?? []),
         now,
         now,
@@ -1409,6 +1528,7 @@ export class ConversationStore {
       description?: string;
       providerId?: string;
       model?: string;
+      modelRegistryId?: string | null;
       permissions?: string[];
     },
   ): Agent | null {
@@ -1417,7 +1537,7 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE agents SET name = ?, role = ?, description = ?, provider_id = ?, model = ?, permissions = ?, updated_at = ?
+        `UPDATE agents SET name = ?, role = ?, description = ?, provider_id = ?, model = ?, model_registry_id = ?, permissions = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -1426,6 +1546,7 @@ export class ConversationStore {
         changes.description ?? existing.description,
         changes.providerId ?? existing.providerId,
         changes.model ?? existing.model,
+        changes.modelRegistryId !== undefined ? changes.modelRegistryId : existing.modelRegistryId,
         JSON.stringify(changes.permissions ?? existing.permissions),
         now,
         id,
@@ -1673,8 +1794,8 @@ export class ConversationStore {
   syncProviderConfigs(providers: ProviderConfig[]): void {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
-      `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+      `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id, is_builtin)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1)
        ON CONFLICT(id) DO UPDATE SET
          label = excluded.label,
          kind = excluded.kind,
@@ -1684,6 +1805,8 @@ export class ConversationStore {
          category = excluded.category,
          description = excluded.description,
          api_key_env = excluded.api_key_env,
+         runtime_id = excluded.runtime_id,
+         is_builtin = 1,
          updated_at = excluded.updated_at`,
     );
     for (const p of providers) {
@@ -1706,7 +1829,7 @@ export class ConversationStore {
   listProviderConfigs(): ProviderConfigRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT id, label, kind, base_url, model, requires_api_key, enabled, category, description, api_key_env, runtime_id, updated_at
+        `SELECT id, label, kind, base_url, model, requires_api_key, enabled, category, description, api_key_env, runtime_id, is_builtin, updated_at
          FROM provider_configs ORDER BY id`,
       )
       .all() as Array<{
@@ -1721,6 +1844,7 @@ export class ConversationStore {
       description: string;
       api_key_env: string | null;
       runtime_id: string | null;
+      is_builtin: number;
       updated_at: string;
     }>;
     return rows.map((r) => ({
@@ -1735,6 +1859,7 @@ export class ConversationStore {
       description: r.description,
       apiKeyEnv: r.api_key_env,
       runtimeId: r.runtime_id,
+      isBuiltin: Number(r.is_builtin) === 1,
       updatedAt: r.updated_at,
     }));
   }
@@ -1743,15 +1868,101 @@ export class ConversationStore {
     return this.listProviderConfigs().find((p) => p.id === id) ?? null;
   }
 
-  updateProviderConfig(id: string, changes: { enabled?: boolean }): ProviderConfigRecord | null {
+  createProviderConfig(input: {
+    id: string;
+    label: string;
+    kind: ProviderKind;
+    category: "local" | "cloud";
+    baseUrl: string;
+    model: string;
+    requiresApiKey?: boolean;
+    apiKeyEnv?: string | null;
+    description?: string;
+    runtimeId?: string | null;
+    enabled?: boolean;
+  }): ProviderConfigRecord {
+    if (this.getProviderConfig(input.id)) {
+      throw new Error(`Provider already exists: ${input.id}`);
+    }
+    if (input.runtimeId && !this.getRuntime(input.runtimeId)) {
+      throw new Error(`Unknown runtime: ${input.runtimeId}`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id, is_builtin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run(
+        input.id,
+        input.label,
+        input.kind,
+        input.baseUrl,
+        input.model,
+        input.requiresApiKey ? 1 : 0,
+        input.enabled === false ? 0 : 1,
+        now,
+        input.category,
+        input.description ?? "",
+        input.apiKeyEnv ?? null,
+        input.runtimeId ?? null,
+      );
+    return this.getProviderConfig(input.id)!;
+  }
+
+  updateProviderConfig(
+    id: string,
+    changes: {
+      enabled?: boolean;
+      label?: string;
+      kind?: ProviderKind;
+      category?: "local" | "cloud";
+      baseUrl?: string;
+      model?: string;
+      requiresApiKey?: boolean;
+      apiKeyEnv?: string | null;
+      description?: string;
+      runtimeId?: string | null;
+    },
+  ): ProviderConfigRecord | null {
     const existing = this.getProviderConfig(id);
     if (!existing) return null;
-    if (changes.enabled !== undefined) {
-      this.db
-        .prepare("UPDATE provider_configs SET enabled = ?, updated_at = ? WHERE id = ?")
-        .run(changes.enabled ? 1 : 0, new Date().toISOString(), id);
+    if (changes.runtimeId && !this.getRuntime(changes.runtimeId)) {
+      throw new Error(`Unknown runtime: ${changes.runtimeId}`);
     }
+    this.db
+      .prepare(
+        `UPDATE provider_configs
+         SET label = ?, kind = ?, base_url = ?, model = ?, requires_api_key = ?, enabled = ?,
+             category = ?, description = ?, api_key_env = ?, runtime_id = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.label ?? existing.label,
+        changes.kind ?? existing.kind,
+        changes.baseUrl ?? existing.baseUrl,
+        changes.model ?? existing.model,
+        changes.requiresApiKey !== undefined
+          ? changes.requiresApiKey
+            ? 1
+            : 0
+          : existing.requiresApiKey
+            ? 1
+            : 0,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        changes.category ?? existing.category,
+        changes.description ?? existing.description,
+        changes.apiKeyEnv !== undefined ? changes.apiKeyEnv : existing.apiKeyEnv,
+        changes.runtimeId !== undefined ? changes.runtimeId : existing.runtimeId,
+        new Date().toISOString(),
+        id,
+      );
     return this.getProviderConfig(id);
+  }
+
+  deleteProviderConfig(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM provider_configs WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
   }
 
   // -------------------------------------------------------------------------
@@ -1759,6 +1970,8 @@ export class ConversationStore {
   // -------------------------------------------------------------------------
 
   recordUsage(input: {
+    requestId?: string | null;
+    taskId?: string | null;
     provider: string;
     model: string;
     source: string;
@@ -1766,37 +1979,68 @@ export class ConversationStore {
     completionTokens?: number | null;
     totalTokens?: number | null;
     estimatedCostUsd?: number | null;
+    reportedCostUsd?: number | null;
+    costSource?: CostSource;
+    latencyMs?: number | null;
+    throughputTps?: number | null;
+    retries?: number;
+    createdAt?: string;
   }): UsageEvent {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     const prompt = input.promptTokens ?? null;
     const completion = input.completionTokens ?? null;
     const total =
       input.totalTokens ??
       (prompt !== null || completion !== null ? (prompt ?? 0) + (completion ?? 0) : null);
+    const estimated = input.estimatedCostUsd ?? null;
+    const reported = input.reportedCostUsd ?? null;
+    const costSource: CostSource =
+      input.costSource ??
+      (reported !== null ? "reported" : estimated !== null ? "estimated" : "unavailable");
+    const latency = input.latencyMs ?? null;
+    const throughput = input.throughputTps ?? null;
+    const retries = input.retries ?? 0;
     const res = this.db
       .prepare(
-        `INSERT INTO usage_events (provider, model, source, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usage_events
+           (request_id, task_id, provider, model, source, prompt_tokens, completion_tokens,
+            total_tokens, estimated_cost_usd, reported_cost_usd, cost_source, latency_ms,
+            throughput_tps, retries, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        input.requestId ?? null,
+        input.taskId ?? null,
         input.provider,
         input.model,
         input.source,
         prompt,
         completion,
         total,
-        input.estimatedCostUsd ?? null,
+        estimated,
+        reported,
+        costSource,
+        latency,
+        throughput,
+        retries,
         now,
       );
     return {
       id: Number(res.lastInsertRowid),
+      requestId: input.requestId ?? null,
+      taskId: input.taskId ?? null,
       provider: input.provider,
       model: input.model,
       source: input.source,
       promptTokens: prompt,
       completionTokens: completion,
       totalTokens: total,
-      estimatedCostUsd: input.estimatedCostUsd ?? null,
+      estimatedCostUsd: estimated,
+      reportedCostUsd: reported,
+      costSource,
+      latencyMs: latency,
+      throughputTps: throughput,
+      retries,
       createdAt: now,
     };
   }
@@ -1804,11 +2048,15 @@ export class ConversationStore {
   listUsageEvents(limit = 100): UsageEvent[] {
     const rows = this.db
       .prepare(
-        `SELECT id, provider, model, source, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, created_at
+        `SELECT id, request_id, task_id, provider, model, source, prompt_tokens, completion_tokens,
+                total_tokens, estimated_cost_usd, reported_cost_usd, cost_source, latency_ms,
+                throughput_tps, retries, created_at
          FROM usage_events ORDER BY id DESC LIMIT ?`,
       )
       .all(limit) as Array<{
       id: number;
+      request_id: string | null;
+      task_id: string | null;
       provider: string;
       model: string;
       source: string;
@@ -1816,10 +2064,17 @@ export class ConversationStore {
       completion_tokens: number | null;
       total_tokens: number | null;
       estimated_cost_usd: number | null;
+      reported_cost_usd: number | null;
+      cost_source: CostSource;
+      latency_ms: number | null;
+      throughput_tps: number | null;
+      retries: number;
       created_at: string;
     }>;
     return rows.map((r) => ({
       id: Number(r.id),
+      requestId: r.request_id,
+      taskId: r.task_id,
       provider: r.provider,
       model: r.model,
       source: r.source,
@@ -1827,6 +2082,11 @@ export class ConversationStore {
       completionTokens: r.completion_tokens === null ? null : Number(r.completion_tokens),
       totalTokens: r.total_tokens === null ? null : Number(r.total_tokens),
       estimatedCostUsd: r.estimated_cost_usd === null ? null : Number(r.estimated_cost_usd),
+      reportedCostUsd: r.reported_cost_usd === null ? null : Number(r.reported_cost_usd),
+      costSource: r.cost_source,
+      latencyMs: r.latency_ms === null ? null : Number(r.latency_ms),
+      throughputTps: r.throughput_tps === null ? null : Number(r.throughput_tps),
+      retries: Number(r.retries),
       createdAt: r.created_at,
     }));
   }
@@ -1840,22 +2100,45 @@ export class ConversationStore {
       totalTokens: 0,
       pricedRequests: 0,
       estimatedCostUsd: null,
+      reportedCostUsd: null,
+      totalCostUsd: null,
+      unknownCostRequests: 0,
       byModel: [],
     };
-    const byModel = new Map<string, UsageByModel>();
-    let costSum = 0;
+    const byModel = new Map<
+      string,
+      UsageByModel & { _latencySum: number; _latencyCount: number; _tpsSum: number; _tpsCount: number }
+    >();
+    let estSum = 0;
+    let estCount = 0;
+    let repSum = 0;
+    let repCount = 0;
+    let totalSum = 0;
+    let totalCount = 0;
     for (const e of events) {
       summary.promptTokens += e.promptTokens ?? 0;
       summary.completionTokens += e.completionTokens ?? 0;
       summary.totalTokens += e.totalTokens ?? 0;
+      const effective = e.reportedCostUsd ?? e.estimatedCostUsd;
       if (e.estimatedCostUsd !== null) {
+        estSum += e.estimatedCostUsd;
+        estCount += 1;
+      }
+      if (e.reportedCostUsd !== null) {
+        repSum += e.reportedCostUsd;
+        repCount += 1;
+      }
+      if (effective !== null) {
+        totalSum += effective;
+        totalCount += 1;
         summary.pricedRequests += 1;
-        costSum += e.estimatedCostUsd;
+      } else {
+        summary.unknownCostRequests += 1;
       }
       const key = `${e.provider}\u0000${e.model}`;
       const entry =
         byModel.get(key) ??
-        ({
+        {
           provider: e.provider,
           model: e.model,
           requests: 0,
@@ -1864,36 +2147,100 @@ export class ConversationStore {
           totalTokens: 0,
           pricedRequests: 0,
           estimatedCostUsd: null,
-        } satisfies UsageByModel);
+          reportedCostUsd: null,
+          totalCostUsd: null,
+          unknownCostRequests: 0,
+          avgLatencyMs: null,
+          avgThroughputTps: null,
+          _latencySum: 0,
+          _latencyCount: 0,
+          _tpsSum: 0,
+          _tpsCount: 0,
+        };
       entry.requests += 1;
       entry.promptTokens += e.promptTokens ?? 0;
       entry.completionTokens += e.completionTokens ?? 0;
       entry.totalTokens += e.totalTokens ?? 0;
       if (e.estimatedCostUsd !== null) {
-        entry.pricedRequests += 1;
         entry.estimatedCostUsd = (entry.estimatedCostUsd ?? 0) + e.estimatedCostUsd;
+      }
+      if (e.reportedCostUsd !== null) {
+        entry.reportedCostUsd = (entry.reportedCostUsd ?? 0) + e.reportedCostUsd;
+      }
+      if (effective !== null) {
+        entry.pricedRequests += 1;
+        entry.totalCostUsd = (entry.totalCostUsd ?? 0) + effective;
+      } else {
+        entry.unknownCostRequests += 1;
+      }
+      if (e.latencyMs !== null) {
+        entry._latencySum += e.latencyMs;
+        entry._latencyCount += 1;
+      }
+      if (e.throughputTps !== null) {
+        entry._tpsSum += e.throughputTps;
+        entry._tpsCount += 1;
       }
       byModel.set(key, entry);
     }
-    summary.byModel = [...byModel.values()];
-    summary.estimatedCostUsd = summary.pricedRequests > 0 ? costSum : null;
+    summary.byModel = [...byModel.values()].map((entry) => {
+      const { _latencySum, _latencyCount, _tpsSum, _tpsCount, ...rest } = entry;
+      return {
+        ...rest,
+        avgLatencyMs: _latencyCount > 0 ? _latencySum / _latencyCount : null,
+        avgThroughputTps: _tpsCount > 0 ? _tpsSum / _tpsCount : null,
+      };
+    });
+    summary.estimatedCostUsd = estCount > 0 ? estSum : null;
+    summary.reportedCostUsd = repCount > 0 ? repSum : null;
+    summary.totalCostUsd = totalCount > 0 ? totalSum : null;
     return summary;
   }
 
-  recordError(provider: string | null, status: number | null, message: string): ErrorRecord {
+  usageForTask(taskId: string): {
+    requests: number;
+    totalCostUsd: number | null;
+    unknownCostRequests: number;
+  } {
+    const events = this.listUsageEvents(1_000_000).filter((e) => e.taskId === taskId);
+    let cost = 0;
+    let known = 0;
+    let unknown = 0;
+    for (const e of events) {
+      const effective = e.reportedCostUsd ?? e.estimatedCostUsd;
+      if (effective === null) unknown += 1;
+      else {
+        cost += effective;
+        known += 1;
+      }
+    }
+    return { requests: events.length, totalCostUsd: known > 0 ? cost : null, unknownCostRequests: unknown };
+  }
+
+  recordError(
+    provider: string | null,
+    status: number | null,
+    message: string,
+    model: string | null = null,
+  ): ErrorRecord {
     const now = new Date().toISOString();
     const res = this.db
-      .prepare("INSERT INTO error_records (provider, status, message, created_at) VALUES (?, ?, ?, ?)")
-      .run(provider, status, message, now);
-    return { id: Number(res.lastInsertRowid), provider, status, message, createdAt: now };
+      .prepare(
+        "INSERT INTO error_records (provider, model, status, message, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(provider, model, status, message, now);
+    return { id: Number(res.lastInsertRowid), provider, model, status, message, createdAt: now };
   }
 
   listErrors(limit = 50): ErrorRecord[] {
     const rows = this.db
-      .prepare("SELECT id, provider, status, message, created_at FROM error_records ORDER BY id DESC LIMIT ?")
+      .prepare(
+        "SELECT id, provider, model, status, message, created_at FROM error_records ORDER BY id DESC LIMIT ?",
+      )
       .all(limit) as Array<{
       id: number;
       provider: string | null;
+      model: string | null;
       status: number | null;
       message: string;
       created_at: string;
@@ -1901,6 +2248,7 @@ export class ConversationStore {
     return rows.map((r) => ({
       id: Number(r.id),
       provider: r.provider,
+      model: r.model,
       status: r.status === null ? null : Number(r.status),
       message: r.message,
       createdAt: r.created_at,
@@ -2103,9 +2451,11 @@ export class ConversationStore {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
       `INSERT OR IGNORE INTO models
-         (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
-          input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, '{}', ?, ?, ?, ?, ?, ?)`,
+         (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
+          last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
+          supports_structured_output, input_price_per_1m, output_price_per_1m,
+          pricing_currency, pricing_source, runtime_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, '{}', '{}', NULL, '{}', ?, NULL, NULL, NULL, NULL, ?, ?, 'USD', ?, ?, ?, ?)`,
     );
     for (const p of providers) {
       const id = `${p.id}:${p.model}`;
@@ -2121,10 +2471,10 @@ export class ConversationStore {
         p.id,
         p.model,
         `${p.label} (${p.model})`,
-        JSON.stringify({ tools: true }),
         JSON.stringify(tags),
         price?.inputPer1M ?? null,
         price?.outputPer1M ?? null,
+        price ? "config" : "unknown",
         p.category === "local" ? "runtime-local" : "runtime-cloud",
         now,
         now,
@@ -2139,10 +2489,18 @@ export class ConversationStore {
     label: string;
     enabled: number;
     capabilities: string;
+    verified_capabilities: string;
+    last_verified_at: string | null;
     settings: string;
     tags: string;
+    context_limit: number | null;
+    output_limit: number | null;
+    supports_tools: number | null;
+    supports_structured_output: number | null;
     input_price_per_1m: number | null;
     output_price_per_1m: number | null;
+    pricing_currency: string;
+    pricing_source: string;
     runtime_id: string | null;
     created_at: string;
     updated_at: string;
@@ -2154,38 +2512,56 @@ export class ConversationStore {
       label: row.label,
       enabled: Number(row.enabled) === 1,
       capabilities: parseJsonObject(row.capabilities),
+      verifiedCapabilities: parseJsonObject(row.verified_capabilities),
+      lastVerifiedAt: row.last_verified_at,
       settings: parseJsonObject(row.settings),
       tags: parseStringArray(row.tags),
+      contextLimit: row.context_limit === null ? null : Number(row.context_limit),
+      outputLimit: row.output_limit === null ? null : Number(row.output_limit),
+      supportsTools: row.supports_tools === null ? null : Number(row.supports_tools) === 1,
+      supportsStructuredOutput:
+        row.supports_structured_output === null
+          ? null
+          : Number(row.supports_structured_output) === 1,
       inputPricePer1M:
         row.input_price_per_1m === null ? null : Number(row.input_price_per_1m),
       outputPricePer1M:
         row.output_price_per_1m === null ? null : Number(row.output_price_per_1m),
+      pricingCurrency: row.pricing_currency || "USD",
+      pricingSource: row.pricing_source || "unknown",
       runtimeId: row.runtime_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   }
 
+  private static MODEL_SELECT = `
+    SELECT id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
+           last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
+           supports_structured_output, input_price_per_1m, output_price_per_1m,
+           pricing_currency, pricing_source, runtime_id, created_at, updated_at
+    FROM models
+  `;
+
   listModels(): ModelRecord[] {
     const rows = this.db
-      .prepare(
-        `SELECT id, provider_id, model_id, label, enabled, capabilities, settings, tags,
-                input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at
-         FROM models ORDER BY provider_id ASC, label ASC`,
-      )
+      .prepare(`${ConversationStore.MODEL_SELECT} ORDER BY provider_id ASC, label ASC`)
       .all() as Array<Parameters<ConversationStore["mapModel"]>[0]>;
     return rows.map((row) => this.mapModel(row));
   }
 
   getModel(id: string): ModelRecord | null {
     const row = this.db
-      .prepare(
-        `SELECT id, provider_id, model_id, label, enabled, capabilities, settings, tags,
-                input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at
-         FROM models WHERE id = ?`,
-      )
+      .prepare(`${ConversationStore.MODEL_SELECT} WHERE id = ?`)
       .get(id) as Parameters<ConversationStore["mapModel"]>[0] | undefined;
     return row ? this.mapModel(row) : null;
+  }
+
+  /** Find a model profile by provider + model identifier (first match). */
+  findModel(providerId: string, modelId: string): ModelRecord | null {
+    return (
+      this.listModels().find((m) => m.providerId === providerId && m.modelId === modelId) ?? null
+    );
   }
 
   createModel(input: {
@@ -2194,10 +2570,17 @@ export class ConversationStore {
     label?: string;
     enabled?: boolean;
     capabilities?: Record<string, unknown>;
+    verifiedCapabilities?: Record<string, unknown>;
     settings?: Record<string, unknown>;
     tags?: string[];
+    contextLimit?: number | null;
+    outputLimit?: number | null;
+    supportsTools?: boolean | null;
+    supportsStructuredOutput?: boolean | null;
     inputPricePer1M?: number | null;
     outputPricePer1M?: number | null;
+    pricingCurrency?: string;
+    pricingSource?: string;
     runtimeId?: string | null;
   }): ModelRecord {
     if (!this.db.prepare("SELECT 1 FROM provider_configs WHERE id = ?").get(input.providerId)) {
@@ -2208,9 +2591,11 @@ export class ConversationStore {
     this.db
       .prepare(
         `INSERT INTO models
-           (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
-            input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
+            last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
+            supports_structured_output, input_price_per_1m, output_price_per_1m,
+            pricing_currency, pricing_source, runtime_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2219,10 +2604,21 @@ export class ConversationStore {
         input.label?.trim() || `${input.providerId} / ${input.modelId}`,
         input.enabled === false ? 0 : 1,
         JSON.stringify(input.capabilities ?? {}),
+        JSON.stringify(input.verifiedCapabilities ?? {}),
         JSON.stringify(input.settings ?? {}),
         JSON.stringify(input.tags ?? []),
+        input.contextLimit ?? null,
+        input.outputLimit ?? null,
+        input.supportsTools === null || input.supportsTools === undefined ? null : input.supportsTools ? 1 : 0,
+        input.supportsStructuredOutput === null || input.supportsStructuredOutput === undefined
+          ? null
+          : input.supportsStructuredOutput
+            ? 1
+            : 0,
         input.inputPricePer1M ?? null,
         input.outputPricePer1M ?? null,
+        input.pricingCurrency || "USD",
+        input.pricingSource || "unknown",
         input.runtimeId ?? null,
         now,
         now,
@@ -2238,10 +2634,17 @@ export class ConversationStore {
       label?: string;
       enabled?: boolean;
       capabilities?: Record<string, unknown>;
+      verifiedCapabilities?: Record<string, unknown>;
       settings?: Record<string, unknown>;
       tags?: string[];
+      contextLimit?: number | null;
+      outputLimit?: number | null;
+      supportsTools?: boolean | null;
+      supportsStructuredOutput?: boolean | null;
       inputPricePer1M?: number | null;
       outputPricePer1M?: number | null;
+      pricingCurrency?: string;
+      pricingSource?: string;
       runtimeId?: string | null;
     },
   ): ModelRecord | null {
@@ -2253,10 +2656,14 @@ export class ConversationStore {
       }
     }
     const now = new Date().toISOString();
+    const boolCol = (value: boolean | null | undefined, current: boolean | null): number | null =>
+      value === undefined ? (current === null ? null : current ? 1 : 0) : value === null ? null : value ? 1 : 0;
     this.db
       .prepare(
         `UPDATE models SET provider_id = ?, model_id = ?, label = ?, enabled = ?, capabilities = ?,
-           settings = ?, tags = ?, input_price_per_1m = ?, output_price_per_1m = ?, runtime_id = ?, updated_at = ?
+           verified_capabilities = ?, settings = ?, tags = ?, context_limit = ?, output_limit = ?,
+           supports_tools = ?, supports_structured_output = ?, input_price_per_1m = ?,
+           output_price_per_1m = ?, pricing_currency = ?, pricing_source = ?, runtime_id = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2265,15 +2672,80 @@ export class ConversationStore {
         changes.label ?? existing.label,
         changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
         JSON.stringify(changes.capabilities ?? existing.capabilities),
+        JSON.stringify(changes.verifiedCapabilities ?? existing.verifiedCapabilities),
         JSON.stringify(changes.settings ?? existing.settings),
         JSON.stringify(changes.tags ?? existing.tags),
+        changes.contextLimit !== undefined ? changes.contextLimit : existing.contextLimit,
+        changes.outputLimit !== undefined ? changes.outputLimit : existing.outputLimit,
+        boolCol(changes.supportsTools, existing.supportsTools),
+        boolCol(changes.supportsStructuredOutput, existing.supportsStructuredOutput),
         changes.inputPricePer1M !== undefined ? changes.inputPricePer1M : existing.inputPricePer1M,
         changes.outputPricePer1M !== undefined ? changes.outputPricePer1M : existing.outputPricePer1M,
+        changes.pricingCurrency ?? existing.pricingCurrency,
+        changes.pricingSource ?? existing.pricingSource,
         changes.runtimeId !== undefined ? changes.runtimeId : existing.runtimeId,
         now,
         id,
       );
     return this.getModel(id);
+  }
+
+  /** Mark a capability as verified (e.g. chat after a successful model reply). */
+  markModelVerified(providerId: string, modelId: string, capability = "chat"): void {
+    const rows = this.db
+      .prepare(
+        "SELECT id, verified_capabilities FROM models WHERE provider_id = ? AND model_id = ?",
+      )
+      .all(providerId, modelId) as Array<{ id: string; verified_capabilities: string }>;
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      const caps = parseJsonObject(row.verified_capabilities);
+      caps[capability] = true;
+      this.db
+        .prepare(
+          "UPDATE models SET verified_capabilities = ?, last_verified_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(JSON.stringify(caps), now, now, row.id);
+    }
+  }
+
+  getModelObservations(providerId: string, modelId: string): ModelObservations {
+    const usage = this.db
+      .prepare(
+        `SELECT COUNT(*) AS requests,
+                AVG(latency_ms) AS avg_latency,
+                AVG(throughput_tps) AS avg_tps,
+                SUM(estimated_cost_usd) AS est_cost,
+                SUM(reported_cost_usd) AS rep_cost,
+                SUM(COALESCE(reported_cost_usd, estimated_cost_usd)) AS total_cost,
+                SUM(CASE WHEN reported_cost_usd IS NULL AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost
+         FROM usage_events WHERE provider = ? AND model = ?`,
+      )
+      .get(providerId, modelId) as {
+      requests: number;
+      avg_latency: number | null;
+      avg_tps: number | null;
+      est_cost: number | null;
+      rep_cost: number | null;
+      total_cost: number | null;
+      unknown_cost: number | null;
+    };
+    const errors = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM error_records WHERE provider = ? AND (model = ? OR model IS NULL)",
+      )
+      .get(providerId, modelId) as { n: number };
+    return {
+      requests: Number(usage.requests ?? 0),
+      successes: Number(usage.requests ?? 0),
+      failures: Number(errors.n ?? 0),
+      avgLatencyMs: usage.avg_latency === null ? null : Number(usage.avg_latency),
+      avgThroughputTps: usage.avg_tps === null ? null : Number(usage.avg_tps),
+      estimatedCostUsd: usage.est_cost === null ? null : Number(usage.est_cost),
+      reportedCostUsd: usage.rep_cost === null ? null : Number(usage.rep_cost),
+      totalCostUsd: usage.total_cost === null ? null : Number(usage.total_cost),
+      unknownCostRequests: Number(usage.unknown_cost ?? 0),
+    };
   }
 
   deleteModel(id: string): boolean {
@@ -2654,6 +3126,9 @@ export class ConversationStore {
     task_type: string;
     agent_id: string | null;
     model_registry_id: string | null;
+    strategy: RoutingStrategy;
+    requirements: string;
+    fallback_model_ids: string;
     enabled: number;
     notes: string;
     created_at: string;
@@ -2664,6 +3139,9 @@ export class ConversationStore {
       taskType: row.task_type,
       agentId: row.agent_id,
       modelRegistryId: row.model_registry_id,
+      strategy: row.strategy || "manual",
+      requirements: parseJsonObject(row.requirements),
+      fallbackModelIds: parseStringArray(row.fallback_model_ids),
       enabled: Number(row.enabled) === 1,
       notes: row.notes,
       createdAt: row.created_at,
@@ -2671,20 +3149,22 @@ export class ConversationStore {
     };
   }
 
+  private static ROUTING_SELECT = `
+    SELECT id, task_type, agent_id, model_registry_id, strategy, requirements, fallback_model_ids,
+           enabled, notes, created_at, updated_at
+    FROM routing_rules
+  `;
+
   listRoutingRules(): RoutingRule[] {
     const rows = this.db
-      .prepare(
-        "SELECT id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at FROM routing_rules ORDER BY created_at ASC, id ASC",
-      )
+      .prepare(`${ConversationStore.ROUTING_SELECT} ORDER BY created_at ASC, id ASC`)
       .all() as Array<Parameters<ConversationStore["mapRoutingRule"]>[0]>;
     return rows.map((row) => this.mapRoutingRule(row));
   }
 
   getRoutingRule(id: string): RoutingRule | null {
     const row = this.db
-      .prepare(
-        "SELECT id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at FROM routing_rules WHERE id = ?",
-      )
+      .prepare(`${ConversationStore.ROUTING_SELECT} WHERE id = ?`)
       .get(id) as Parameters<ConversationStore["mapRoutingRule"]>[0] | undefined;
     return row ? this.mapRoutingRule(row) : null;
   }
@@ -2693,6 +3173,9 @@ export class ConversationStore {
     taskType: string;
     agentId?: string | null;
     modelRegistryId?: string | null;
+    strategy?: RoutingStrategy;
+    requirements?: Record<string, unknown>;
+    fallbackModelIds?: string[];
     enabled?: boolean;
     notes?: string;
   }): RoutingRule {
@@ -2700,14 +3183,18 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO routing_rules (id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO routing_rules
+           (id, task_type, agent_id, model_registry_id, strategy, requirements, fallback_model_ids, enabled, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.taskType,
         input.agentId ?? null,
         input.modelRegistryId ?? null,
+        input.strategy ?? "manual",
+        JSON.stringify(input.requirements ?? {}),
+        JSON.stringify(input.fallbackModelIds ?? []),
         input.enabled === false ? 0 : 1,
         input.notes ?? "",
         now,
@@ -2722,6 +3209,9 @@ export class ConversationStore {
       taskType?: string;
       agentId?: string | null;
       modelRegistryId?: string | null;
+      strategy?: RoutingStrategy;
+      requirements?: Record<string, unknown>;
+      fallbackModelIds?: string[];
       enabled?: boolean;
       notes?: string;
     },
@@ -2731,7 +3221,9 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE routing_rules SET task_type = ?, agent_id = ?, model_registry_id = ?, enabled = ?, notes = ?, updated_at = ?
+        `UPDATE routing_rules
+         SET task_type = ?, agent_id = ?, model_registry_id = ?, strategy = ?, requirements = ?,
+             fallback_model_ids = ?, enabled = ?, notes = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2740,6 +3232,9 @@ export class ConversationStore {
         changes.modelRegistryId !== undefined
           ? changes.modelRegistryId
           : existing.modelRegistryId,
+        changes.strategy ?? existing.strategy,
+        JSON.stringify(changes.requirements ?? existing.requirements),
+        JSON.stringify(changes.fallbackModelIds ?? existing.fallbackModelIds),
         changes.enabled !== undefined
           ? changes.enabled
             ? 1
@@ -2766,7 +3261,7 @@ export class ConversationStore {
   getOrchestrationSettings(): OrchestrationSettings {
     const row = this.db
       .prepare(
-        "SELECT id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at FROM orchestration_settings WHERE id = 'default'",
+        "SELECT id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, updated_at FROM orchestration_settings WHERE id = 'default'",
       )
       .get() as
       | {
@@ -2774,6 +3269,7 @@ export class ConversationStore {
           max_parallel_sessions: number;
           default_timeout_ms: number;
           spending_limit_usd: number | null;
+          per_task_spending_limit_usd: number | null;
           updated_at: string;
         }
       | undefined;
@@ -2781,8 +3277,8 @@ export class ConversationStore {
       const now = new Date().toISOString();
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO orchestration_settings (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at)
-           VALUES ('default', 1, 120000, NULL, ?)`,
+          `INSERT OR IGNORE INTO orchestration_settings (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, updated_at)
+           VALUES ('default', 1, 120000, NULL, NULL, ?)`,
         )
         .run(now);
       return {
@@ -2790,6 +3286,7 @@ export class ConversationStore {
         maxParallelSessions: 1,
         defaultTimeoutMs: 120000,
         spendingLimitUsd: null,
+        perTaskSpendingLimitUsd: null,
         updatedAt: now,
       };
     }
@@ -2799,6 +3296,10 @@ export class ConversationStore {
       defaultTimeoutMs: Number(row.default_timeout_ms),
       spendingLimitUsd:
         row.spending_limit_usd === null ? null : Number(row.spending_limit_usd),
+      perTaskSpendingLimitUsd:
+        row.per_task_spending_limit_usd === null
+          ? null
+          : Number(row.per_task_spending_limit_usd),
       updatedAt: row.updated_at,
     };
   }
@@ -2807,13 +3308,15 @@ export class ConversationStore {
     maxParallelSessions?: number;
     defaultTimeoutMs?: number;
     spendingLimitUsd?: number | null;
+    perTaskSpendingLimitUsd?: number | null;
   }): OrchestrationSettings {
     const existing = this.getOrchestrationSettings();
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE orchestration_settings
-         SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?, updated_at = ?
+         SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?,
+             per_task_spending_limit_usd = ?, updated_at = ?
          WHERE id = 'default'`,
       )
       .run(
@@ -2822,6 +3325,9 @@ export class ConversationStore {
         changes.spendingLimitUsd !== undefined
           ? changes.spendingLimitUsd
           : existing.spendingLimitUsd,
+        changes.perTaskSpendingLimitUsd !== undefined
+          ? changes.perTaskSpendingLimitUsd
+          : existing.perTaskSpendingLimitUsd,
         now,
       );
     return this.getOrchestrationSettings();
@@ -3021,12 +3527,16 @@ export class ConversationStore {
       if (models) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO models
-             (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
-              input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
+              last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
+              supports_structured_output, input_price_per_1m, output_price_per_1m,
+              pricing_currency, pricing_source, runtime_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of models) {
           const now = new Date().toISOString();
+          const optBoolSql = (value: unknown): number | null =>
+            value === true ? 1 : value === false ? 0 : null;
           counts.models += Number(
             stmt.run(
               importText(row, "id", "models"),
@@ -3035,10 +3545,18 @@ export class ConversationStore {
               importText(row, "label", "models"),
               importBoolInt(row.enabled, true),
               importJson(row.capabilities, {}),
+              importJson(row.verifiedCapabilities, {}),
+              importOptText(row.lastVerifiedAt),
               importJson(row.settings, {}),
               importJson(Array.isArray(row.tags) ? row.tags : [], []),
+              importOptNumber(row.contextLimit),
+              importOptNumber(row.outputLimit),
+              optBoolSql(row.supportsTools),
+              optBoolSql(row.supportsStructuredOutput),
               importOptNumber(row.inputPricePer1M),
               importOptNumber(row.outputPricePer1M),
+              importTextOr(row.pricingCurrency, "USD"),
+              importTextOr(row.pricingSource, "unknown"),
               importOptText(row.runtimeId),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
@@ -3051,8 +3569,8 @@ export class ConversationStore {
       if (agents) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO agents
-             (id, name, role, description, provider_id, model, permissions, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of agents) {
           const id = importText(row, "id", "agents");
@@ -3069,6 +3587,7 @@ export class ConversationStore {
               importTextOr(row.description, ""),
               importTextOr(row.providerId, "local-qwen"),
               importTextOr(row.model, ""),
+              importOptText(row.modelRegistryId),
               importJson(Array.isArray(row.permissions) ? row.permissions : [], []),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
@@ -3272,12 +3791,16 @@ export class ConversationStore {
       if (usageEvents) {
         const stmt = this.db.prepare(
           `INSERT INTO usage_events
-             (provider, model, source, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (request_id, task_id, provider, model, source, prompt_tokens, completion_tokens,
+              total_tokens, estimated_cost_usd, reported_cost_usd, cost_source, latency_ms,
+              throughput_tps, retries, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of usageEvents) {
           counts.usageEvents += Number(
             stmt.run(
+              importOptText(row.requestId),
+              importOptText(row.taskId),
               importText(row, "provider", "usageEvents"),
               importText(row, "model", "usageEvents"),
               importTextOr(row.source, "chat"),
@@ -3285,6 +3808,11 @@ export class ConversationStore {
               importOptNumber(row.completionTokens),
               importOptNumber(row.totalTokens),
               importOptNumber(row.estimatedCostUsd),
+              importOptNumber(row.reportedCostUsd),
+              importTextOr(row.costSource, "unavailable"),
+              importOptNumber(row.latencyMs),
+              importOptNumber(row.throughputTps),
+              importNumber(row.retries, 0),
               importTextOr(row.createdAt, new Date().toISOString()),
             ).changes,
           );
@@ -3294,12 +3822,13 @@ export class ConversationStore {
       // Error records
       if (errors) {
         const stmt = this.db.prepare(
-          `INSERT INTO error_records (provider, status, message, created_at) VALUES (?, ?, ?, ?)`,
+          `INSERT INTO error_records (provider, model, status, message, created_at) VALUES (?, ?, ?, ?, ?)`,
         );
         for (const row of errors) {
           counts.errors += Number(
             stmt.run(
               importOptText(row.provider),
+              importOptText(row.model),
               typeof row.status === "number" ? row.status : null,
               importText(row, "message", "errors"),
               importTextOr(row.createdAt, new Date().toISOString()),
@@ -3374,8 +3903,8 @@ export class ConversationStore {
       if (routingRules) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO routing_rules
-             (id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, task_type, agent_id, model_registry_id, strategy, requirements, fallback_model_ids, enabled, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of routingRules) {
           const now = new Date().toISOString();
@@ -3385,6 +3914,9 @@ export class ConversationStore {
               importText(row, "taskType", "routingRules"),
               importOptText(row.agentId),
               importOptText(row.modelRegistryId),
+              importTextOr(row.strategy, "manual"),
+              importJson(row.requirements, {}),
+              importJson(Array.isArray(row.fallbackModelIds) ? row.fallbackModelIds : [], []),
               importBoolInt(row.enabled, true),
               importTextOr(row.notes, ""),
               importTextOr(row.createdAt, now),
@@ -3406,13 +3938,15 @@ export class ConversationStore {
         this.db
           .prepare(
             `UPDATE orchestration_settings
-             SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?, updated_at = ?
+             SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?,
+                 per_task_spending_limit_usd = ?, updated_at = ?
              WHERE id = 'default'`,
           )
           .run(
             maxParallel,
             defaultTimeout,
             importOptNumber(os.spendingLimitUsd),
+            importOptNumber(os.perTaskSpendingLimitUsd),
             new Date().toISOString(),
           );
       }

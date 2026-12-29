@@ -22,6 +22,11 @@ export interface AppConfig {
   authToken: string;
   /** Must be explicitly true to bind a non-loopback HOST. */
   allowNonLoopback: boolean;
+  /**
+   * Merged .env + process environment (kept server-side only; used to resolve
+   * API keys for custom registry providers by environment variable name).
+   */
+  env: Env;
   providers: ProviderConfig[];
 }
 
@@ -64,6 +69,7 @@ function value(env: Env, key: string, fallback = ""): string {
 
 export function buildProviderConfigs(env: Env): ProviderConfig[] {
   const localBase = value(env, "LOCAL_BASE_URL", "http://127.0.0.1:8080/v1");
+  const ollamaBase = value(env, "OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1");
   const deepseekKey = value(env, "DEEPSEEK_API_KEY");
   const openaiKey = value(env, "OPENAI_API_KEY");
   const claudeKey = value(env, "CLAUDE_API_KEY");
@@ -79,6 +85,19 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       baseUrl: localBase,
       model: value(env, "LOCAL_MODEL", "qwen2.5-7b-instruct"),
       apiKey: value(env, "LOCAL_API_KEY", "not-needed"),
+      requiresApiKey: false,
+      available: true,
+    },
+    {
+      id: "ollama",
+      label: "Ollama (local)",
+      description:
+        "Local models served by Ollama through its OpenAI-compatible endpoint. No API key needed.",
+      kind: "openai-compatible",
+      category: "local",
+      baseUrl: ollamaBase,
+      model: value(env, "OLLAMA_MODEL", "qwen2.5:7b"),
+      apiKey: value(env, "OLLAMA_API_KEY", "not-needed"),
       requiresApiKey: false,
       available: true,
     },
@@ -146,6 +165,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
       .map((s) => resolve(s)),
     authToken: value(merged, "ZENAGENTIC_AUTH_TOKEN", ""),
     allowNonLoopback: value(merged, "ALLOW_NON_LOOPBACK", "false").toLowerCase() === "true",
+    env: merged,
     providers,
   };
 }

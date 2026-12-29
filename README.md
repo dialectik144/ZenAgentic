@@ -31,10 +31,15 @@ A dark, responsive, glass-surface dashboard with a compact sidebar and mobile sl
 
 There is intentionally no Prompt Studio or prompting-template subsystem.
 
-### Modular model providers
-- **Local Qwen** — any OpenAI-compatible server (llama.cpp, Ollama, LM Studio, vLLM).
+### Modular model providers and unified model management
+- **Local Qwen** — any OpenAI-compatible server (llama.cpp, LM Studio, vLLM, etc.).
+- **Ollama (local)** — built-in OpenAI-compatible provider at `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`).
 - **DeepSeek** — OpenAI-compatible cloud API; can point to a cloud-hosted abliterated DeepSeek endpoint via `DEEPSEEK_BASE_URL`.
 - **OpenAI** (optional) and **Claude / Anthropic** (optional, Messages API).
+- **Custom providers** — add any OpenAI-compatible or Anthropic endpoint (self-hosted GPU, rented GPU, LAN server) in Settings; API keys are referenced by environment variable name and never stored.
+- **Model registry** — per-model enabled flag, provider, model id, display label, runtime/deployment, declared vs. verified capabilities, context/output limits, tool-calling and structured-output support, input/output USD pricing + currency + source, overlapping tags (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`), and observed latency, throughput, requests, failures and cost. Unknown values stay explicitly unknown.
+- **Intelligent deterministic routing** (`src/routing.ts`, `POST /api/routing/select`, Settings preview): manual selection, per-agent model assignment, task-specific policies, capability/context eligibility, low-cost-first, latency-sensitive, local-only/privacy-restricted, explicit escalation recommendations, and configurable fallbacks. Gates run before cost/latency optimisation; every model gets an explicit selected/excluded/recommended reason. No extra AI call is used to pick a model.
+- **Budgets and usage** — recorded request/task identifiers, tokens, estimated vs. reported cost, latency, throughput, retries and failures; aggregate and per-task spending limits with in-flight reservations, reconciliation against actual usage and safe handling of unknown pricing.
 - Runtime dependencies: **none** — Node.js built-ins only (`node:http`, `fetch`, `node:sqlite`, `node:test`). Dev deps: `typescript`, `@types/node`.
 
 ### Coding Agent through OpenCode
@@ -91,7 +96,7 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (43 tests)
+npm test              # build + node --test dist/test (48 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 ```
@@ -119,13 +124,13 @@ ZenAgentic/
 
 ## Known limitations / not yet implemented
 
-- No cloud API keys or local model server are configured in this workspace; live Chat inference is pending user credentials.
+- No cloud API keys or local model server are configured in this workspace; live Chat inference is pending user credentials (Coding Agent live-tested through OpenCode with a free model).
 - Agent execution in the Agents page and autonomous multi-agent delegation are not implemented; Coding Agent runs one OpenCode session at a time.
 - Automatic verification execution is not implemented (policy storage/consent only).
-- Routing rules resolve configuration (`GET /api/routing/resolve`) but do not dispatch tasks automatically yet.
+- Task routing can be previewed and used for Chat via `routeTaskType`, but automatic multi-agent dispatch of project tasks is not implemented yet.
 - Plugin/MCP registry entries are stored configuration only; no plugin runtime.
 - Coding Agent requires a running OpenCode v2 service; no streaming (UI polls every 1.5 s).
-- No browser CRUD for runtimes/routing rules or provider editing (edit `.env` and restart).
+- Browser UI supports adding custom providers/models/runtimes/tools/policies and enabling/disabling models, tools, policies and providers; editing/deleting some registry entries is still API-only.
 - No backup restore UI for the raw SQLite file (JSON restore is in the UI; SQLite restore is documented and offline).
 - ZenAgentic defaults to loopback-only access (`127.0.0.1`); optional single-user bearer-token auth is available via `ZENAGENTIC_AUTH_TOKEN`. There are no multi-user accounts/roles. Non-loopback binding requires `ALLOW_NON_LOOPBACK=true`.
 - Calendar integrations, real memory-relationship visualization, context budgets and full runtime task reconciliation/recovery UI are planned, not implemented.

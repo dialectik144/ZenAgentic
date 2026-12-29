@@ -95,6 +95,20 @@ test("end-to-end: static UI, providers, status, chat, inference test, history", 
     assert.match(appJs, /Test Prompt/);
     assert.match(appJs, /Approve once/);
     assert.match(appJs, /Reject/);
+    // Universal model management / routing / mission-control UI controls
+    for (const text of [
+      "Provider registry (endpoints)",
+      "Model registry",
+      "Task routing rules",
+      "Preview route",
+      "perTaskSpendingLimitUsd",
+      "supportsStructuredOutput",
+      "Restore JSON (merge)",
+      "Cost unknown",
+      "Anthropic",
+    ]) {
+      assert.ok(appJs.includes(text), `app.js should include ${text}`);
+    }
     const stylesCss = await (await fetch(`${baseUrl}/styles.css`)).text();
     assert.match(stylesCss, /@media \(max-width: 820px\)/);
     assert.match(stylesCss, /--bg: #07080d/);

@@ -294,7 +294,7 @@ test("store: registries seed, CRUD, privacy scoping and persistence", () => {
     store.syncProviderConfigs(config.providers);
     store.seedModelsFromConfig(config.providers, config.pricing);
     const models = store.listModels();
-    assert.equal(models.length, 4);
+    assert.equal(models.length, 5);
     const localModel = models.find((m) => m.id === "local-qwen:qwen2.5-7b-instruct")!;
     assert.deepEqual(localModel.tags, ["local", "open-weight"]);
     assert.equal(localModel.enabled, true);
@@ -532,8 +532,8 @@ test("API: orchestration registries, limits, tool overlay, memory privacy and co
     // --- Initial registry snapshot ---
     const reg0 = await req(`${base}/api/registry`, "GET");
     assert.equal(reg0.status, 200);
-    assert.equal(reg0.data.providers.length, 4);
-    assert.equal(reg0.data.models.length, 4);
+    assert.equal(reg0.data.providers.length, 5);
+    assert.equal(reg0.data.models.length, 5);
     assert.equal(reg0.data.runtimes.length, 3);
     assert.equal(reg0.data.tools.length, 13);
     assert.equal(reg0.data.verificationPolicies.length, 1);
@@ -807,7 +807,7 @@ test("API: orchestration registries, limits, tool overlay, memory privacy and co
       messages: [{ role: "user", content: "hi" }],
     });
     assert.equal(blockedSpend.status, 402);
-    assert.match(blockedSpend.data.error, /Spending limit reached/);
+    assert.match(blockedSpend.data.error, /spending limit/i);
     assert.equal(
       (
         await req(`${base}/api/registry/orchestration`, "PATCH", {
@@ -915,7 +915,7 @@ test("API: orchestration registries, limits, tool overlay, memory privacy and co
     assert.equal(exportText.includes("super-secret-api-key"), false);
     assert.equal(exportText.includes(ocPassword), false);
     const exported = JSON.parse(exportText);
-    assert.equal(exported.data.models.length, 5);
+    assert.equal(exported.data.models.length, 6);
     assert.equal(exported.data.tools.length, 14);
     assert.equal(exported.data.runtimes.length, 4);
     assert.equal(exported.data.verificationPolicies.length, 3);

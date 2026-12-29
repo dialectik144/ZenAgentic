@@ -795,7 +795,7 @@ test("API: coding agent workflow with OpenCode service", async () => {
     const usage2 = await jsonRequest(`${base}/api/usage`, "GET");
     assert.equal(usage2.data.requests, 2);
     assert.equal(usage2.data.totalTokens, 180);
-    assert.ok(Math.abs(usage2.data.estimatedCostUsd - 0.002) < 1e-9);
+    assert.ok(Math.abs(usage2.data.totalCostUsd - 0.002) < 1e-9);
 
     // Rejection path: tool error, no diff, no change
     const rejectCreate = await jsonRequest(`${base}/api/coding/sessions`, "POST", {

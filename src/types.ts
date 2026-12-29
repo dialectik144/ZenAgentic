@@ -61,6 +61,8 @@ export interface ChatResult {
   model: string;
   reply: string;
   usage?: TokenUsage;
+  /** Number of retries performed before success (omitted when 0). */
+  retries?: number;
 }
 
 export class ProviderError extends Error {

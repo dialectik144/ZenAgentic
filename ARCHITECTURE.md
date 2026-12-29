@@ -57,7 +57,7 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Core server, `.env` config, static UI serving, health endpoint | **Tested** | `test/server.test.ts`, `test/config.test.ts` |
 | SQLite workspace persistence + JSON export/restore + SQLite backup + schema versioning | **Tested** | `test/store.test.ts`, `test/workspace.test.ts`, `test/foundation.test.ts` (schema guard/migration, WAL-consistent backup, incompatible export 400); live restart/restore validation |
 | Mission Control UI views (Dashboard, Chat, Coding Agent, Projects, Agents, Memory, Inbox, Settings) | **Unverified** | Implemented; `node --check`, ID checks, static HTTP tests pass; no headless browser is installed so visual/responsive behavior is not browser-automated |
-| Provider adapters (OpenAI-compatible, Anthropic), connection check, model availability, Test Prompt endpoint | **Tested** | `test/providers.test.ts`, `test/server.test.ts`, `test/workspace.test.ts` with fake upstreams |
+| Provider adapters (OpenAI-compatible, Anthropic, Ollama config), custom provider registry, connection check, model availability, Test Prompt endpoint | **Tested** | `test/providers.test.ts`, `test/server.test.ts`, `test/workspace.test.ts`, `test/model-management.test.ts` with fake upstreams |
 | Real Chat inference with DeepSeek / OpenAI / Claude / local Qwen | **Blocked** | Blocked on user-supplied cloud API key or a running local model server; no credentials in this environment |
 | OpenCode Coding Agent session workflow (create, prompt, tools, diffs, tests, outcome) | **Tested** | Automated fake OpenCode v2 tests + live verification with OpenCode v2.7.0 and free model `opencode/deepseek-v4.1-flash-free` |
 | Coding Agent permission handling (approve once, reject, `always` refused, workspace isolation, credential non-exposure) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live approve/reject checks, 403 outside `WORKSPACE_ROOTS`, password-absence checks |
@@ -66,10 +66,12 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Persistent task lifecycle (`PENDING→ACTIVE→REVIEW→COMPLETED\|FAILED`) + history | **Tested** | `test/workspace.test.ts`, `test/orchestration.test.ts` |
 | Coding session list reconciliation (stale stored status vs OpenCode) | **Tested** | `test/security.test.ts`: stale `running` becomes `completed`/`interrupted` from OpenCode outcome/404; still-active sessions stay `running` |
 | Full task↔session runtime reconciliation + interrupted-task recovery UI | **Planned** | Requirements in §4a; no UI recovery actions or task↔coding-session linkage yet |
-| Orchestration registries (providers, models, runtimes, tools/plugins/MCP, verification policies, routing rules) | **Tested** | `test/orchestration.test.ts`; browser UI supports model/tool/policy toggles and add forms; runtimes/routing CRUD is API-only |
-| Model/provider enable-disable enforcement | **Tested** | `test/orchestration.test.ts` (HTTP 400 on disabled) |
-| Spending limit against recorded estimated usage | **Tested** | `test/orchestration.test.ts` (HTTP 402) |
-| Concurrent budget enforcement (pending in-flight estimates, reconciliation with reported usage, unknown-pricing policy) | **Planned** | Requirements in §7 and [ROADMAP.md](ROADMAP.md) milestone 3 |
+| Orchestration registries (providers, models, runtimes, tools/plugins/MCP, verification policies, routing rules) | **Tested** | `test/orchestration.test.ts`, `test/model-management.test.ts`; browser UI supports provider/model/runtime/tool/policy add, enable/disable, connection checks and routing preview |
+| Model/provider enable-disable enforcement | **Tested** | `test/orchestration.test.ts`, `test/model-management.test.ts` (HTTP 400 on disabled) |
+| Model registry profiles (capabilities, limits, tool/structured support, pricing/currency/source, observed metrics, verification state) | **Tested** | `test/model-management.test.ts`: CRUD, unknown stays null, observations from usage/errors, verified `chat` after real reply, persistence across reopen |
+| Intelligent routing engine (manual, low-cost, low-latency, local-only, privacy, capability/context gates, fallback, escalation, explanations) | **Tested** | `src/routing.ts`; `test/model-management.test.ts` pure + API tests, including `/api/chat` `routeTaskType` |
+| Spending limit against recorded usage + per-task limits | **Tested** | `test/orchestration.test.ts`, `test/model-management.test.ts` (HTTP 402) |
+| Concurrent budget enforcement (pending in-flight reservations, reconciliation with reported usage, unknown-pricing policy) | **Tested** | `test/model-management.test.ts`: two concurrent $0.01 reservations under $0.015 limit → one 200, one 402; per-task limit; unknown pricing blocked while limit active; unknown-cost history blocks enforcement until cleared; reservation released after completion |
 | Scoped memory storage, project isolation, visibility filter for local/remote targets | **Tested** | `test/store.test.ts`, `test/orchestration.test.ts`, `test/foundation.test.ts` |
 | Memory provenance display, selective ranked retrieval, context budgets, selection audit UI | **Planned** | Requirements in §6 and milestone 5 |
 | Verification policies + remote-review consent validation | **Tested** | `test/orchestration.test.ts` |
@@ -95,9 +97,11 @@ Browser (public/index.html, styles.css, app.js)
    ▼
 ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
    ├── config.ts       .env loader, provider definitions, workspace roots, MODEL_PRICING
-   ├── pricing.ts     MODEL_PRICING parser + USD cost estimator
-   ├── providers.ts   Backend registry: openai-compatible + anthropic (chat + check)
-   ├── store.ts       SQLite persistence (node:sqlite)
+   ├── pricing.ts     MODEL_PRICING parser, model price resolution, reservation estimate, USD cost estimator
+   ├── providers.ts   Backend registry: openai-compatible + anthropic (chat + check, bounded retries)
+   ├── routing.ts     Deterministic eligibility/strategy routing engine (no AI call)
+   ├── budget.ts      In-flight budget reservations + spending-limit checks
+   ├── store.ts       SQLite persistence (node:sqlite): workspace, conversations, coding sessions, registries, usage
    ├── opencode.ts    OpenCode v2 HTTP client, service discovery, permissions, env detection
    └── types.ts       Shared types (ChatMessage, ProviderConfig, ProviderStatus, ...)
    │
@@ -113,6 +117,8 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
 | `src/config.ts` | Load `.env` + process env; define 4 built-in providers; parse `WORKSPACE_ROOTS` and `MODEL_PRICING` | Implemented |
 | `src/pricing.ts` | Parse `MODEL_PRICING` JSON; estimate USD cost from prompt/completion tokens | Implemented |
 | `src/providers.ts` | `Backend` interface + registry (`registerBackend`, `getBackend`); OpenAI-compatible and Anthropic chat and connection checks; model-availability verification; minimal inference test | Implemented |
+| `src/routing.ts` | Pure deterministic routing: gates (enabled, provider availability/live status, privacy/local-only, declared capabilities, context limit, budget) before cost/latency optimisation; manual/low_cost/low_latency/local_only/privacy_restricted strategies; fallbacks; escalation recommendations; per-candidate explanations | Implemented & tested (`test/model-management.test.ts`) |
+| `src/budget.ts` | `BudgetTracker` in-flight reservations + `checkBudgetOrThrow` aggregate/per-task limits, pending spend, unknown-pricing blocking | Implemented & tested |
 | `src/opencode.ts` | Discover running OpenCode service via env or `service.json`/`service-*.json`; Basic auth `opencode:<password>` in memory only; typed wrapper for OpenCode v2 API; `CODING_PERMISSIONS`; permission risk assessment; never starts/restarts OpenCode | Implemented (tested with OpenCode v2.7.0) |
 | `src/platform.ts` | Lightweight platform adapter: Termux / proot / Windows / Linux / macOS detection and cross-platform OpenCode state directory candidates (`XDG_STATE_HOME`, `~/.local/state/opencode`, `%LOCALAPPDATA%`, `%APPDATA%`) | Implemented & tested |
 | `src/security.ts` | Lightweight HTTP security adapter: loopback Host allowlist, Origin/Sec-Fetch-Site checks, optional constant-time bearer-token auth, security headers | Implemented & tested (`test/security.test.ts`) |
@@ -124,18 +130,19 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
 All registries are persisted in SQLite and exported by `GET /api/registry` (no secrets). They are deliberately separate:
 
 ### 3.1 Provider and inference endpoint registry (`provider_configs`)
-- Fields: `id`, `label`, `kind` (`openai-compatible` | `anthropic`), `category` (`local` | `cloud`), `base_url`, `model` (default), `requires_api_key`, `enabled`, `description`, `api_key_env`, `runtime_id`, timestamps.
-- Built-in providers: `local-qwen`, `deepseek`, `openai`, `claude`.
-- API keys are **never stored**. Only the environment variable name (`api_key_env`) and a runtime boolean (`hasApiKey` in `GET /api/providers`) are exposed.
-- Built-in providers are synced from config on startup; the `enabled` flag survives restarts (`ON CONFLICT` deliberately does not reset it).
-- API: `GET /api/providers`, `PATCH /api/registry/providers/:id { enabled }`, `GET /api/registry`.
+- Fields: `id`, `label`, `kind` (`openai-compatible` | `anthropic`), `category` (`local` | `cloud`), `base_url`, `model` (default), `requires_api_key`, `enabled`, `description`, `api_key_env`, `runtime_id`, `is_builtin`, timestamps.
+- Built-in providers: `local-qwen`, `ollama`, `deepseek`, `openai`, `claude`.
+- Custom providers (self-hosted/rented GPU, LAN, extra cloud endpoints) can be created via `POST /api/registry/providers`; their non-secret configuration persists. API keys are **never stored** — only the environment variable name (`api_key_env`) is stored; `GET /api/providers` returns `hasApiKey`/`available` booleans only.
+- Built-in providers are synced from config on startup; the `enabled` flag survives restarts (`ON CONFLICT` deliberately does not reset it). Built-ins can be toggled but not deleted; custom providers can be updated/deleted when no model profiles reference them.
+- API: `GET /api/providers`, `GET/POST /api/registry/providers`, `PATCH/DELETE /api/registry/providers/:id`, `GET /api/registry`.
 
 ### 3.2 Model registry (`models`)
 - One row per individually controllable model; multiple models per provider are allowed.
-- Fields: `id`, `provider_id`, `model_id`, `label`, `enabled`, `capabilities` JSON (e.g. `{ "tools": true }`), `settings` JSON (e.g. temperature/max tokens for the future), `tags` JSON (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), `input_price_per_1m`, `output_price_per_1m`, `runtime_id`, timestamps.
-- Built-in models are seeded from provider config with deterministic IDs `<providerId>:<modelId>` and `INSERT OR IGNORE` so user enable/disable choices and edits survive restarts.
-- Disabling a model blocks new `/api/chat` and `/api/providers/:id/infer` calls for that provider/model.
-- API: `GET/POST /api/registry/models`, `GET/PATCH/DELETE /api/registry/models/:id`.
+- Fields: `id`, `provider_id`, `model_id`, `label`, `enabled`, `capabilities` JSON (declared), `verified_capabilities` JSON (only set from real verification, e.g. `chat: true` after a successful reply), `last_verified_at`, `settings` JSON, `tags` JSON (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), `context_limit`, `output_limit`, `supports_tools`, `supports_structured_output` (nullable = explicitly unknown), `input_price_per_1m`, `output_price_per_1m`, `pricing_currency`, `pricing_source`, `runtime_id`, timestamps.
+- Built-in models are seeded from provider config with deterministic IDs `<providerId>:<modelId>` and `INSERT OR IGNORE` so user enable/disable choices and edits survive restarts. Unknown limits, capabilities, prices and measurements remain `null`/empty and are never inferred from model names.
+- Observed metrics (`getModelObservations`) are computed from real `usage_events` / `error_records`: requests, failures, average latency ms, average throughput tok/s, estimated/reported/total cost, unknown-cost request count.
+- Disabling a model blocks new `/api/chat`, `/api/chat routeTaskType` and `/api/providers/:id/infer` calls for that provider/model and marks it ineligible in routing.
+- API: `GET/POST /api/registry/models`, `GET/PATCH/DELETE /api/registry/models/:id`, `GET /api/models`, `GET /api/models/:id`, `POST /api/models/:id/check` (free connection check only).
 
 ### 3.3 Deployment location / execution runtime registry (`runtimes`)
 - Fields: `id`, `name`, `kind` (`local` | `lan` | `cloud-api` | `self-hosted-gpu` | `opencode`), `address`, `enabled`, `notes`, timestamps.
@@ -145,8 +152,8 @@ All registries are persisted in SQLite and exported by `GET /api/registry` (no s
 
 ### 3.4 Agents, roles and orchestration policies (`agents`, `routing_rules`, `orchestration_settings`)
 - Existing `agents` table: name, role (`planner` | `builder` | `researcher` | `reviewer`), description, `provider_id`, `model` override, permissions, timestamps. Four default roles are seeded once. This is per-agent model selection today (provider + optional model override; effective model shown in UI).
-- `routing_rules`: `task_type` (seeded `planning`, `coding`, `research`, `review`) → optional `agent_id`, optional `model_registry_id`, `enabled`, notes. API: `GET/POST /api/registry/routing-rules`, `PATCH/DELETE /api/registry/routing-rules/:id`, plus `GET /api/routing/resolve?taskType=...` which resolves the rule, agent, model, provider, locality and explains why a route is unusable (missing/disabled refs).
-- `orchestration_settings` (single `default` row): `max_parallel_sessions` (1–32, default 1), `default_timeout_ms` (100–86,400,000, default 120000), `spending_limit_usd` (nullable). API: `GET/PATCH /api/registry/orchestration`.
+- `routing_rules`: `task_type` (seeded `planning`, `coding`, `research`, `review`) → optional `agent_id`, optional `model_registry_id`, `strategy` (`manual` | `low_cost` | `low_latency` | `local_only` | `privacy_restricted`), `requirements` JSON (`needsTools`, `needsStructuredOutput`, `minContextTokens`, `localOnly`, `privacyRestricted`), `fallback_model_ids` JSON, `enabled`, notes. API: `GET/POST /api/registry/routing-rules`, `PATCH/DELETE /api/registry/routing-rules/:id`, plus `GET /api/routing/resolve?taskType=...` (simple config resolution) and `POST/GET /api/routing/select` (full deterministic selection with explanations). When multiple enabled rules share a task type, the most recently updated one wins.
+- `orchestration_settings` (single `default` row): `max_parallel_sessions` (1–32, default 1), `default_timeout_ms` (100–86,400,000, default 120000), `spending_limit_usd` (nullable), `per_task_spending_limit_usd` (nullable). API: `GET/PATCH /api/registry/orchestration`.
 - **Agent execution** (autonomous agents, delegation) remains **planned**; definitions are real stored data, not running processes.
 
 ### 3.5 Tools, plugins and MCP integrations (`tools`)
@@ -237,7 +244,13 @@ Memory is treated as a dedicated subsystem, not a generic text field.
 - Spending limit: if `spendingLimitUsd` is set and recorded estimated spend is `>= limit`, new `/api/chat`, `/api/providers/:id/infer`, and coding-session creation/follow-up return HTTP 402 with a clear message.
 - `error_records` stores provider, HTTP status and sanitized error message (Bearer/`sk-` secrets redacted); errors are also added to Inbox.
 
-**Required budget semantics (planned enhancement):** budget enforcement must hold across concurrent requests: reserve/account for estimated pending spending in flight (not only already-recorded usage), reconcile against reported usage when a request completes, and treat unknown pricing explicitly (never silently as $0 when a limit is active; either require pricing, block paid-by-default models, or flag the estimate as unknown). Current enforcement checks recorded usage at request start; pending reservations and unknown-pricing policy are not yet implemented.
+**Concurrent budget semantics (implemented):**
+- `BudgetTracker` reserves a conservative pre-flight estimate per request (`estimateReservationUsd`: estimated prompt tokens from characters / 4 plus configured output limit or default 1024/2048) before calling a provider. Concurrent requests see pending reservations and are rejected with HTTP 402 if `recorded + pending + newReservation` exceeds `spendingLimitUsd` or `perTaskSpendingLimitUsd`.
+- Reservations are released in `finally`; actual tokens/cost are recorded after completion, and subsequent requests reconcile against those recorded values.
+- While any limit is active: a model with unknown pricing is blocked (HTTP 402), and any previous unknown-cost request blocks further spending until pricing is configured or the limit is cleared. Unknown pricing is never treated as free inference.
+- Per-task accounting uses chat `taskId` or `conversationId`; coding sessions use the coding session id.
+- `GET /api/usage` reports `estimatedCostUsd`, `reportedCostUsd`, `totalCostUsd` (reported preferred, else estimated), `pricedRequests` and `unknownCostRequests`; per-model entries add average latency, average throughput, and successes/failures via model observations.
+- Routing escalation recommendations always set `requiresApproval: true`; there is no silent substitution or escalation to a more expensive model.
 
 ## 7a. Untrusted content and instruction boundaries
 
@@ -291,8 +304,9 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 | 4 | OpenCode-backed Coding Agent harness (real sessions, approvals, diffs, resume, cancel) | Done & verified live with OpenCode v2.7.0 |
 | 5 | Universal orchestration foundations: separate registries, model enable/disable, tool/plugin registry, verification policies + remote consent, routing rules, memory privacy scoping, concurrency limit, timeout, spending limit | Done |
 | 5.5 | Foundation & repository intelligence: audit, Node >= 22.13 + cross-platform test script, Windows/Ubuntu CI, hardening `.gitignore`, safe JSON export/restore, documentation consolidation (AGENTS/README/ARCHITECTURE/ROADMAP/CONTINUATION/docs) | Done |
-| 5.6 | Execution-foundation security & reliability: optional bearer auth, Host/Origin/cross-site guards, non-loopback bind guard, symlink-safe workspace and static containment, cancellation permission cleanup, coding-session list reconciliation, OpenCode per-location snapshot retry | Done (this milestone) |
-| 6 | Browser settings CRUD for all registries, routing editor, verification execution endpoint, task→agent→model selection | Planned |
+| 5.6 | Execution-foundation security & reliability: optional bearer auth, Host/Origin/cross-site guards, non-loopback bind guard, symlink-safe workspace and static containment, cancellation permission cleanup, coding-session list reconciliation, OpenCode per-location snapshot retry | Done |
+| 5.7 | Universal model management & deterministic routing: Ollama + custom provider registry, expanded model profiles (capabilities/limits/pricing/observed metrics), routing engine (manual/low-cost/low-latency/local-only/privacy/fallbacks/escalation), concurrent budget reservations, per-task limits, usage latency/throughput/retries, Mission Control registry UI | Done (this milestone) |
+| 6 | Browser CRUD polish for registries, automatic verification execution endpoint, task→agent→model dispatch, multi-agent execution | Planned |
 | 7 | Agent execution and tool loop (OpenCode/own providers), per-agent model routing, independent verification with evidence and test results | Planned |
 | 8 | Multi-agent orchestration, parallel scheduling, shared project memory injection with privacy checks, cost-aware selection | Planned |
 | 9 | Optional self-hosted VPS/rented GPU runtimes and Windows 11 verification | Planned |

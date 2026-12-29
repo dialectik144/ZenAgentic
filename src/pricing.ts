@@ -9,6 +9,52 @@ export interface ModelPrice {
 
 export type PricingTable = Record<string, ModelPrice>;
 
+export interface ResolvedPrice extends ModelPrice {
+  currency: string;
+  source: string;
+}
+
+/**
+ * Resolve the price for a model: an explicit model-registry profile price wins,
+ * otherwise MODEL_PRICING from config. Returns null when pricing is unknown.
+ */
+export function resolveModelPrice(
+  modelRecord: {
+    inputPricePer1M: number | null;
+    outputPricePer1M: number | null;
+    pricingCurrency?: string;
+    pricingSource?: string;
+  } | null,
+  modelId: string,
+  pricing: PricingTable,
+): ResolvedPrice | null {
+  if (
+    modelRecord &&
+    modelRecord.inputPricePer1M !== null &&
+    modelRecord.outputPricePer1M !== null
+  ) {
+    return {
+      inputPer1M: modelRecord.inputPricePer1M,
+      outputPer1M: modelRecord.outputPricePer1M,
+      currency: modelRecord.pricingCurrency || "USD",
+      source:
+        modelRecord.pricingSource && modelRecord.pricingSource !== "unknown"
+          ? modelRecord.pricingSource
+          : "registry",
+    };
+  }
+  const configPrice = pricing[modelId];
+  if (configPrice) {
+    return {
+      inputPer1M: configPrice.inputPer1M,
+      outputPer1M: configPrice.outputPer1M,
+      currency: "USD",
+      source: "config",
+    };
+  }
+  return null;
+}
+
 /**
  * Parse the optional MODEL_PRICING environment variable. Expected JSON:
  *   {"deepseek-chat":{"inputPer1M":0.27,"outputPer1M":1.10}}
@@ -61,14 +107,40 @@ export function estimateCostUsd(
   usage: TokenUsage | undefined,
   pricing: PricingTable,
 ): number | null {
-  if (!usage) return null;
   const price = pricing[model];
   if (!price) return null;
+  return estimateCostFromPrice(usage, price);
+}
+
+export function estimateCostFromPrice(
+  usage: TokenUsage | undefined,
+  price: ModelPrice | null,
+): number | null {
+  if (!usage || !price) return null;
   const prompt = usage.promptTokens;
   const completion = usage.completionTokens;
   if (prompt === undefined && completion === undefined) return null;
-  const cost =
+  return (
     ((prompt ?? 0) / 1_000_000) * price.inputPer1M +
-    ((completion ?? 0) / 1_000_000) * price.outputPer1M;
-  return cost;
+    ((completion ?? 0) / 1_000_000) * price.outputPer1M
+  );
+}
+
+/**
+ * Conservative pre-flight reservation: estimate prompt tokens from characters
+ * (chars / 4) and assume the maximum output tokens will be used.
+ * Returns null when pricing is unknown.
+ */
+export function estimateReservationUsd(
+  price: ModelPrice | null,
+  promptChars: number,
+  maxOutputTokens: number,
+): number | null {
+  if (!price) return null;
+  const estimatedPromptTokens = Math.ceil(Math.max(0, promptChars) / 4);
+  const outputTokens = Math.max(0, maxOutputTokens);
+  return (
+    (estimatedPromptTokens / 1_000_000) * price.inputPer1M +
+    (outputTokens / 1_000_000) * price.outputPer1M
+  );
 }

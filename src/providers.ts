@@ -13,6 +13,10 @@ export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Res
 
 export interface ChatOptions {
   maxTokens?: number;
+  /** Per-request timeout in milliseconds (default 120000). */
+  timeoutMs?: number;
+  /** Bounded retry count used by the registry facade `chat()` (default 0). */
+  maxRetries?: number;
 }
 
 export interface CheckResult {
@@ -212,7 +216,7 @@ export async function chatWithOpenAICompatible(
       authorization: `Bearer ${provider.apiKey}`,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
   });
   if (!res.ok) throw new ProviderError(await readError(res), 502);
   const data = (await res.json()) as {
@@ -272,7 +276,7 @@ export async function chatWithAnthropic(
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
   });
   if (!res.ok) throw new ProviderError(await readError(res), 502);
   const data = (await res.json()) as {
@@ -389,7 +393,7 @@ export async function chat(
   provider: ProviderConfig,
   messages: ChatMessage[],
   fetchImpl: FetchLike = fetch,
-  options?: ChatOptions,
+  options: ChatOptions = {},
 ): Promise<ChatResult> {
   if (!provider.available) {
     throw new ProviderError(
@@ -397,7 +401,24 @@ export async function chat(
       400,
     );
   }
-  return getBackend(provider.kind).chat(provider, messages, fetchImpl, options);
+  const maxRetries = Math.max(0, Math.min(3, Math.floor(options.maxRetries ?? 0)));
+  let attempt = 0;
+  for (;;) {
+    try {
+      const result = await getBackend(provider.kind).chat(provider, messages, fetchImpl, options);
+      if (attempt > 0) result.retries = attempt;
+      return result;
+    } catch (err) {
+      const retryable =
+        attempt < maxRetries &&
+        (err instanceof ProviderError
+          ? /^(429|5\d\d):/.test(err.message)
+          : true);
+      if (!retryable) throw err;
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+    }
+  }
 }
 
 function unconfiguredStatus(provider: ProviderConfig): ProviderStatus {

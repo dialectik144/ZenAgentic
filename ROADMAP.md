@@ -45,7 +45,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (43 tests).
+- [x] `npm test` exits 0 with no skipped tests (48 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
@@ -87,22 +87,24 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 **Hard gate:** milestones 4 (verification) and 6 (multi-agent) must not begin until this model-management milestone is complete.
 
 **Implemented foundations**
-- Separate persistent registries: providers/endpoints, models (enabled flag, capabilities, settings, tags, pricing, runtime), runtimes/deployment locations, routing rules, orchestration settings.
-- Model/provider disable flags enforced on Chat and Test Prompt.
-- Usage events with model identifiers, token counts, optional `MODEL_PRICING` USD estimation, spending limit enforcement (HTTP 402).
-- `GET /api/routing/resolve?taskType=...` resolves agent/model/provider/runtime and explains unusable routes.
-- Settings UI: provider summary, model list/toggle/add, orchestration limits.
+- Separate persistent registries: providers/endpoints (including 5 built-ins with Ollama and custom provider CRUD), models (enabled flag, capabilities, verified capabilities, settings, tags, context/output limits, tool/structured-output support, pricing/currency/source, runtime), runtimes/deployment locations, routing rules (strategy, requirements, fallbacks), orchestration settings.
+- Model/provider disable flags enforced on Chat, Test Prompt and routing eligibility.
+- Usage events with request/task identifiers, model/provider, prompt/completion/total tokens, estimated vs. reported cost, cost source, latency, throughput, retries and failure records.
+- Deterministic routing engine (`src/routing.ts`, `POST /api/routing/select`, `routeTaskType` on `/api/chat`) supporting manual, per-agent, low-cost, low-latency, local-only, privacy-restricted strategies with capability/context/budget gates, fallbacks, escalation recommendations and per-candidate explanations.
+- Budget tracker with in-flight reservations, aggregate and per-task limits, unknown-pricing blocking (HTTP 402).
+- Settings UI: provider/model/runtime/tool/policy registries with toggles and add forms, orchestration limits, routing preview, usage/latency/throughput indicators.
 
 **Remaining acceptance criteria**
-- [ ] All provider endpoints editable from browser (non-secret fields) without `.env` edits; API keys referenced by env var only.
-- [ ] Per-agent model selection uses model registry IDs and is enforced when agents execute.
-- [ ] Task routing is applied automatically when tasks/agents are dispatched.
-- [ ] Cost-aware selection chooses among enabled models using recorded usage, pricing, and latency.
-- [ ] OpenAI-compatible, Anthropic and any additional adapter share contract tests for chat, usage and connection checks.
+- [ ] All provider endpoints editable from browser (non-secret fields) without `.env` edits for built-ins (built-ins stay `.env`-authoritative; custom providers are editable via API, add/list/toggle in UI); API keys referenced by env var only.
+- [x] Per-agent model assignment stored and validated against model registry IDs (`agents.modelRegistryId`), displayed in Agents UI.
+- [ ] Per-agent model selection is enforced during actual agent execution (agent execution not implemented yet).
+- [x] Cost/latency/capability-aware routing selection chooses among enabled models using recorded usage, pricing, latency and privacy requirements, and explains selection/exclusion/escalation (`test/model-management.test.ts`).
+- [ ] Automatic dispatch of project tasks/agents using routing rules (multi-agent milestone 6).
+- [x] OpenAI-compatible, Anthropic and Ollama provider configuration share the modular adapter contract and automated tests; custom GPU-style provider creation works.
 - [ ] Real cloud provider connection verified with user-supplied credentials (not yet available in this environment).
-- [ ] Budgets enforced across concurrent requests: pending in-flight estimates are reserved/accounted for, reported usage reconciles after completion, and unknown pricing is handled explicitly (never silently treated as $0 while a limit is active).
-- [ ] Usage gauges (requests, tokens, latency, estimated cost, model breakdown) reflect real recorded and in-flight state.
-- [ ] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
+- [x] Budgets enforced across concurrent requests: pending in-flight estimates are reserved, reported usage reconciles after completion, per-task/aggregate limits apply, and unknown pricing is explicitly blocked while a limit is active (`test/model-management.test.ts`).
+- [x] Usage gauges (requests, tokens, latency, throughput, estimated/reported cost, model breakdown, unknown cost) reflect real recorded state in Dashboard/Settings/model cards.
+- [x] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
 - [x] Authentication and security foundations are designed, implemented and tested before expanding model orchestration: single-user optional bearer token (`ZENAGENTIC_AUTH_TOKEN`), loopback-only Host/bind guards, Origin/Sec-Fetch-Site checks, request limits, secret handling, symlink-safe workspace/static containment (`test/security.test.ts`). Multi-user accounts/roles are not required for the local-first single-user model.
 
 ## 4. Optional writer–checker verification — PLANNED (policy foundation exists)
