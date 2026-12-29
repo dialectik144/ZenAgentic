@@ -1,25 +1,16 @@
-const messagesEl = document.getElementById("messages");
-const emptyEl = document.getElementById("empty");
-const providerEl = document.getElementById("provider");
-const statusBadgeEl = document.getElementById("statusBadge");
-const testBtnEl = document.getElementById("testBtn");
-const inferBtnEl = document.getElementById("inferBtn");
-const formEl = document.getElementById("composer");
-const inputEl = document.getElementById("input");
-const sendEl = document.getElementById("send");
-const newChatEl = document.getElementById("newChat");
-const deleteChatEl = document.getElementById("deleteChat");
-const conversationEl = document.getElementById("conversation");
-const connTitleEl = document.getElementById("connTitle");
-const connDescriptionEl = document.getElementById("connDescription");
-const connUrlEl = document.getElementById("connUrl");
-const connModelEl = document.getElementById("connModel");
-const connKeyEl = document.getElementById("connKey");
-const connMessageEl = document.getElementById("connMessage");
-const checkConnectedEl = document.getElementById("checkConnected");
-const checkAuthEl = document.getElementById("checkAuth");
-const checkModelEl = document.getElementById("checkModel");
-const checkInferenceEl = document.getElementById("checkInference");
+// ZenAgentic Mission Control — lightweight browser app (no framework, no build step).
+
+const viewRoot = document.getElementById("viewRoot");
+const viewTitle = document.getElementById("viewTitle");
+const viewSubtitle = document.getElementById("viewSubtitle");
+const sidebar = document.getElementById("sidebar");
+const overlay = document.getElementById("overlay");
+const menuBtn = document.getElementById("menuBtn");
+const globalProviderBadge = document.getElementById("globalProviderBadge");
+const sidebarProvider = document.getElementById("sidebarProvider");
+const sidebarStatusDot = document.getElementById("sidebarStatusDot");
+const inboxBadge = document.getElementById("inboxBadge");
+const toastRoot = document.getElementById("toastRoot");
 
 const STATUS_LABELS = {
   connected: "Connected",
@@ -31,396 +22,2114 @@ const STATUS_LABELS = {
   checking: "Checking…",
 };
 
-/** Conversation history sent to the backend (role/content only). */
-const history = [];
-let providers = [];
-let activeConversationId = null;
-let busy = false;
-let testing = false;
-let checkToken = 0;
+const VIEW_META = {
+  dashboard: { title: "Dashboard", subtitle: "Mission Control overview" },
+  chat: { title: "Chat", subtitle: "Talk to your configured model provider" },
+  projects: { title: "Projects", subtitle: "Projects, tasks and task history" },
+  agents: { title: "Agents", subtitle: "Role definitions for future orchestration" },
+  memory: { title: "Memory", subtitle: "Saved notes and project knowledge" },
+  inbox: { title: "Inbox", subtitle: "Task events, errors, approvals and system notices" },
+  settings: { title: "Settings", subtitle: "Providers, storage, backup and usage" },
+};
 
-function setBusy(value) {
-  busy = value;
-  sendEl.disabled = value;
-  inputEl.disabled = value;
-  providerEl.disabled = value;
-  newChatEl.disabled = value;
-  testBtnEl.disabled = value || testing;
-  inferBtnEl.disabled = value || testing;
-  deleteChatEl.disabled = value || activeConversationId === null;
+const TRANSITION_ACTIONS = {
+  PENDING: [
+    { to: "ACTIVE", label: "Start", cls: "primary" },
+    { to: "FAILED", label: "Mark failed", cls: "danger" },
+  ],
+  ACTIVE: [
+    { to: "REVIEW", label: "Submit for review", cls: "primary" },
+    { to: "PENDING", label: "Back to pending", cls: "" },
+    { to: "FAILED", label: "Mark failed", cls: "danger" },
+  ],
+  REVIEW: [
+    { to: "COMPLETED", label: "Approve & complete", cls: "primary" },
+    { to: "ACTIVE", label: "Back to active", cls: "" },
+    { to: "FAILED", label: "Mark failed", cls: "danger" },
+  ],
+  COMPLETED: [{ to: "ACTIVE", label: "Reopen", cls: "" }],
+  FAILED: [
+    { to: "ACTIVE", label: "Retry", cls: "primary" },
+    { to: "PENDING", label: "Back to pending", cls: "" },
+  ],
+};
+
+const AGENT_ROLES = ["planner", "builder", "researcher", "reviewer"];
+const TASK_STATUSES = ["PENDING", "ACTIVE", "REVIEW", "COMPLETED", "FAILED"];
+const INBOX_LABELS = {
+  task_completed: "Task completed",
+  task_failed: "Task failed",
+  error: "Error",
+  approval: "Approval",
+  system: "System",
+};
+
+const state = {
+  view: "dashboard",
+  providers: [],
+  defaultProvider: null,
+  selectedProviderId: loadSetting("zenagentic.providerId", null),
+  category: loadSetting("zenagentic.category", "local"),
+  providerStatuses: {},
+  dashboard: null,
+  projects: [],
+  agents: [],
+  tasks: [],
+  memories: [],
+  inbox: { notifications: [], unreadCount: 0 },
+  usage: null,
+  errors: null,
+  health: null,
+  taskDetails: {},
+  editing: { projectId: null, agentId: null, memoryId: null },
+  taskFilters: { projectId: "", status: "" },
+  memoryFilters: { q: "", tag: "" },
+  renderToken: 0,
+  chat: {
+    initialized: false,
+    conversations: [],
+    activeConversationId: null,
+    history: [],
+    messages: [],
+    busy: false,
+    testing: false,
+    checkToken: 0,
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[c]);
+}
+
+function loadSetting(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw === null ? fallback : raw;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveSetting(key, value) {
+  try {
+    if (value === null || value === undefined) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, String(value));
+  } catch {
+    /* storage unavailable: ignore */
+  }
+}
+
+async function api(path, options = {}) {
+  const init = { method: options.method || "GET", headers: {} };
+  if (options.body !== undefined) {
+    init.headers["content-type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  const res = await fetch(path, init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function toast(message, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  toastRoot.appendChild(el);
+  window.setTimeout(() => el.remove(), 3800);
+}
+
+function formatDate(iso) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso);
+  return date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatTokens(n) {
+  return Number(n || 0).toLocaleString();
+}
+
+function formatCost(usage) {
+  if (!usage || usage.requests === 0) return "No usage yet";
+  if (usage.estimatedCostUsd === null || usage.estimatedCostUsd === undefined) {
+    return "Pricing not configured";
+  }
+  return `$${usage.estimatedCostUsd.toFixed(4)}`;
+}
+
+function readTags(value) {
+  return String(value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function closeSidebar() {
+  sidebar.classList.remove("open");
+  overlay.hidden = true;
+}
+
+function openSidebar() {
+  sidebar.classList.add("open");
+  overlay.hidden = false;
+}
+
+// ---------------------------------------------------------------------------
+// Provider selection + live status
+// ---------------------------------------------------------------------------
+
+function getProvider(id) {
+  return state.providers.find((p) => p.id === id) || null;
 }
 
 function selectedProvider() {
-  return providers.find((p) => p.id === providerEl.value) ?? null;
+  return getProvider(state.selectedProviderId) || state.providers[0] || null;
 }
 
-function setCheck(el, label, state, text) {
-  el.className = state || "";
-  el.textContent = `${label}: ${text}`;
+function providerCategory(provider) {
+  if (!provider) return "local";
+  return provider.category || (provider.requiresApiKey ? "cloud" : "local");
 }
 
-function renderChecks(status, provider) {
-  if (!status) {
-    setCheck(checkConnectedEl, "Network", "", "not checked");
-    setCheck(checkAuthEl, "Credentials", "", "not checked");
-    setCheck(checkModelEl, "Model available", "", "not checked");
-    setCheck(checkInferenceEl, "Inference", "", "not tested");
-    return;
+function statusLabel(status) {
+  return STATUS_LABELS[status] || "Not checked";
+}
+
+function statusDotClass(status) {
+  if (!status) return "muted";
+  if (status === "connected" || status === "authenticated" || status === "inference-ready") return "ok";
+  if (status === "disconnected") return "warn";
+  if (status === "error") return "danger";
+  if (status === "checking") return "checking";
+  return "muted";
+}
+
+function applyProviders(providers, defaultProvider) {
+  state.providers = providers || [];
+  state.defaultProvider = defaultProvider || null;
+  if (!getProvider(state.selectedProviderId)) {
+    const fallback = getProvider(state.defaultProvider) || state.providers[0] || null;
+    state.selectedProviderId = fallback ? fallback.id : null;
+    saveSetting("zenagentic.providerId", state.selectedProviderId);
   }
-  setCheck(
-    checkConnectedEl,
-    "Network",
-    status.connected ? "yes" : status.status === "disconnected" ? "no" : "",
-    status.connected ? "reachable" : status.status === "disconnected" ? "not reachable" : "not checked",
-  );
-  if (status.status === "unconfigured") {
-    setCheck(checkAuthEl, "Credentials", "", "not configured");
-  } else if (!status.connected) {
-    setCheck(checkAuthEl, "Credentials", "", "not checked");
-  } else if (status.authenticated) {
-    setCheck(
-      checkAuthEl,
-      "Credentials",
-      "yes",
-      provider && !provider.requiresApiKey ? "accepted (not required)" : "accepted",
-    );
-  } else {
-    setCheck(checkAuthEl, "Credentials", "no", "rejected");
+  const selected = selectedProvider();
+  if (selected) {
+    state.category = providerCategory(selected);
+    saveSetting("zenagentic.category", state.category);
   }
-  const modelName = provider ? provider.model : "configured model";
-  if (status.modelAvailable === true) {
-    setCheck(checkModelEl, "Model available", "yes", `"${modelName}" found`);
-  } else if (status.modelAvailable === false) {
-    setCheck(checkModelEl, "Model available", "no", `"${modelName}" not found`);
-  } else {
-    setCheck(checkModelEl, "Model available", "", "not checked");
-  }
-  if (status.inferenceReady) {
-    setCheck(checkInferenceEl, "Inference", "yes", "verified");
-  } else if ((status.message || "").startsWith("Inference test failed")) {
-    setCheck(checkInferenceEl, "Inference", "no", "failed");
-  } else {
-    setCheck(checkInferenceEl, "Inference", "", "not tested");
-  }
-}
-
-function renderStatus(status, message) {
-  const label = STATUS_LABELS[status] ?? status;
-  statusBadgeEl.textContent = label;
-  statusBadgeEl.className = `status ${status}`;
-  connMessageEl.textContent = message || "";
-  connMessageEl.className = `conn-message ${status}`;
-}
-
-function renderProviderInfo(provider) {
-  if (!provider) return;
-  connTitleEl.textContent = provider.label;
-  connDescriptionEl.textContent = provider.description || "";
-  connUrlEl.textContent = provider.baseUrl;
-  connModelEl.textContent = provider.model;
-  if (!provider.requiresApiKey) {
-    connKeyEl.textContent = "Not needed for this local provider";
-  } else if (provider.hasApiKey) {
-    connKeyEl.textContent = `API key provided (${provider.apiKeyEnv})`;
-  } else {
-    connKeyEl.textContent = `Missing — add ${provider.apiKeyEnv} to .env`;
-  }
-}
-
-async function runProviderCheck(providerId, action) {
-  const provider = providers.find((p) => p.id === providerId);
-  if (!provider) return;
-  const token = ++checkToken;
-  testing = true;
-  testBtnEl.disabled = true;
-  inferBtnEl.disabled = true;
-  statusBadgeEl.textContent = STATUS_LABELS.checking;
-  statusBadgeEl.className = "status checking";
-  connMessageEl.textContent = action === "infer" ? "Sending a tiny test prompt…" : "Testing connection…";
-  connMessageEl.className = "conn-message checking";
-  try {
-    const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}/${action}`, {
-      method: "POST",
-    });
-    const data = await res.json().catch(() => ({}));
-    if (token !== checkToken) return; // A newer check superseded this one.
-    if (!res.ok) {
-      renderStatus("error", data.error || `Could not test provider (HTTP ${res.status})`);
-      renderChecks(null, provider);
-      return;
-    }
-    renderStatus(data.status, data.message);
-    renderChecks(data, provider);
-  } catch (err) {
-    if (token !== checkToken) return;
-    renderStatus("error", `Could not reach the ZenAgentic server: ${err.message}`);
-    renderChecks(null, provider);
-  } finally {
-    if (token === checkToken) {
-      testing = false;
-      testBtnEl.disabled = busy;
-      inferBtnEl.disabled = busy;
-    }
-  }
-}
-
-function addMessage(role, content, meta) {
-  if (emptyEl) emptyEl.style.display = "none";
-  const el = document.createElement("div");
-  el.className = `msg ${role}`;
-  if (meta) {
-    const metaEl = document.createElement("span");
-    metaEl.className = "meta";
-    metaEl.textContent = meta;
-    el.appendChild(metaEl);
-  }
-  const body = document.createElement("span");
-  body.textContent = content;
-  el.appendChild(body);
-  messagesEl.appendChild(el);
-  messagesEl.scrollTop = messagesEl.scrollHeight;
-  return el;
-}
-
-function clearMessageArea() {
-  messagesEl.querySelectorAll(".msg").forEach((el) => el.remove());
-  if (emptyEl) emptyEl.style.display = "";
-}
-
-function renderConversationSelect(conversations, selectedId) {
-  conversationEl.innerHTML = "";
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = "New conversation (not saved yet)";
-  conversationEl.appendChild(placeholder);
-  for (const c of conversations) {
-    const opt = document.createElement("option");
-    opt.value = c.id;
-    opt.textContent = c.messageCount > 0 ? c.title : `${c.title} (empty)`;
-    if (c.id === selectedId) opt.selected = true;
-    conversationEl.appendChild(opt);
-  }
-  if (!selectedId) conversationEl.value = "";
-  deleteChatEl.disabled = busy || selectedId === null;
-}
-
-async function refreshConversations(selectedId = activeConversationId) {
-  const res = await fetch("/api/conversations");
-  if (!res.ok) throw new Error(`Could not load conversations (HTTP ${res.status})`);
-  const data = await res.json();
-  renderConversationSelect(data.conversations || [], selectedId);
-  return data.conversations || [];
-}
-
-async function loadConversation(id) {
-  const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  activeConversationId = data.id;
-  history.length = 0;
-  clearMessageArea();
-  for (const m of data.messages || []) {
-    if (m.role === "system") continue;
-    history.push({ role: m.role, content: m.content });
-    const meta =
-      m.role === "assistant" && m.provider && m.model ? `${m.provider} · ${m.model}` : undefined;
-    addMessage(m.role, m.content, meta);
-  }
-  if (conversationEl.querySelector(`option[value="${CSS.escape(id)}"]`)) {
-    conversationEl.value = id;
-  }
-  deleteChatEl.disabled = busy;
-}
-
-function startNewChat() {
-  activeConversationId = null;
-  history.length = 0;
-  clearMessageArea();
-  conversationEl.value = "";
-  deleteChatEl.disabled = true;
-  inputEl.focus();
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
 }
 
 async function loadProviders() {
-  try {
-    const res = await fetch("/api/providers");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    providers = data.providers || [];
-    providerEl.innerHTML = "";
-    for (const p of providers) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = `${p.label} — ${p.model}`;
-      if (p.id === data.defaultProvider) opt.selected = true;
-      providerEl.appendChild(opt);
-    }
-    if (!selectedProvider() && providers.length > 0) {
-      providerEl.value = providers[0].id;
-    }
-    const selected = selectedProvider();
-    renderProviderInfo(selected);
-    renderChecks(null, selected);
-    if (selected) void runProviderCheck(selected.id, "test");
-  } catch (err) {
-    renderStatus("error", `Could not load providers: ${err.message}`);
-  }
+  if (state.providers.length > 0) return;
+  const data = await api("/api/providers");
+  applyProviders(data.providers, data.defaultProvider);
 }
 
-async function loadInitialConversations() {
-  try {
-    const conversations = await refreshConversations(null);
-    if (conversations.length > 0) {
-      await loadConversation(conversations[0].id);
-    }
-  } catch (err) {
-    addMessage("error", `Could not load saved conversations: ${err.message}`);
-  }
+function setSelectedProvider(id) {
+  const provider = getProvider(id);
+  if (!provider) return;
+  state.selectedProviderId = id;
+  state.category = providerCategory(provider);
+  saveSetting("zenagentic.providerId", id);
+  saveSetting("zenagentic.category", state.category);
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
 }
 
-async function sendMessage() {
-  const text = inputEl.value.trim();
-  if (!text || busy) return;
-  inputEl.value = "";
-  addMessage("user", text);
-  history.push({ role: "user", content: text });
-  setBusy(true);
-
-  let createdConversation = false;
-  try {
-    if (!activeConversationId) {
-      const createRes = await fetch("/api/conversations", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title: text.slice(0, 60) }),
-      });
-      const created = await createRes.json().catch(() => ({}));
-      if (!createRes.ok) throw new Error(created.error || `HTTP ${createRes.status}`);
-      activeConversationId = created.id;
-      createdConversation = true;
-      await refreshConversations(activeConversationId);
-    }
-
-    const pending = addMessage("assistant", "…", "thinking");
-    const body = pending.querySelector("span:last-child");
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          provider: providerEl.value,
-          messages: history,
-          conversationId: activeConversationId,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      body.textContent = data.reply;
-      pending.querySelector(".meta").textContent = `${data.provider} · ${data.model}`;
-      history.push({ role: "assistant", content: data.reply });
-      renderStatus("inference-ready", "Inference ready. The last message was answered successfully.");
-      const provider = selectedProvider();
-      if (provider) {
-        renderChecks(
-          {
-            connected: true,
-            authenticated: true,
-            modelAvailable: true,
-            inferenceReady: true,
-            status: "inference-ready",
-            message: "",
-          },
-          provider,
-        );
-      }
-      await refreshConversations(activeConversationId);
-    } catch (err) {
-      pending.remove();
-      addMessage("error", `Error: ${err.message}`);
-      // Keep local history consistent: drop the failed user turn.
-      history.pop();
-      if (createdConversation && activeConversationId) {
-        // Remove the empty conversation created for this failed attempt.
-        await fetch(`/api/conversations/${encodeURIComponent(activeConversationId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
-        activeConversationId = null;
-        await refreshConversations(null).catch(() => {});
-      }
-      void runProviderCheck(providerEl.value, "test");
-    }
-  } catch (err) {
-    addMessage("error", `Error: ${err.message}`);
-    history.pop();
-  } finally {
-    setBusy(false);
-    inputEl.focus();
-  }
-}
-
-providerEl.addEventListener("change", () => {
+function updateGlobalProviderBadge() {
   const provider = selectedProvider();
-  renderProviderInfo(provider);
-  renderChecks(null, provider);
-  if (provider) void runProviderCheck(provider.id, "test");
-});
-
-testBtnEl.addEventListener("click", () => {
-  void runProviderCheck(providerEl.value, "test");
-});
-
-inferBtnEl.addEventListener("click", () => {
-  void runProviderCheck(providerEl.value, "infer");
-});
-
-conversationEl.addEventListener("change", () => {
-  const id = conversationEl.value;
-  if (!id) {
-    startNewChat();
+  if (!provider) {
+    globalProviderBadge.textContent = "No provider configured";
     return;
   }
-  void loadConversation(id).catch((err) => addMessage("error", `Error: ${err.message}`));
-});
+  const status = state.providerStatuses[provider.id];
+  const label = status ? statusLabel(status.status) : "Not checked";
+  globalProviderBadge.innerHTML = `<span class="dot ${statusDotClass(status?.status)}"></span>${esc(provider.label)} · ${esc(label)}`;
+}
 
-newChatEl.addEventListener("click", () => {
-  if (busy) return;
-  startNewChat();
-});
-
-deleteChatEl.addEventListener("click", () => {
-  const id = activeConversationId;
-  if (busy || !id) return;
-  if (!window.confirm("Delete this saved conversation?")) return;
-  void (async () => {
-    try {
-      const res = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      startNewChat();
-      const conversations = await refreshConversations(null);
-      if (conversations.length > 0) await loadConversation(conversations[0].id);
-    } catch (err) {
-      addMessage("error", `Could not delete conversation: ${err.message}`);
-    }
-  })();
-});
-
-formEl.addEventListener("submit", (e) => {
-  e.preventDefault();
-  void sendMessage();
-});
-
-inputEl.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-    void sendMessage();
+function updateSidebarStatus() {
+  const provider = selectedProvider();
+  if (!provider) {
+    sidebarProvider.textContent = "No provider";
+    sidebarStatusDot.className = "dot muted";
+    return;
   }
-});
+  const status = state.providerStatuses[provider.id];
+  sidebarProvider.textContent = `${provider.label} · ${status ? statusLabel(status.status) : "Not checked"}`;
+  sidebarStatusDot.className = `dot ${statusDotClass(status?.status)}`;
+}
 
-void loadProviders();
-void loadInitialConversations();
-inputEl.focus();
+function setInboxBadge(count) {
+  const n = Number(count || 0);
+  inboxBadge.textContent = String(n);
+  inboxBadge.hidden = n <= 0;
+}
+
+async function refreshInboxBadge() {
+  try {
+    const data = await api("/api/inbox");
+    state.inbox = data;
+    setInboxBadge(data.unreadCount);
+  } catch {
+    /* non-fatal */
+  }
+}
+
+async function checkProvider(id) {
+  if (!getProvider(id)) return;
+  state.providerStatuses[id] = {
+    id,
+    status: "checking",
+    connected: false,
+    authenticated: false,
+    modelAvailable: null,
+    inferenceReady: false,
+    message: "Testing connection…",
+  };
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
+  try {
+    const data = await api(`/api/providers/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+    });
+    state.providerStatuses[id] = data;
+  } catch (err) {
+    state.providerStatuses[id] = {
+      id,
+      status: "error",
+      connected: false,
+      authenticated: false,
+      modelAvailable: null,
+      inferenceReady: false,
+      message: `Could not reach the ZenAgentic server: ${err.message}`,
+    };
+  }
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
+}
+
+async function checkAllProviders() {
+  for (const p of state.providers) {
+    state.providerStatuses[p.id] = {
+      id: p.id,
+      status: "checking",
+      connected: false,
+      authenticated: false,
+      modelAvailable: null,
+      inferenceReady: false,
+      message: "Testing connection…",
+    };
+  }
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
+  try {
+    const data = await api("/api/providers/status", { method: "POST" });
+    for (const status of data.statuses || []) {
+      state.providerStatuses[status.id] = status;
+    }
+  } catch (err) {
+    for (const p of state.providers) {
+      state.providerStatuses[p.id] = {
+        id: p.id,
+        status: "error",
+        connected: false,
+        authenticated: false,
+        modelAvailable: null,
+        inferenceReady: false,
+        message: `Could not reach the ZenAgentic server: ${err.message}`,
+      };
+    }
+  }
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Shared HTML fragments
+// ---------------------------------------------------------------------------
+
+function checksHtml(status, provider) {
+  if (!status) {
+    return `
+      <li>Network: not checked</li>
+      <li>Credentials: not checked</li>
+      <li>Model available: not checked</li>
+      <li>Inference: not tested</li>`;
+  }
+  const conn =
+    status.connected
+      ? `<li class="yes">Network: reachable</li>`
+      : status.status === "disconnected"
+        ? `<li class="no">Network: not reachable</li>`
+        : `<li>Network: not checked</li>`;
+  let auth;
+  if (status.status === "unconfigured") auth = `<li>Credentials: not configured</li>`;
+  else if (!status.connected) auth = `<li>Credentials: not checked</li>`;
+  else if (status.authenticated)
+    auth = `<li class="yes">Credentials: accepted${provider && !provider.requiresApiKey ? " (not required)" : ""}</li>`;
+  else auth = `<li class="no">Credentials: rejected</li>`;
+  const modelName = provider ? provider.model : "configured model";
+  const model =
+    status.modelAvailable === true
+      ? `<li class="yes">Model available: ${esc(modelName)} found</li>`
+      : status.modelAvailable === false
+        ? `<li class="no">Model available: ${esc(modelName)} not found</li>`
+        : `<li>Model available: not checked</li>`;
+  let inference;
+  if (status.inferenceReady) inference = `<li class="yes">Inference: verified</li>`;
+  else if ((status.message || "").startsWith("Inference test failed"))
+    inference = `<li class="no">Inference: failed</li>`;
+  else inference = `<li>Inference: not tested</li>`;
+  return conn + auth + model + inference;
+}
+
+function providerPanelHtml() {
+  if (state.providers.length === 0) {
+    return `<div class="empty-state"><strong>No providers configured</strong>Check .env and restart ZenAgentic.</div>`;
+  }
+  const category = state.category;
+  const list = state.providers.filter((p) => providerCategory(p) === category);
+  const selected = selectedProvider();
+  const current = selected && providerCategory(selected) === category ? selected : list[0] || null;
+  const currentStatus = current ? state.providerStatuses[current.id] : null;
+  const options = list
+    .map((p) => {
+      const st = state.providerStatuses[p.id];
+      const isSelected = current && p.id === current.id;
+      return `
+        <button type="button" class="provider-option ${isSelected ? "selected" : ""}" data-provider="${esc(p.id)}">
+          <span class="provider-name">
+            <span class="dot ${statusDotClass(st?.status)}"></span>
+            ${esc(p.label)}
+          </span>
+          <span class="provider-model">Model: ${esc(p.model)}</span>
+          <span class="provider-url">${esc(p.baseUrl)}</span>
+          <span class="provider-model">${p.requiresApiKey ? (p.hasApiKey ? "API key provided" : `API key missing (${esc(p.apiKeyEnv)})`) : "No API key needed"} · ${esc(st ? statusLabel(st.status) : "Not checked")}</span>
+        </button>`;
+    })
+    .join("");
+  const detail = currentStatus
+    ? `<p class="provider-detail ${esc(currentStatus.status)}">${esc(currentStatus.message || statusLabel(currentStatus.status))}</p>`
+    : `<p class="provider-detail">Status not checked yet.</p>`;
+  return `
+    <div class="provider-switch">
+      <div class="row spread">
+        <div class="segmented" role="group" aria-label="Model source">
+          <button type="button" class="${category === "local" ? "active" : ""}" data-category="local">Local</button>
+          <button type="button" class="${category === "cloud" ? "active" : ""}" data-category="cloud">Cloud</button>
+        </div>
+        <button id="recheckAllBtn" type="button" class="btn sm">Recheck all</button>
+      </div>
+      <p class="hint">${
+        category === "local"
+          ? "Local models run on your own machine or local network through an OpenAI-compatible server (no API cost)."
+          : "Cloud providers run on a hosted API and require an API key in .env. Selecting one never implies it is reachable."
+      }</p>
+      <div class="provider-list">${options || `<div class="empty-state">No providers in this category.</div>`}</div>
+      ${detail}
+      <p class="hint">Connection checks verify reachability, credentials and that the configured model is listed. No tokens are spent by this check.</p>
+    </div>`;
+}
+
+function bindProviderPanelEvents() {
+  const panel = document.getElementById("providerPanel");
+  if (!panel) return;
+  panel.querySelectorAll("[data-category]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectCategory(btn.getAttribute("data-category"));
+    });
+  });
+  panel.querySelectorAll("[data-provider]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setSelectedProvider(btn.getAttribute("data-provider"));
+      if (state.view === "dashboard") renderDashboard();
+      else if (state.view === "chat") updateChatConnectionDom();
+    });
+  });
+  const recheck = document.getElementById("recheckAllBtn");
+  if (recheck) {
+    recheck.addEventListener("click", async () => {
+      recheck.disabled = true;
+      await checkAllProviders();
+      if (state.view === "dashboard") renderDashboard();
+    });
+  }
+}
+
+function selectCategory(category) {
+  state.category = category;
+  saveSetting("zenagentic.category", category);
+  const list = state.providers.filter((p) => providerCategory(p) === category);
+  const current = selectedProvider();
+  if (!current || providerCategory(current) !== category) {
+    const preferred = list.find((p) => p.hasApiKey) || list[0];
+    if (preferred) setSelectedProvider(preferred.id);
+  }
+  if (state.view === "dashboard") renderDashboard();
+  else if (state.view === "chat") {
+    const sel = document.getElementById("provider");
+    if (sel) sel.value = state.selectedProviderId;
+    updateChatConnectionDom();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+function updateNav() {
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    const active = btn.getAttribute("data-view") === state.view;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+  const meta = VIEW_META[state.view] || VIEW_META.dashboard;
+  viewTitle.textContent = meta.title;
+  viewSubtitle.textContent = meta.subtitle;
+}
+
+function showLoading(label = "Loading…") {
+  viewRoot.innerHTML = `<div class="card"><p class="muted">${esc(label)}</p></div>`;
+}
+
+async function navigate(view) {
+  if (!VIEW_META[view]) view = "dashboard";
+  state.view = view;
+  closeSidebar();
+  updateNav();
+  const token = ++state.renderToken;
+  showLoading();
+  try {
+    await loadViewData(view);
+    if (token !== state.renderToken) return;
+    renderView(view);
+  } catch (err) {
+    if (token !== state.renderToken) return;
+    viewRoot.innerHTML = `<div class="card"><div class="notice">Could not load ${esc(view)}: ${esc(err.message)}</div></div>`;
+  }
+}
+
+async function reloadCurrentView() {
+  const view = state.view;
+  await loadViewData(view);
+  if (state.view === view) renderView(view);
+}
+
+async function loadViewData(view) {
+  if (view === "dashboard") {
+    const dash = await api("/api/dashboard");
+    state.dashboard = dash;
+    applyProviders(dash.providers, dash.defaultProvider);
+    await checkAllProviders();
+    setInboxBadge(dash.counts.unreadInbox);
+  } else if (view === "chat") {
+    await loadProviders();
+    const data = await api("/api/conversations");
+    state.chat.conversations = data.conversations || [];
+    if (!state.chat.initialized) {
+      state.chat.initialized = true;
+      if (state.chat.conversations.length > 0) {
+        await fetchConversation(state.chat.conversations[0].id);
+      }
+    }
+  } else if (view === "projects") {
+    await loadProviders();
+    const [p, t, a] = await Promise.all([
+      api("/api/projects"),
+      api("/api/tasks"),
+      api("/api/agents"),
+    ]);
+    state.projects = p.projects || [];
+    state.tasks = t.tasks || [];
+    state.agents = a.agents || [];
+  } else if (view === "agents") {
+    await loadProviders();
+    const data = await api("/api/agents");
+    state.agents = data.agents || [];
+  } else if (view === "memory") {
+    await loadProviders();
+    const p = await api("/api/projects");
+    state.projects = p.projects || [];
+    const params = new URLSearchParams();
+    if (state.memoryFilters.q) params.set("q", state.memoryFilters.q);
+    if (state.memoryFilters.tag) params.set("tag", state.memoryFilters.tag);
+    const data = await api(`/api/memories${params.toString() ? `?${params}` : ""}`);
+    state.memories = data.memories || [];
+  } else if (view === "inbox") {
+    const data = await api("/api/inbox");
+    state.inbox = data;
+    setInboxBadge(data.unreadCount);
+  } else if (view === "settings") {
+    await loadProviders();
+    const [usage, health, errors] = await Promise.all([
+      api("/api/usage"),
+      api("/api/health"),
+      api("/api/errors"),
+    ]);
+    state.usage = usage;
+    state.health = health;
+    state.errors = errors;
+  }
+}
+
+function renderView(view) {
+  if (view === "dashboard") renderDashboard();
+  else if (view === "chat") renderChat();
+  else if (view === "projects") renderProjects();
+  else if (view === "agents") renderAgents();
+  else if (view === "memory") renderMemory();
+  else if (view === "inbox") renderInbox();
+  else if (view === "settings") renderSettings();
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------
+
+function renderDashboard() {
+  const dash = state.dashboard;
+  if (!dash) {
+    viewRoot.innerHTML = `<div class="card"><p class="muted">No dashboard data.</p></div>`;
+    return;
+  }
+  const c = dash.counts;
+  const usage = dash.usage || {
+    requests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: null,
+    byModel: [],
+    pricingModels: [],
+  };
+  const recentConversations = dash.recentConversations || [];
+  const recentTasks = dash.recentTasks || [];
+  const projects = dash.projects || [];
+  const recentErrors = dash.recentErrors || [];
+
+  viewRoot.innerHTML = `
+    <div class="hero">
+      <div>
+        <h2>Mission Control</h2>
+        <p>A real, persistent workspace for your local-first AI agents.</p>
+      </div>
+    </div>
+
+    <div class="section card" id="providerCard">
+      <h3 class="card-title">Model source</h3>
+      <div id="providerPanel">${providerPanelHtml()}</div>
+    </div>
+
+    <div class="section grid stats-grid">
+      <div class="stat">
+        <div class="stat-label">Conversations</div>
+        <div class="stat-value">${formatTokens(c.conversations)}</div>
+        <div class="stat-hint">Saved chats</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Projects</div>
+        <div class="stat-value">${formatTokens(c.projects)}</div>
+        <div class="stat-hint">Active projects</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Tasks</div>
+        <div class="stat-value">${formatTokens(c.tasks)}</div>
+        <div class="stat-hint">Pending ${c.tasksByStatus.PENDING} · Active ${c.tasksByStatus.ACTIVE} · Review ${c.tasksByStatus.REVIEW} · Done ${c.tasksByStatus.COMPLETED} · Failed ${c.tasksByStatus.FAILED}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Agents</div>
+        <div class="stat-value">${formatTokens(c.agents)}</div>
+        <div class="stat-hint">Definitions only</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Memory notes</div>
+        <div class="stat-value">${formatTokens(c.memories)}</div>
+        <div class="stat-hint">Saved knowledge &amp; project notes</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Unread inbox</div>
+        <div class="stat-value">${formatTokens(c.unreadInbox)}</div>
+        <div class="stat-hint">${formatTokens(c.inbox)} total entries</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Requests</div>
+        <div class="stat-value">${formatTokens(usage.requests)}</div>
+        <div class="stat-hint">Model calls recorded</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Errors</div>
+        <div class="stat-value">${formatTokens(dash.errorCount || 0)}</div>
+        <div class="stat-hint">Recorded provider failures</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Tokens</div>
+        <div class="stat-value">${formatTokens(usage.totalTokens)}</div>
+        <div class="stat-hint">Prompt ${formatTokens(usage.promptTokens)} · Completion ${formatTokens(usage.completionTokens)}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Est. API spend</div>
+        <div class="stat-value">${esc(formatCost(usage))}</div>
+        <div class="stat-hint">${usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No MODEL_PRICING configured"}</div>
+      </div>
+    </div>
+
+    <div class="grid two-col section">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Recent conversations</h3>
+          <button type="button" class="btn sm" data-goto="chat">Open chat</button>
+        </div>
+        ${
+          recentConversations.length === 0
+            ? `<div class="empty-state"><strong>No conversations yet</strong>Open Chat and send your first message.</div>`
+            : `<div class="list">${recentConversations
+                .map(
+                  (conv) => `
+              <div class="list-item clickable" data-open-conversation="${esc(conv.id)}" role="button" tabindex="0">
+                <span class="item-title">${esc(conv.title)}</span>
+                <span class="item-meta"><span>${conv.messageCount} messages</span><span>${esc(formatDate(conv.updatedAt))}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Recent tasks</h3>
+          <button type="button" class="btn sm" data-goto="projects">Open projects</button>
+        </div>
+        ${
+          recentTasks.length === 0
+            ? `<div class="empty-state"><strong>No tasks yet</strong>Create a project and add a task in Projects.</div>`
+            : `<div class="list">${recentTasks
+                .map(
+                  (task) => `
+              <div class="list-item">
+                <span class="item-title">${esc(task.title)}</span>
+                <span class="item-meta">
+                  <span class="chip ${esc(task.status)}">${esc(task.status)}</span>
+                  ${task.projectName ? `<span>${esc(task.projectName)}</span>` : `<span>No project</span>`}
+                  ${task.agentName ? `<span>${esc(task.agentName)}</span>` : ""}
+                </span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Active projects</h3>
+          <button type="button" class="btn sm" data-goto="projects">Manage projects</button>
+        </div>
+        ${
+          projects.length === 0
+            ? `<div class="empty-state"><strong>No projects yet</strong>Create a project to group your tasks and notes.</div>`
+            : `<div class="list">${projects
+                .map(
+                  (p) => `
+              <div class="list-item">
+                <span class="item-title">${esc(p.name)}</span>
+                <span class="item-meta"><span>${esc(p.description || "No description")}</span></span>
+                <span class="item-meta"><span>${p.taskCount} task(s)</span><span>Pending ${p.taskCounts.PENDING} · Active ${p.taskCounts.ACTIVE} · Review ${p.taskCounts.REVIEW} · Done ${p.taskCounts.COMPLETED}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Recent errors</h3>
+          <button type="button" class="btn sm" data-goto="settings">View usage</button>
+        </div>
+        ${
+          recentErrors.length === 0
+            ? `<div class="empty-state"><strong>No errors recorded</strong>Failed model requests will appear here.</div>`
+            : `<div class="list">${recentErrors
+                .map(
+                  (err) => `
+              <div class="list-item">
+                <span class="item-title">${esc(err.provider || "unknown provider")} ${err.status ? `(HTTP ${err.status})` : ""}</span>
+                <span class="item-meta"><span>${esc(err.message)}</span></span>
+                <span class="item-meta"><span>${esc(formatDate(err.createdAt))}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">Usage by model</h3>
+      ${
+        usage.byModel && usage.byModel.length > 0
+          ? `<div class="list">${usage.byModel
+              .map(
+                (m) => `
+            <div class="list-item">
+              <span class="item-title">${esc(m.provider)} · ${esc(m.model)}</span>
+              <span class="item-meta">
+                <span>${formatTokens(m.requests)} request(s)</span>
+                <span>${formatTokens(m.totalTokens)} tokens</span>
+                <span>${m.estimatedCostUsd === null ? "No pricing" : `$${m.estimatedCostUsd.toFixed(4)}`}</span>
+              </span>
+            </div>`,
+              )
+              .join("")}</div>`
+          : `<div class="empty-state"><strong>No model usage recorded yet</strong>Token counts are saved when a model replies and reports them.</div>`
+      }
+    </div>
+  `;
+
+  bindProviderPanelEvents();
+  bindDashboardEvents();
+}
+
+function bindDashboardEvents() {
+  document.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => navigate(el.getAttribute("data-goto")));
+  });
+  document.querySelectorAll("[data-open-conversation]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const id = el.getAttribute("data-open-conversation");
+      try {
+        await fetchConversation(id);
+        await navigate("chat");
+      } catch (err) {
+        toast(`Could not open conversation: ${err.message}`, "error");
+      }
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        el.click();
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Chat
+// ---------------------------------------------------------------------------
+
+async function fetchConversation(id) {
+  const data = await api(`/api/conversations/${encodeURIComponent(id)}`);
+  state.chat.activeConversationId = data.id;
+  state.chat.history = [];
+  state.chat.messages = [];
+  for (const m of data.messages || []) {
+    if (m.role === "system") continue;
+    state.chat.history.push({ role: m.role, content: m.content });
+    const meta =
+      m.role === "assistant" && m.provider && m.model ? `${m.provider} · ${m.model}` : undefined;
+    state.chat.messages.push({ role: m.role, content: m.content, meta });
+  }
+}
+
+function startNewChat() {
+  state.chat.activeConversationId = null;
+  state.chat.history = [];
+  state.chat.messages = [];
+  const sel = document.getElementById("conversation");
+  if (sel) sel.value = "";
+  const del = document.getElementById("deleteChat");
+  if (del) del.disabled = true;
+  renderChatMessagesDom();
+  const input = document.getElementById("input");
+  if (input) input.focus();
+}
+
+function chatProviderOptionsHtml() {
+  return state.providers
+    .map(
+      (p) =>
+        `<option value="${esc(p.id)}" ${p.id === state.selectedProviderId ? "selected" : ""}>${esc(p.label)} — ${esc(p.model)}</option>`,
+    )
+    .join("");
+}
+
+function chatConversationOptionsHtml() {
+  const items = state.chat.conversations
+    .map(
+      (c) =>
+        `<option value="${esc(c.id)}" ${c.id === state.chat.activeConversationId ? "selected" : ""}>${esc(c.title)}${c.messageCount > 0 ? "" : " (empty)"}</option>`,
+    )
+    .join("");
+  return `<option value="" ${state.chat.activeConversationId ? "" : "selected"}>New conversation (not saved yet)</option>${items}`;
+}
+
+function chatMessagesHtml() {
+  if (state.chat.messages.length === 0) {
+    return `
+      <div class="empty">
+        <h1>ZenAgentic</h1>
+        <p>Local-first AI agent workshop. Choose a model provider, test the connection, then start chatting. Conversations are saved automatically on this device.</p>
+      </div>`;
+  }
+  return state.chat.messages
+    .map(
+      (m) => `
+      <div class="msg ${esc(m.role)}">
+        ${m.meta ? `<span class="meta">${esc(m.meta)}</span>` : ""}
+        <span>${esc(m.content)}</span>
+      </div>`,
+    )
+    .join("");
+}
+
+function renderChat() {
+  viewRoot.innerHTML = `
+    <div class="chat-shell">
+      <div class="card connection">
+        <div class="connection-head">
+          <div>
+            <strong id="connTitle">Provider</strong>
+            <p id="connDescription" class="hint"></p>
+          </div>
+          <div class="connection-actions">
+            <button id="testBtn" type="button" class="btn">Test Connection</button>
+            <button id="inferBtn" type="button" class="btn primary">Test Prompt</button>
+          </div>
+        </div>
+        <dl class="connection-grid">
+          <div><dt>Model server address</dt><dd id="connUrl">—</dd></div>
+          <div><dt>Model name</dt><dd id="connModel">—</dd></div>
+          <div><dt>API key</dt><dd id="connKey">—</dd></div>
+        </dl>
+        <ul class="checks" id="chatChecks"></ul>
+        <p id="connMessage" class="conn-message"></p>
+        <p class="hint">
+          The model server address is the web address of the AI backend. Local Qwen usually uses
+          <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
+          come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
+          the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
+          sends a tiny real prompt to confirm the model can answer.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="chat-toolbar">
+          <label class="field-label" for="provider">Model provider</label>
+          <select id="provider" aria-label="Model provider">${chatProviderOptionsHtml()}</select>
+          <span id="statusBadge" class="status checking">Not checked</span>
+        </div>
+      </div>
+
+      <div class="chat-toolbar">
+        <label class="field-label" for="conversation">Conversation</label>
+        <select id="conversation" aria-label="Saved conversation">${chatConversationOptionsHtml()}</select>
+        <button id="newChat" type="button" class="btn">New chat</button>
+        <button id="deleteChat" type="button" class="btn danger">Delete</button>
+      </div>
+
+      <div id="messages" class="messages" aria-live="polite">${chatMessagesHtml()}</div>
+
+      <form id="composer" class="composer">
+        <textarea id="input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for new line)" aria-label="Message"></textarea>
+        <button id="send" type="submit" class="btn primary">Send</button>
+      </form>
+    </div>`;
+
+  bindChatEvents();
+  updateChatConnectionDom();
+  const input = document.getElementById("input");
+  if (input) input.focus();
+  const provider = selectedProvider();
+  if (provider) {
+    const current = state.providerStatuses[provider.id];
+    if (!current || current.status === "checking") {
+      void runChatCheck("test");
+    }
+  }
+}
+
+function updateChatConnectionDom() {
+  const provider = selectedProvider();
+  if (!provider) return;
+  const titleEl = document.getElementById("connTitle");
+  if (!titleEl) return;
+  titleEl.textContent = provider.label;
+  document.getElementById("connDescription").textContent = provider.description || "";
+  document.getElementById("connUrl").textContent = provider.baseUrl;
+  document.getElementById("connModel").textContent = provider.model;
+  const keyEl = document.getElementById("connKey");
+  if (!provider.requiresApiKey) keyEl.textContent = "Not needed for this local provider";
+  else if (provider.hasApiKey) keyEl.textContent = `API key provided (${provider.apiKeyEnv})`;
+  else keyEl.textContent = `Missing — add ${provider.apiKeyEnv} to .env`;
+
+  const status = state.providerStatuses[provider.id];
+  const badge = document.getElementById("statusBadge");
+  badge.textContent = status ? statusLabel(status.status) : "Not checked";
+  badge.className = `status ${status ? status.status : "checking"}`;
+  document.getElementById("chatChecks").innerHTML = checksHtml(status, provider);
+  const msg = document.getElementById("connMessage");
+  msg.textContent = status ? status.message || "" : "";
+  msg.className = `conn-message ${status ? status.status : ""}`;
+
+  const providerSelect = document.getElementById("provider");
+  if (providerSelect) providerSelect.value = provider.id;
+  const testBtn = document.getElementById("testBtn");
+  const inferBtn = document.getElementById("inferBtn");
+  if (testBtn) testBtn.disabled = state.chat.testing || state.chat.busy;
+  if (inferBtn) inferBtn.disabled = state.chat.testing || state.chat.busy;
+  updateGlobalProviderBadge();
+  updateSidebarStatus();
+}
+
+function renderChatMessagesDom() {
+  const el = document.getElementById("messages");
+  if (!el) return;
+  el.innerHTML = chatMessagesHtml();
+  el.scrollTop = el.scrollHeight;
+}
+
+function setChatBusy(value) {
+  state.chat.busy = value;
+  const ids = ["send", "input", "provider", "newChat", "deleteChat", "testBtn", "inferBtn"];
+  for (const id of ids) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = value || (id === "deleteChat" && !state.chat.activeConversationId) || ((id === "testBtn" || id === "inferBtn") && state.chat.testing);
+  }
+}
+
+async function runChatCheck(action) {
+  const provider = selectedProvider();
+  if (!provider) return;
+  const token = ++state.chat.checkToken;
+  state.chat.testing = true;
+  state.providerStatuses[provider.id] = {
+    id: provider.id,
+    status: "checking",
+    connected: false,
+    authenticated: false,
+    modelAvailable: null,
+    inferenceReady: false,
+    message: action === "infer" ? "Sending a tiny test prompt…" : "Testing connection…",
+  };
+  updateChatConnectionDom();
+  try {
+    const data = await api(`/api/providers/${encodeURIComponent(provider.id)}/${action}`, {
+      method: "POST",
+    });
+    if (token !== state.chat.checkToken) return;
+    state.providerStatuses[provider.id] = data;
+    if (action === "infer" && (data.status === "error" || data.status === "disconnected")) {
+      await refreshInboxBadge();
+    }
+  } catch (err) {
+    if (token !== state.chat.checkToken) return;
+    state.providerStatuses[provider.id] = {
+      id: provider.id,
+      status: "error",
+      connected: false,
+      authenticated: false,
+      modelAvailable: null,
+      inferenceReady: false,
+      message: `Could not reach the ZenAgentic server: ${err.message}`,
+    };
+  } finally {
+    if (token === state.chat.checkToken) {
+      state.chat.testing = false;
+      updateChatConnectionDom();
+    }
+  }
+}
+
+async function refreshChatConversations() {
+  const data = await api("/api/conversations");
+  state.chat.conversations = data.conversations || [];
+  const sel = document.getElementById("conversation");
+  if (sel) sel.innerHTML = chatConversationOptionsHtml();
+}
+
+async function sendChatMessage() {
+  if (state.chat.busy) return;
+  const inputEl = document.getElementById("input");
+  const text = inputEl.value.trim();
+  if (!text) return;
+  const provider = selectedProvider();
+  if (!provider) {
+    toast("No model provider configured.", "error");
+    return;
+  }
+  inputEl.value = "";
+  state.chat.history.push({ role: "user", content: text });
+  state.chat.messages.push({ role: "user", content: text });
+  state.chat.messages.push({ role: "assistant", content: "…", meta: "thinking" });
+  renderChatMessagesDom();
+  setChatBusy(true);
+
+  let createdConversation = false;
+  let failed = false;
+  try {
+    if (!state.chat.activeConversationId) {
+      const created = await api("/api/conversations", {
+        method: "POST",
+        body: { title: text.slice(0, 60) },
+      });
+      state.chat.activeConversationId = created.id;
+      createdConversation = true;
+      await refreshChatConversations();
+    }
+
+    const data = await api("/api/chat", {
+      method: "POST",
+      body: {
+        provider: provider.id,
+        messages: state.chat.history,
+        conversationId: state.chat.activeConversationId,
+      },
+    });
+    state.chat.messages[state.chat.messages.length - 1] = {
+      role: "assistant",
+      content: data.reply,
+      meta: `${data.provider} · ${data.model}`,
+    };
+    state.chat.history.push({ role: "assistant", content: data.reply });
+    state.providerStatuses[provider.id] = {
+      ...(state.providerStatuses[provider.id] || {}),
+      id: provider.id,
+      status: "inference-ready",
+      connected: true,
+      authenticated: true,
+      modelAvailable: true,
+      inferenceReady: true,
+      message: "Inference ready. The last message was answered successfully.",
+    };
+    renderChatMessagesDom();
+    updateChatConnectionDom();
+    await refreshChatConversations();
+  } catch (err) {
+    failed = true;
+    state.chat.messages.pop();
+    state.chat.messages.push({ role: "error", content: `Error: ${err.message}` });
+    state.chat.history.pop();
+    if (createdConversation && state.chat.activeConversationId) {
+      await fetch(`/api/conversations/${encodeURIComponent(state.chat.activeConversationId)}`, {
+        method: "DELETE",
+      }).catch(() => {});
+      state.chat.activeConversationId = null;
+      await refreshChatConversations().catch(() => {});
+    }
+    renderChatMessagesDom();
+    await refreshInboxBadge();
+  } finally {
+    setChatBusy(false);
+    const inputNow = document.getElementById("input");
+    if (inputNow) inputNow.focus();
+  }
+  if (failed) {
+    await runChatCheck("test");
+  }
+}
+
+function bindChatEvents() {
+  const providerEl = document.getElementById("provider");
+  const conversationEl = document.getElementById("conversation");
+  const formEl = document.getElementById("composer");
+  const inputEl = document.getElementById("input");
+  const newChatEl = document.getElementById("newChat");
+  const deleteChatEl = document.getElementById("deleteChat");
+  const testBtnEl = document.getElementById("testBtn");
+  const inferBtnEl = document.getElementById("inferBtn");
+
+  providerEl.addEventListener("change", () => {
+    setSelectedProvider(providerEl.value);
+    updateChatConnectionDom();
+    void runChatCheck("test");
+  });
+
+  conversationEl.addEventListener("change", async () => {
+    const id = conversationEl.value;
+    if (!id) {
+      startNewChat();
+      return;
+    }
+    try {
+      await fetchConversation(id);
+      conversationEl.innerHTML = chatConversationOptionsHtml();
+      renderChatMessagesDom();
+      deleteChatEl.disabled = false;
+    } catch (err) {
+      toast(`Could not load conversation: ${err.message}`, "error");
+    }
+  });
+
+  newChatEl.addEventListener("click", () => {
+    if (state.chat.busy) return;
+    startNewChat();
+  });
+
+  deleteChatEl.addEventListener("click", async () => {
+    const id = state.chat.activeConversationId;
+    if (!id || state.chat.busy) return;
+    if (!window.confirm("Delete this saved conversation?")) return;
+    try {
+      await api(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
+      state.chat.activeConversationId = null;
+      state.chat.history = [];
+      state.chat.messages = [];
+      await refreshChatConversations();
+      if (state.chat.conversations.length > 0) {
+        await fetchConversation(state.chat.conversations[0].id);
+      }
+      conversationEl.innerHTML = chatConversationOptionsHtml();
+      renderChatMessagesDom();
+      deleteChatEl.disabled = !state.chat.activeConversationId;
+      toast("Conversation deleted", "ok");
+    } catch (err) {
+      toast(`Could not delete conversation: ${err.message}`, "error");
+    }
+  });
+
+  testBtnEl.addEventListener("click", () => void runChatCheck("test"));
+  inferBtnEl.addEventListener("click", () => void runChatCheck("infer"));
+
+  formEl.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void sendChatMessage();
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void sendChatMessage();
+    }
+  });
+
+  deleteChatEl.disabled = !state.chat.activeConversationId;
+}
+
+// ---------------------------------------------------------------------------
+// Projects + tasks
+// ---------------------------------------------------------------------------
+
+function projectOptionsHtml(selectedId) {
+  return (
+    `<option value="">No project</option>` +
+    state.projects
+      .map(
+        (p) =>
+          `<option value="${esc(p.id)}" ${p.id === selectedId ? "selected" : ""}>${esc(p.name)}</option>`,
+      )
+      .join("")
+  );
+}
+
+function filteredTasks() {
+  return state.tasks.filter((t) => {
+    if (state.taskFilters.projectId && t.projectId !== state.taskFilters.projectId) return false;
+    if (state.taskFilters.status && t.status !== state.taskFilters.status) return false;
+    return true;
+  });
+}
+
+function renderProjects() {
+  const editing = state.editing.projectId ? state.projects.find((p) => p.id === state.editing.projectId) : null;
+  const tasks = filteredTasks();
+  const agentOptions = [
+    `<option value="">Unassigned</option>`,
+    ...state.agents.map(
+      (a) =>
+        `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.role)})</option>`,
+    ),
+  ].join("");
+  const projectFilterOptions = [
+    `<option value="">All projects</option>`,
+    ...state.projects.map(
+      (p) =>
+        `<option value="${esc(p.id)}" ${p.id === state.taskFilters.projectId ? "selected" : ""}>${esc(p.name)}</option>`,
+    ),
+  ].join("");
+  const statusFilterOptions = [
+    `<option value="">All statuses</option>`,
+    ...TASK_STATUSES.map(
+      (s) =>
+        `<option value="${s}" ${s === state.taskFilters.status ? "selected" : ""}>${s}</option>`,
+    ),
+  ].join("");
+
+  viewRoot.innerHTML = `
+    <div class="notice info section">
+      Task lifecycle: <strong>PENDING → ACTIVE → REVIEW → COMPLETED</strong> or <strong>FAILED</strong>. Automatic delegation and agent execution are not implemented yet.
+    </div>
+
+    <div class="grid two-col">
+      <div class="card">
+        <h3 class="card-title">${editing ? "Edit project" : "New project"}</h3>
+        <form id="projectForm" class="stack">
+          <div class="field">
+            <label for="projectName">Project name</label>
+            <input id="projectName" type="text" required maxlength="120" placeholder="e.g. ZenAgentic" value="${esc(editing?.name || "")}" />
+          </div>
+          <div class="field">
+            <label for="projectDescription">Description</label>
+            <textarea id="projectDescription" rows="2" maxlength="4000" placeholder="What is this project about?">${esc(editing?.description || "")}</textarea>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn primary">${editing ? "Save changes" : "Create project"}</button>
+            ${editing ? `<button type="button" class="btn ghost" id="cancelProjectEdit">Cancel</button>` : ""}
+          </div>
+        </form>
+        <div class="stack" style="margin-top: 0.85rem">
+          ${
+            state.projects.length === 0
+              ? `<div class="empty-state"><strong>No projects yet</strong>Create your first project above.</div>`
+              : state.projects
+                  .map(
+                    (p) => `
+              <div class="item-card ${p.id === state.taskFilters.projectId ? "selected" : ""}">
+                <div class="row spread">
+                  <span class="item-title">${esc(p.name)}</span>
+                  <span class="chip">${p.taskCount} task(s)</span>
+                </div>
+                <div class="item-body">${esc(p.description || "No description")}</div>
+                <div class="item-meta small muted">Updated ${esc(formatDate(p.updatedAt))}</div>
+                <div class="item-actions">
+                  <button type="button" class="btn sm" data-edit-project="${esc(p.id)}">Rename / edit</button>
+                  <button type="button" class="btn sm" data-filter-project="${esc(p.id)}">${p.id === state.taskFilters.projectId ? "Show all tasks" : "Show tasks"}</button>
+                  <button type="button" class="btn sm danger" data-delete-project="${esc(p.id)}">Delete</button>
+                </div>
+              </div>`,
+                  )
+                  .join("")
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">New task</h3>
+        <form id="taskForm" class="stack">
+          <div class="field">
+            <label for="taskTitle">Task title</label>
+            <input id="taskTitle" type="text" required maxlength="200" placeholder="e.g. Design project schema" />
+          </div>
+          <div class="field">
+            <label for="taskDescription">Details</label>
+            <textarea id="taskDescription" rows="2" maxlength="4000" placeholder="Optional details"></textarea>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="taskProject">Project</label>
+              <select id="taskProject">${projectOptionsHtml(state.taskFilters.projectId)}</select>
+            </div>
+            <div class="field">
+              <label for="taskAgent">Assigned agent</label>
+              <select id="taskAgent">${agentOptions}</select>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn primary">Create task</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card section" style="margin-top: 1rem">
+      <div class="card-head">
+        <h3 class="card-title">Tasks (${tasks.length})</h3>
+        <div class="row">
+          <select id="taskFilterProject" aria-label="Filter tasks by project">${projectFilterOptions}</select>
+          <select id="taskFilterStatus" aria-label="Filter tasks by status">${statusFilterOptions}</select>
+        </div>
+      </div>
+      <div class="stack">
+        ${
+          tasks.length === 0
+            ? `<div class="empty-state"><strong>No tasks to show</strong>Create a task or clear the filters.</div>`
+            : tasks
+                .map((t) => {
+                  const detail = state.taskDetails[t.id];
+                  const actions = (TRANSITION_ACTIONS[t.status] || [])
+                    .map(
+                      (a) =>
+                        `<button type="button" class="btn sm ${a.cls}" data-task-status="${esc(t.id)}" data-to="${a.to}">${esc(a.label)}</button>`,
+                    )
+                    .join("");
+                  const history = detail
+                    ? `<ul class="history-list">${detail.history
+                        .map(
+                          (h) =>
+                            `<li><span class="hist-type">${esc(h.type)}</span><span>${esc(h.message)}</span><span>${esc(formatDate(h.createdAt))}</span></li>`,
+                        )
+                        .join("")}</ul>`
+                    : "";
+                  return `
+                <div class="item-card">
+                  <div class="row spread">
+                    <span class="item-title">${esc(t.title)}</span>
+                    <span class="chip ${esc(t.status)}">${esc(t.status)}</span>
+                  </div>
+                  ${t.description ? `<div class="item-body">${esc(t.description)}</div>` : ""}
+                  <div class="item-meta small muted">
+                    <span>Project: ${esc(t.projectName || "none")}</span>
+                    <span>Agent: ${esc(t.agentName || "unassigned")}</span>
+                    <span>Updated ${esc(formatDate(t.updatedAt))}</span>
+                  </div>
+                  <div class="item-actions">
+                    ${actions}
+                    <button type="button" class="btn sm ghost" data-task-history="${esc(t.id)}">${detail ? "Hide history" : "History"}</button>
+                    <button type="button" class="btn sm danger" data-delete-task="${esc(t.id)}">Delete</button>
+                  </div>
+                  ${history}
+                </div>`;
+                })
+                .join("")
+        }
+      </div>
+    </div>
+  `;
+
+  bindProjectsEvents();
+}
+
+function bindProjectsEvents() {
+  const projectForm = document.getElementById("projectForm");
+  projectForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = document.getElementById("projectName").value.trim();
+    const description = document.getElementById("projectDescription").value.trim();
+    try {
+      if (state.editing.projectId) {
+        await api(`/api/projects/${encodeURIComponent(state.editing.projectId)}`, {
+          method: "PATCH",
+          body: { name, description },
+        });
+        state.editing.projectId = null;
+        toast("Project updated", "ok");
+      } else {
+        await api("/api/projects", { method: "POST", body: { name, description } });
+        toast("Project created", "ok");
+      }
+      await reloadCurrentView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  const cancelEdit = document.getElementById("cancelProjectEdit");
+  if (cancelEdit) {
+    cancelEdit.addEventListener("click", () => {
+      state.editing.projectId = null;
+      renderProjects();
+    });
+  }
+
+  document.querySelectorAll("[data-edit-project]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.editing.projectId = btn.getAttribute("data-edit-project");
+      renderProjects();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
+  document.querySelectorAll("[data-filter-project]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-filter-project");
+      state.taskFilters.projectId = state.taskFilters.projectId === id ? "" : id;
+      renderProjects();
+    });
+  });
+  document.querySelectorAll("[data-delete-project]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-project");
+      if (!window.confirm("Delete this project? Its tasks will also be deleted.")) return;
+      try {
+        await api(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (state.editing.projectId === id) state.editing.projectId = null;
+        if (state.taskFilters.projectId === id) state.taskFilters.projectId = "";
+        toast("Project deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  const taskForm = document.getElementById("taskForm");
+  taskForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("taskTitle").value.trim();
+    const description = document.getElementById("taskDescription").value.trim();
+    const projectId = document.getElementById("taskProject").value || null;
+    const agentId = document.getElementById("taskAgent").value || null;
+    try {
+      await api("/api/tasks", {
+        method: "POST",
+        body: { title, description, projectId, agentId },
+      });
+      toast("Task created", "ok");
+      await reloadCurrentView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  document.getElementById("taskFilterProject").addEventListener("change", (e) => {
+    state.taskFilters.projectId = e.target.value;
+    renderProjects();
+  });
+  document.getElementById("taskFilterStatus").addEventListener("change", (e) => {
+    state.taskFilters.status = e.target.value;
+    renderProjects();
+  });
+
+  document.querySelectorAll("[data-task-status]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-task-status");
+      const to = btn.getAttribute("data-to");
+      try {
+        await api(`/api/tasks/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { status: to },
+        });
+        delete state.taskDetails[id];
+        toast(`Task status updated to ${to}`, "ok");
+        await reloadCurrentView();
+        await refreshInboxBadge();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-task-history]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-task-history");
+      try {
+        if (state.taskDetails[id]) {
+          delete state.taskDetails[id];
+        } else {
+          state.taskDetails[id] = await api(`/api/tasks/${encodeURIComponent(id)}`);
+        }
+        renderProjects();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-task]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-task");
+      if (!window.confirm("Delete this task?")) return;
+      try {
+        await api(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" });
+        delete state.taskDetails[id];
+        toast("Task deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+function renderAgents() {
+  const editing = state.editing.agentId ? state.agents.find((a) => a.id === state.editing.agentId) : null;
+  const providerOptions = state.providers
+    .map(
+      (p) =>
+        `<option value="${esc(p.id)}" ${p.id === (editing?.providerId || state.selectedProviderId) ? "selected" : ""}>${esc(p.label)} (${esc(p.model)})</option>`,
+    )
+    .join("");
+  const roleOptions = AGENT_ROLES.map(
+    (r) => `<option value="${r}" ${r === editing?.role ? "selected" : ""}>${r[0].toUpperCase() + r.slice(1)}</option>`,
+  ).join("");
+
+  viewRoot.innerHTML = `
+    <div class="notice section">
+      <strong>Agent execution is not yet implemented.</strong> These agent definitions and permissions are stored for future orchestration only. No agent can run commands, edit files or call a model yet.
+    </div>
+
+    <div class="card section">
+      <h3 class="card-title">${editing ? "Edit agent" : "New agent"}</h3>
+      <form id="agentForm">
+        <div class="form-grid">
+          <div class="field">
+            <label for="agentName">Name</label>
+            <input id="agentName" type="text" required maxlength="80" value="${esc(editing?.name || "")}" placeholder="e.g. Planner" />
+          </div>
+          <div class="field">
+            <label for="agentRole">Role</label>
+            <select id="agentRole">${roleOptions}</select>
+          </div>
+          <div class="field">
+            <label for="agentProvider">Model provider</label>
+            <select id="agentProvider">${providerOptions}</select>
+          </div>
+          <div class="field">
+            <label for="agentModel">Model override (optional)</label>
+            <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="Leave empty to use provider default" />
+          </div>
+        </div>
+        <div class="field" style="margin-top: 0.65rem">
+          <label for="agentDescription">Description</label>
+          <textarea id="agentDescription" rows="2" maxlength="2000" placeholder="What does this agent do?">${esc(editing?.description || "")}</textarea>
+        </div>
+        <div class="field" style="margin-top: 0.65rem">
+          <label for="agentPermissions">Permissions (comma separated)</label>
+          <input id="agentPermissions" type="text" maxlength="800" value="${esc((editing?.permissions || []).join(", "))}" placeholder="e.g. read, plan" />
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">${editing ? "Save agent" : "Create agent"}</button>
+          ${editing ? `<button type="button" class="btn ghost" id="cancelAgentEdit">Cancel</button>` : ""}
+        </div>
+      </form>
+    </div>
+
+    <div class="grid two-col">
+      ${
+        state.agents.length === 0
+          ? `<div class="card"><div class="empty-state"><strong>No agents defined</strong>Create an agent above.</div></div>`
+          : state.agents
+              .map(
+                (a) => `
+          <div class="item-card">
+            <div class="row spread">
+              <span class="item-title">${esc(a.name)}</span>
+              <span class="badge-role">${esc(a.role)}</span>
+            </div>
+            <div class="item-body">${esc(a.description || "No description")}</div>
+            <dl class="kv">
+              <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
+              <dt>Model</dt><dd>${esc(a.effectiveModel || "provider default")} ${a.model ? "(override)" : "(provider default)"}</dd>
+              <dt>Permissions</dt><dd>${
+                a.permissions && a.permissions.length > 0
+                  ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
+                  : `<span class="muted">none</span>`
+              }</dd>
+              <dt>Execution</dt><dd class="muted">Not implemented yet</dd>
+            </dl>
+            <div class="item-actions">
+              <button type="button" class="btn sm" data-edit-agent="${esc(a.id)}">Edit</button>
+              <button type="button" class="btn sm danger" data-delete-agent="${esc(a.id)}">Delete</button>
+            </div>
+          </div>`,
+              )
+              .join("")
+      }
+    </div>
+  `;
+
+  bindAgentsEvents();
+}
+
+function bindAgentsEvents() {
+  const form = document.getElementById("agentForm");
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      name: document.getElementById("agentName").value.trim(),
+      role: document.getElementById("agentRole").value,
+      providerId: document.getElementById("agentProvider").value,
+      model: document.getElementById("agentModel").value.trim(),
+      description: document.getElementById("agentDescription").value.trim(),
+      permissions: readTags(document.getElementById("agentPermissions").value),
+    };
+    try {
+      if (state.editing.agentId) {
+        await api(`/api/agents/${encodeURIComponent(state.editing.agentId)}`, {
+          method: "PATCH",
+          body: payload,
+        });
+        state.editing.agentId = null;
+        toast("Agent updated", "ok");
+      } else {
+        await api("/api/agents", { method: "POST", body: payload });
+        toast("Agent created", "ok");
+      }
+      await reloadCurrentView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  const cancel = document.getElementById("cancelAgentEdit");
+  if (cancel) {
+    cancel.addEventListener("click", () => {
+      state.editing.agentId = null;
+      renderAgents();
+    });
+  }
+  document.querySelectorAll("[data-edit-agent]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.editing.agentId = btn.getAttribute("data-edit-agent");
+      renderAgents();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
+  document.querySelectorAll("[data-delete-agent]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-agent");
+      if (!window.confirm("Delete this agent definition?")) return;
+      try {
+        await api(`/api/agents/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (state.editing.agentId === id) state.editing.agentId = null;
+        toast("Agent deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+
+function renderMemory() {
+  const editing = state.editing.memoryId
+    ? state.memories.find((m) => m.id === state.editing.memoryId)
+    : null;
+  const projectOptions = projectOptionsHtml(editing?.projectId || null);
+  viewRoot.innerHTML = `
+    <div class="card section">
+      <h3 class="card-title">Search memory</h3>
+      <form id="memorySearchForm" class="form-grid">
+        <div class="field">
+          <label for="memorySearch">Search text</label>
+          <input id="memorySearch" type="search" placeholder="Title, content, tag, source…" value="${esc(state.memoryFilters.q)}" />
+        </div>
+        <div class="field">
+          <label for="memoryTag">Tag filter</label>
+          <input id="memoryTag" type="text" placeholder="e.g. architecture" value="${esc(state.memoryFilters.tag)}" />
+        </div>
+        <div class="form-actions" style="margin-top: 0">
+          <button type="submit" class="btn primary">Search</button>
+          <button type="button" class="btn ghost" id="clearMemorySearch">Clear</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card section">
+      <h3 class="card-title">${editing ? "Edit memory note" : "New memory note"}</h3>
+      <form id="memoryForm" class="stack">
+        <div class="field">
+          <label for="memoryTitle">Title</label>
+          <input id="memoryTitle" type="text" required maxlength="160" value="${esc(editing?.title || "")}" placeholder="e.g. Local model endpoint" />
+        </div>
+        <div class="field">
+          <label for="memoryContent">Content</label>
+          <textarea id="memoryContent" rows="3" required maxlength="20000" placeholder="What should ZenAgentic remember?">${esc(editing?.content || "")}</textarea>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="memoryTags">Tags (comma separated)</label>
+            <input id="memoryTags" type="text" maxlength="800" value="${esc((editing?.tags || []).join(", "))}" placeholder="e.g. local, qwen" />
+          </div>
+          <div class="field">
+            <label for="memorySource">Source</label>
+            <input id="memorySource" type="text" maxlength="240" value="${esc(editing?.source || "")}" placeholder="e.g. README.md, conversation, manual" />
+          </div>
+          <div class="field">
+            <label for="memoryProject">Project</label>
+            <select id="memoryProject">${projectOptions}</select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">${editing ? "Save note" : "Save note"}</button>
+          ${editing ? `<button type="button" class="btn ghost" id="cancelMemoryEdit">Cancel</button>` : ""}
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">Saved notes (${state.memories.length})</h3>
+        ${state.memoryFilters.q || state.memoryFilters.tag ? `<span class="pill">Filtered</span>` : ""}
+      </div>
+      <div class="stack">
+        ${
+          state.memories.length === 0
+            ? `<div class="empty-state"><strong>No memory notes found</strong>${state.memoryFilters.q || state.memoryFilters.tag ? "Try clearing the search filters." : "Save your first note above."}</div>`
+            : state.memories
+                .map(
+                  (m) => `
+              <div class="item-card">
+                <div class="row spread">
+                  <span class="item-title">${esc(m.title)}</span>
+                  <div class="row">${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join(" ")}</div>
+                </div>
+                <div class="item-body">${esc(m.content)}</div>
+                <div class="item-meta small muted">
+                  ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
+                  <span>Source: ${esc(m.source || "not specified")}</span>
+                  <span>Updated ${esc(formatDate(m.updatedAt))}</span>
+                </div>
+                <div class="item-actions">
+                  <button type="button" class="btn sm" data-edit-memory="${esc(m.id)}">Edit</button>
+                  <button type="button" class="btn sm danger" data-delete-memory="${esc(m.id)}">Delete</button>
+                </div>
+              </div>`,
+                )
+                .join("")
+        }
+      </div>
+    </div>
+  `;
+  bindMemoryEvents();
+}
+
+function bindMemoryEvents() {
+  document.getElementById("memorySearchForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    state.memoryFilters.q = document.getElementById("memorySearch").value.trim();
+    state.memoryFilters.tag = document.getElementById("memoryTag").value.trim();
+    void reloadCurrentView();
+  });
+  document.getElementById("clearMemorySearch").addEventListener("click", () => {
+    state.memoryFilters.q = "";
+    state.memoryFilters.tag = "";
+    void reloadCurrentView();
+  });
+  const form = document.getElementById("memoryForm");
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      title: document.getElementById("memoryTitle").value.trim(),
+      content: document.getElementById("memoryContent").value.trim(),
+      tags: readTags(document.getElementById("memoryTags").value),
+      source: document.getElementById("memorySource").value.trim(),
+      projectId: document.getElementById("memoryProject").value || null,
+    };
+    try {
+      if (state.editing.memoryId) {
+        await api(`/api/memories/${encodeURIComponent(state.editing.memoryId)}`, {
+          method: "PATCH",
+          body: payload,
+        });
+        state.editing.memoryId = null;
+        toast("Memory note updated", "ok");
+      } else {
+        await api("/api/memories", { method: "POST", body: payload });
+        toast("Memory note saved", "ok");
+      }
+      await reloadCurrentView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  const cancel = document.getElementById("cancelMemoryEdit");
+  if (cancel) {
+    cancel.addEventListener("click", () => {
+      state.editing.memoryId = null;
+      renderMemory();
+    });
+  }
+  document.querySelectorAll("[data-edit-memory]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.editing.memoryId = btn.getAttribute("data-edit-memory");
+      renderMemory();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
+  document.querySelectorAll("[data-delete-memory]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-memory");
+      if (!window.confirm("Delete this memory note?")) return;
+      try {
+        await api(`/api/memories/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (state.editing.memoryId === id) state.editing.memoryId = null;
+        toast("Memory note deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Inbox
+// ---------------------------------------------------------------------------
+
+function renderInbox() {
+  const notifications = state.inbox.notifications || [];
+  const unread = state.inbox.unreadCount || 0;
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">Notifications (${notifications.length}) · ${unread} unread</h3>
+        <button id="markAllRead" type="button" class="btn sm" ${unread === 0 ? "disabled" : ""}>Mark all read</button>
+      </div>
+      <div class="stack">
+        ${
+          notifications.length === 0
+            ? `<div class="empty-state"><strong>Inbox is empty</strong>Task completions, errors, approvals and system notices will appear here.</div>`
+            : notifications
+                .map(
+                  (n) => `
+              <div class="inbox-item ${n.read ? "" : "unread"}">
+                <span class="dot ${n.read ? "muted" : "checking"}"></span>
+                <div class="inbox-main">
+                  <div class="row spread">
+                    <span class="inbox-title">${esc(n.title)}</span>
+                    <span class="chip">${esc(INBOX_LABELS[n.type] || n.type)}</span>
+                  </div>
+                  ${n.message ? `<div class="inbox-msg">${esc(n.message)}</div>` : ""}
+                  <div class="inbox-meta">
+                    <span>${esc(formatDate(n.createdAt))}</span>
+                    <span>${n.read ? "Read" : "Unread"}</span>
+                  </div>
+                </div>
+                <div class="item-actions">
+                  ${n.read ? "" : `<button type="button" class="btn sm primary" data-read-inbox="${esc(n.id)}">Mark read</button>`}
+                  <button type="button" class="btn sm danger" data-delete-inbox="${esc(n.id)}">Delete</button>
+                </div>
+              </div>`,
+                )
+                .join("")
+        }
+      </div>
+    </div>
+  `;
+  bindInboxEvents();
+}
+
+function bindInboxEvents() {
+  const markAll = document.getElementById("markAllRead");
+  if (markAll) {
+    markAll.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/inbox/read-all", { method: "POST" });
+        toast(`Marked ${res.updated} notification(s) as read`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+  document.querySelectorAll("[data-read-inbox]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/inbox/${encodeURIComponent(btn.getAttribute("data-read-inbox"))}`, {
+          method: "PATCH",
+          body: { read: true },
+        });
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-delete-inbox]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/inbox/${encodeURIComponent(btn.getAttribute("data-delete-inbox"))}`, {
+          method: "DELETE",
+        });
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+async function downloadFile(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get("content-disposition") || "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match ? match[1] : "download";
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  return filename;
+}
+
+function renderSettings() {
+  const usage = state.usage || {
+    requests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: null,
+    pricingModels: [],
+    byModel: [],
+  };
+  const errors = state.errors?.errors || [];
+  viewRoot.innerHTML = `
+    <div class="grid two-col">
+      <div class="card">
+        <h3 class="card-title">Model providers (read-only summary)</h3>
+        <div class="stack">
+          ${state.providers
+            .map(
+              (p) => `
+            <div class="item-card">
+              <div class="row spread">
+                <span class="item-title">${esc(p.label)}</span>
+                <span class="pill"><span class="dot ${statusDotClass(state.providerStatuses[p.id]?.status)}"></span>${esc(state.providerStatuses[p.id] ? statusLabel(state.providerStatuses[p.id].status) : "Not checked")}</span>
+              </div>
+              <dl class="kv">
+                <dt>Provider id</dt><dd class="mono">${esc(p.id)}</dd>
+                <dt>Type</dt><dd>${esc(p.kind)} (${esc(p.category)})</dd>
+                <dt>Model server address</dt><dd class="mono">${esc(p.baseUrl)}</dd>
+                <dt>Model name</dt><dd class="mono">${esc(p.model)}</dd>
+                <dt>API key</dt><dd>${!p.requiresApiKey ? "Not needed (local)" : p.hasApiKey ? `Provided via ${esc(p.apiKeyEnv)}` : `Missing (${esc(p.apiKeyEnv)})`}</dd>
+              </dl>
+            </div>`,
+            )
+            .join("")}
+        </div>
+        <p class="hint">Secrets are never shown in the browser. Edit <code>.env</code> next to the app and restart <code>npm start</code> to change providers, addresses or models.</p>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">Storage, export &amp; backup</h3>
+        <p class="muted small">
+          All workspace data is stored locally in a single SQLite database: <code>data/zenagentic.db</code>
+          (change the folder with <code>DATA_DIR</code>). It works on Termux and Windows 11 without any extra dependencies.
+        </p>
+        <dl class="kv">
+          <dt>Conversations &amp; messages</dt><dd>Saved</dd>
+          <dt>Projects &amp; tasks</dt><dd>Saved, with task history</dd>
+          <dt>Agents</dt><dd>Role definitions and permissions</dd>
+          <dt>Memory notes</dt><dd>Saved, with tags, source and project</dd>
+          <dt>Inbox</dt><dd>Real task, approval, error and system events</dd>
+          <dt>Usage &amp; errors</dt><dd>Model, tokens, optional cost estimate</dd>
+          <dt>Provider configs</dt><dd>Non-secret settings only (never API keys)</dd>
+        </dl>
+        <div class="form-actions">
+          <button id="exportBtn" type="button" class="btn">Export JSON</button>
+          <button id="backupBtn" type="button" class="btn primary">Download SQLite backup</button>
+        </div>
+        <p class="hint">Export JSON is human-readable. The SQLite backup is a complete copy of the database file.</p>
+      </div>
+    </div>
+
+    <div class="grid two-col section" style="margin-top: 1rem">
+      <div class="card">
+        <h3 class="card-title">Usage &amp; estimated cost</h3>
+        <dl class="kv">
+          <dt>Model requests recorded</dt><dd>${formatTokens(usage.requests)}</dd>
+          <dt>Prompt tokens</dt><dd>${formatTokens(usage.promptTokens)}</dd>
+          <dt>Completion tokens</dt><dd>${formatTokens(usage.completionTokens)}</dd>
+          <dt>Total tokens</dt><dd>${formatTokens(usage.totalTokens)}</dd>
+          <dt>Estimated API spend</dt><dd>${esc(formatCost(usage))}</dd>
+          <dt>Pricing configured for</dt><dd>${usage.pricingModels && usage.pricingModels.length > 0 ? esc(usage.pricingModels.join(", ")) : "No model pricing configured"}</dd>
+        </dl>
+        ${
+          usage.byModel && usage.byModel.length > 0
+            ? `<div class="stack" style="margin-top: 0.75rem">${usage.byModel
+                .map(
+                  (m) => `
+                <div class="list-item">
+                  <span class="item-title">${esc(m.provider)} · ${esc(m.model)}</span>
+                  <span class="item-meta"><span>${formatTokens(m.requests)} request(s)</span><span>${formatTokens(m.totalTokens)} tokens</span><span>${m.estimatedCostUsd === null ? "No pricing" : `$${m.estimatedCostUsd.toFixed(4)}`}</span></span>
+                </div>`,
+                )
+                .join("")}</div>`
+            : `<div class="empty-state" style="margin-top: 0.75rem"><strong>No usage yet</strong>Usage is recorded only when a model actually responds.</div>`
+        }
+        <p class="hint">To enable cost estimates, add a <code>MODEL_PRICING</code> JSON value to <code>.env</code>, e.g. <code>{"deepseek-chat":{"inputPer1M":0.27,"outputPer1M":1.10}}</code> (example only — check current prices with your provider).</p>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">Recent errors</h3>
+        ${
+          errors.length === 0
+            ? `<div class="empty-state"><strong>No errors recorded</strong>Failed model requests will be logged here.</div>`
+            : `<div class="stack">${errors
+                .map(
+                  (err) => `
+              <div class="item-card">
+                <div class="row spread">
+                  <span class="item-title">${esc(err.provider || "unknown provider")}${err.status ? ` · HTTP ${err.status}` : ""}</span>
+                  <span class="item-meta small muted">${esc(formatDate(err.createdAt))}</span>
+                </div>
+                <div class="item-body">${esc(err.message)}</div>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">About ZenAgentic</h3>
+      <dl class="kv">
+        <dt>Version</dt><dd>${esc(state.health?.version || "0.1.0")}</dd>
+        <dt>Server</dt><dd>Local Node.js server on this device</dd>
+        <dt>AI execution</dt><dd>Chat and provider tests are implemented; agent execution and multi-agent orchestration are not yet implemented.</dd>
+      </dl>
+    </div>
+  `;
+
+  document.getElementById("exportBtn").addEventListener("click", async () => {
+    try {
+      const filename = await downloadFile("/api/export");
+      toast(`Exported ${filename}`, "ok");
+    } catch (err) {
+      toast(`Export failed: ${err.message}`, "error");
+    }
+  });
+  document.getElementById("backupBtn").addEventListener("click", async () => {
+    try {
+      const filename = await downloadFile("/api/backup");
+      toast(`Downloaded ${filename}`, "ok");
+      await refreshInboxBadge();
+    } catch (err) {
+      toast(`Backup failed: ${err.message}`, "error");
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Global events + init
+// ---------------------------------------------------------------------------
+
+function bindGlobalEvents() {
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void navigate(btn.getAttribute("data-view"));
+    });
+  });
+  menuBtn.addEventListener("click", openSidebar);
+  overlay.addEventListener("click", closeSidebar);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeSidebar();
+  });
+}
+
+bindGlobalEvents();
+void navigate("dashboard");

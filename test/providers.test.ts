@@ -15,6 +15,7 @@ const base: ProviderConfig = {
   label: "Test",
   description: "Test provider",
   kind: "openai-compatible",
+  category: "local",
   baseUrl: "http://example.invalid/v1/",
   model: "test-model",
   apiKey: "key-123",

@@ -6,6 +6,7 @@ import type {
   ProviderConfig,
   ProviderKind,
   ProviderStatus,
+  TokenUsage,
 } from "./types.js";
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
@@ -217,12 +218,27 @@ export async function chatWithOpenAICompatible(
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string | null } }>;
     model?: string;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+    };
   };
   const reply = data.choices?.[0]?.message?.content;
   if (typeof reply !== "string") {
     throw new ProviderError("Provider returned no message content", 502);
   }
-  return { provider: provider.id, model: data.model ?? provider.model, reply };
+  const result: ChatResult = { provider: provider.id, model: data.model ?? provider.model, reply };
+  if (data.usage) {
+    const usage: TokenUsage = {};
+    if (typeof data.usage.prompt_tokens === "number") usage.promptTokens = data.usage.prompt_tokens;
+    if (typeof data.usage.completion_tokens === "number") {
+      usage.completionTokens = data.usage.completion_tokens;
+    }
+    if (typeof data.usage.total_tokens === "number") usage.totalTokens = data.usage.total_tokens;
+    if (Object.keys(usage).length > 0) result.usage = usage;
+  }
+  return result;
 }
 
 export async function chatWithAnthropic(
@@ -262,6 +278,7 @@ export async function chatWithAnthropic(
   const data = (await res.json()) as {
     content?: Array<{ type?: string; text?: string }>;
     model?: string;
+    usage?: { input_tokens?: number; output_tokens?: number };
   };
   const reply = (data.content ?? [])
     .filter((b) => b.type === "text" && typeof b.text === "string")
@@ -270,7 +287,19 @@ export async function chatWithAnthropic(
   if (!reply) {
     throw new ProviderError("Provider returned no text content", 502);
   }
-  return { provider: provider.id, model: data.model ?? provider.model, reply };
+  const result: ChatResult = { provider: provider.id, model: data.model ?? provider.model, reply };
+  if (data.usage) {
+    const usage: TokenUsage = {};
+    if (typeof data.usage.input_tokens === "number") usage.promptTokens = data.usage.input_tokens;
+    if (typeof data.usage.output_tokens === "number") {
+      usage.completionTokens = data.usage.output_tokens;
+    }
+    if (usage.promptTokens !== undefined || usage.completionTokens !== undefined) {
+      usage.totalTokens = (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0);
+    }
+    if (Object.keys(usage).length > 0) result.usage = usage;
+  }
+  return result;
 }
 
 export async function checkOpenAICompatible(
@@ -427,6 +456,7 @@ export async function testProviderInference(
       modelAvailable: true,
       inferenceReady: true,
       reply: result.reply,
+      ...(result.usage ? { usage: result.usage } : {}),
       message: `Inference ready. Model "${result.model}" replied: ${JSON.stringify(result.reply)}`,
       checkedAt: new Date().toISOString(),
     };

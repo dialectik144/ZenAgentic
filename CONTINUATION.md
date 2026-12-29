@@ -2,110 +2,120 @@
 
 Last updated: 2026-12-29
 
-## Current state (v0.1 foundation + connection diagnostics + persistent history)
+## Current state — Phase 3: Mission Control UI + Persistent Workspace (complete)
 
-The project is a working single-page chat app backed by a zero-dependency Node HTTP server.
+ZenAgentic is now a multi-view Mission Control dashboard with a zero-runtime-dependency Node server and durable SQLite workspace storage.
 
-### Completed and verified
-- Minimal portable structure (`package.json`, `tsconfig.json`, `.gitignore`, `.env.example`, `src/`, `public/`, `test/`).
-- Project identity is **ZenAgentic** everywhere: package name, browser title, header, welcome screen, health endpoint, console log, README and this file.
-- TypeScript stack: Node 22.5+ (`node:http`, global `fetch`, `AbortSignal.timeout`, `node:test`, `node:sqlite`). Dev deps only: `typescript`, `@types/node`. Engines field is `>=22.5.0` because of `node:sqlite`.
-- Built-in `.env` parser (no dotenv dependency); real environment variables override `.env`.
-- Modular provider/backend layer (`src/providers.ts`):
-  - `Backend` interface with `chat()` and `check()`; registry via `registerBackend()` / `getBackend()`, keyed by `ProviderKind`.
-  - `openai-compatible`: POST `{baseUrl}/chat/completions` with Bearer auth (local Qwen, DeepSeek, OpenAI). Connection check: GET `{baseUrl}/models`.
-  - `anthropic`: POST `{baseUrl}/v1/messages` with `x-api-key`, `anthropic-version: 2023-06-01`, system message extraction, max_tokens. Connection check: GET `{baseUrl}/v1/models`.
-  - Chat timeout 120 s; connection check timeout 5 s.
-  - `chat()` accepts `ChatOptions { maxTokens? }`; inference test uses `maxTokens: 8`.
-  - Upstream chat errors surfaced as `ProviderError` (HTTP 502) with status + message.
-  - `testProviderConnection()` checks reachability + credentials + model availability against the server's model list (no tokens spent). Returns `ProviderStatus`:
-    - `status`: `connected | authenticated | inference-ready | disconnected | error | unconfigured`
-    - booleans: `connected`, `authenticated`, `inferenceReady`; `modelAvailable: true | false | null`
-    - plus `message`, `checkedAt`, optional `reply`, optional `availableModels`
-    - Model availability: configured `provider.model` must appear in `/models` list (case-insensitive; tolerates `openai/` and `models/` prefixes). If the server lists no models, `modelAvailable` is `null` and status is `authenticated` (cannot confirm without inference).
-  - `testProviderInference()` sends the minimal prompt `"Reply with the single word: OK"` with `max_tokens: 8`; success → status `inference-ready`, `inferenceReady: true`, `reply`; failure → runs the lighter check and reports `disconnected`/`error` accurately.
-- Server (`src/server.ts`):
-  - `GET /api/health` → `{ ok: true, name: "ZenAgentic", version: "0.1.0" }`
-  - `GET /api/providers` → provider list (never exposes API keys) with id, label, description, kind, model, baseUrl, available, requiresApiKey, apiKeyEnv, hasApiKey.
-  - `POST /api/providers/:id/test` and `GET /api/providers/:id/status` → connection check.
-  - `POST /api/providers/:id/infer` → minimal inference test (GET returns 405).
-  - `GET /api/conversations`, `POST /api/conversations`, `GET /api/conversations/:id`, `DELETE /api/conversations/:id` → persistent history.
-  - `POST /api/chat` → optional `conversationId`; successful turns saved atomically, failed turns never saved. Response includes `conversationId` when saving.
-  - Static file serving from `public/` with path-traversal guard, 1 MB request body limit.
-- Persistent storage (`src/store.ts`): `ConversationStore` on `node:sqlite` (`DatabaseSync`), file `data/zenagentic.db` by default (`DATA_DIR` env var; `data/` is gitignored). Tables `conversations` and `messages`, WAL mode, foreign keys, `appendTurn()` transaction. Cross-platform Termux/Windows/Linux/macOS with zero extra dependencies.
-- Browser UI (`public/`), no build step:
-  - Title, header and welcome screen say **ZenAgentic**.
-  - Provider dropdown lists every provider with its model name; it does not imply a model is available.
-  - Status badge: Connected / Authenticated / Inference ready / Disconnected / Error / Not configured / Checking…
-  - Checklist clearly separates: Network reachable, Credentials accepted, Model available, Inference verified.
-  - Connection panel explains settings in plain language (model server address, model name, API key) and has **Test Connection** and **Test Prompt** buttons.
-  - Status is checked automatically on page load and whenever the provider selection changes.
-  - Conversation selector, New chat, Delete; most recent conversation loads automatically on startup.
-  - Chat history, Enter-to-send, error bubble, dark/light via `prefers-color-scheme`.
-- Tests (`npm test`): 21 passing tests covering `.env` parsing, provider availability, config validation, provider request/response shapes, upstream errors, connection checks (authenticated / model missing / error / disconnected / unconfigured, OpenAI-compatible + Anthropic), inference tests (success + failure + unreachable), end-to-end server flow (branding, status endpoints, inference endpoint, persistent conversations, failed turn not saved, validation, traversal protection), and SQLite store (in-memory, disk reopen, rollback).
+### What works (verified)
+- **Branding**: ZenAgentic everywhere (title, sidebar brand, welcome screen, health endpoint, console log, package name, docs). No Prompt Studio. No AgentFoundry branding in visible UI.
+- **Mission Control UI** (`public/index.html`, `public/styles.css`, `public/app.js`): dark near-black theme with purple/blue gradients, glass surfaces, compact sidebar, mobile slide-out menu, responsive breakpoints (820px / 480px). Navigation:
+  1. Dashboard
+  2. Chat
+  3. Projects
+  4. Agents
+  5. Memory
+  6. Inbox
+  7. Settings
+- **Dashboard** (`GET /api/dashboard` + `POST /api/providers/status`): real counts and cards for:
+  - providers with live status (Connected / Authenticated / Inference ready / Disconnected / Error / Not configured)
+  - configured model names and server addresses
+  - recent conversations, recent tasks, active projects, recent errors
+  - request count, error count, tokens (prompt/completion/total), estimated API spend only when pricing is configured (otherwise "Pricing not configured")
+  - Local/Cloud segmented switch changes the selected provider category and lists that category's providers with live status; selecting a provider never implies availability
+  - helpful empty states; no invented stats
+  - Usage by model table
+- **Chat** view: existing chat functionality preserved (provider select, Test Connection, Test Prompt, checklist, conversation select/new/delete, messages, Enter-to-send). On failure the failed turn is not saved; after success status becomes inference-ready.
+- **Projects & Tasks** view (`/api/projects`, `/api/tasks`):
+  - create/rename/delete projects with descriptions
+  - create tasks with project + agent assignment
+  - enforced lifecycle: PENDING → ACTIVE → REVIEW → COMPLETED or FAILED (with allowed reopen/retry transitions); invalid transitions return 400
+  - task history events (`created`, `status_changed`, `status_review`, `status_completed`, `status_failed`, `updated`) viewable per task
+  - filters by project/status
+  - deleting a project cascades its tasks; deleting an agent unassigns tasks
+- **Agents** view (`/api/agents`): four seeded roles (Planner, Builder, Researcher, Reviewer) plus create/view/edit/delete. Stores name, role, description, providerId, optional model override, permissions (string array). Enriched with `providerLabel` and `effectiveModel`. Clear UI notice: **agent execution is not yet implemented**; no browser terminal or delegation.
+- **Memory** view (`/api/memories`): create/edit/delete notes, tags, source metadata, optional project; server-side search by text (`q`), tag, and project.
+- **Inbox** view (`/api/inbox`): entries only from real events:
+  - task moved to REVIEW → `approval`
+  - task COMPLETED → `task_completed`
+  - task FAILED → `task_failed`
+  - provider error on chat/inference → `error`
+  - backup downloaded → `system`
+  - mark read, mark all read, delete; unread badge in sidebar
+- **Settings** view: read-only provider summary (never API keys), storage/backup info, usage & estimated cost, recent errors, Export JSON button, Download SQLite backup button.
+- **Persistent storage** (`src/store.ts`, `ConversationStore`, `node:sqlite`):
+  - Database: `data/zenagentic.db` by default (`DATA_DIR` env var), WAL mode, foreign keys, busy timeout.
+  - Tables: `conversations`, `messages`, `projects`, `agents`, `tasks`, `task_events`, `memories`, `inbox`, `provider_configs`, `usage_events`, `error_records`, `meta`.
+  - Provider configs are synced non-secret fields only (`apiKey` never stored; `publicProviders()` exposes `hasApiKey` boolean only).
+  - Export: `GET /api/export` → JSON snapshot (no secrets). Backup: `GET /api/backup` → consistent `VACUUM INTO` SQLite snapshot (temp file cleaned up).
+  - `appendTurn()` persists only successful chat turns atomically; failed turns are not saved.
+- **Usage/cost data structures** (`src/pricing.ts`): `MODEL_PRICING` optional JSON `{"model":{"inputPer1M":n,"outputPer1M":n}}` (USD per 1M tokens). Provider token usage is read from OpenAI-compatible `usage.prompt_tokens/completion_tokens/total_tokens` and Anthropic `usage.input_tokens/output_tokens`. Cost is `null` unless pricing exists. No paid calls were made.
+- **Error records**: provider chat/inference failures are stored with provider id, HTTP status and sanitized message (`Bearer ...` and `sk-...` redacted), and also create an inbox error entry.
 
-### Credentials inspection (this milestone)
-- Inspected environment and home directories for DeepSeek / OpenAI / Anthropic / Claude / Qwen credentials: **none found**.
-  - No `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `CLAUDE_API_KEY` in environment.
-  - No `.env` in the project or home directories.
-  - Only OpenCode's own runtime service config (`~/.config/opencode/service.json`) exists; per instructions it is **not** reused as a DeepSeek/OpenAI/Anthropic API credential.
-- Unauthenticated reachability of DeepSeek was verified: `https://api.deepseek.com/models` returns HTTP 401 without a key, so the network path is fine and an API key is the only missing credential.
-- **Real model inference is therefore pending a user-supplied credential** (or a local model server running on port 8080). Code paths are implemented and tested against a local fake OpenAI-compatible upstream, but no real model reply has been obtained yet.
+### Testing (24/24 passing)
+- `npm run typecheck` → clean
+- `npm test` → 24/24 pass
+  - Existing 21 tests preserved (config, providers, inference checks, server e2e, conversations, store)
+  - New `test/workspace.test.ts`:
+    - store: seeded agent roles, projects/tasks/agents/memory/inbox CRUD, invalid transitions, persistence across reopen on disk, provider config secret exclusion
+    - store: usage summary with/without pricing, errors, export, SQLite backup header
+    - API integration with fake upstream: dashboard initial state, project CRUD, agent CRUD/validation/enrichment, task lifecycle + history + inbox events, inbox read/read-all, memory search/CRUD, chat usage + cost estimate, failing chat records error + inbox, export JSON has no secrets, SQLite backup download + system inbox entry, deletes/cascades, dashboard aggregates
+    - static UI test asserts ZenAgentic branding, all 7 nav views, no Prompt Studio, Test Connection/Test Prompt in app.js, responsive CSS breakpoints
 
-### Verified in this environment (Android Termux, aarch64, Node v26.15.1, npm 11.21.3)
-- `npm run typecheck` → clean.
-- `npm test` → 21/21 pass.
-- Live server smoke checks: UI serves ZenAgentic branding, `/api/providers/local-qwen/test` returns `authenticated` against a fake upstream and `disconnected` when no local server is running; `/api/providers/:id/infer` returns `inference-ready` with a reply against a fake upstream; conversation create/list/load/delete verified with persisted SQLite file.
+### Live verification in this environment (Termux, Node v26.15.1)
+- Main server running on `http://127.0.0.1:3000` with new build.
+- `GET /api/health` → `{"ok":true,"name":"ZenAgentic","version":"0.1.0"}`
+- `/`, `/styles.css`, `/app.js` → HTTP 200 with correct content types.
+- `/api/dashboard` → counts `{conversations:0, projects:0, tasks:0, agents:4, memories:0, inbox:0, unreadInbox:0}`, providers `local-qwen:local, deepseek:cloud, openai:cloud, claude:cloud`.
+- `/api/agents` → 4 seeded roles with effective model `qwen2.5-7b-instruct`.
+- `POST /api/providers/status` → `local-qwen=disconnected, deepseek=unconfigured, openai=unconfigured, claude=unconfigured`.
+- Persistence across real process restart verified on a temporary port/data dir: created project, renamed it, created task → ACTIVE, memory, agent; killed and restarted server; all data, task history, project link and dashboard counts survived.
+- `node --check public/app.js` → OK; static check confirmed all 63 `getElementById` ids exist in `index.html` or generated HTML.
+- No `.env` exists; no API keys in env or repo; `data/` and `.env` are gitignored.
 
-### Not yet done (intentionally out of scope)
-- Connecting a real model (blocked on DeepSeek API key or a running local model server).
-- Streaming (SSE) responses.
-- Editing connection settings from the browser (currently `.env` only).
-- Agent tools / multi-agent orchestration.
-- Authentication.
+### Real model status
+- Still **no real model connected**. No DeepSeek/OpenAI/Anthropic credentials were found in the environment or home directories; OpenCode's own runtime credentials are not reused.
+- `https://api.deepseek.com/models` returns HTTP 401 without a key (network reachable; credential missing).
+- Code paths for `inference-ready` are tested with a local fake OpenAI-compatible upstream and via `/api/providers/:id/infer`, but no live cloud/local model reply has been obtained yet.
+- To connect DeepSeek: add `DEEPSEEK_API_KEY=...` to `~/projects/ZenAgentic/.env`, restart `npm start`, select DeepSeek, click Test Connection then Test Prompt.
+- To connect local Qwen: run an OpenAI-compatible server on `http://127.0.0.1:8080/v1` and use provider `local-qwen`.
 
-## Key decisions
+### Not implemented / explicit limitations
+- Real model connection & live inference (blocked on credentials/local server).
+- Agent execution, tool calling, terminal command execution from browser, automatic delegation, multi-agent orchestration.
+- Streaming responses (SSE).
+- Browser UI for editing provider settings (currently `.env` + restart).
+- Visual memory graph (intentionally skipped; only real stored relationships are shown).
+- Restore/import UI for exports/backups (backup files can be copied over `data/zenagentic.db` while stopped).
+- Authentication on server.
+- Visual browser testing of responsive layout (no headless browser installed; CSS breakpoints and DOM ids verified statically and via tests).
 
-- **No runtime dependencies** to keep Termux installs small and Windows transfer trivial.
-- **Backend registry** in `src/providers.ts` keeps model protocols modular; new providers only need a `ProviderKind`, a `Backend`, and an entry in `buildProviderConfigs()`.
-- **node:sqlite** (built into Node 22.5+) for persistence: no native build step, no npm dependency, single-file database that transfers cleanly between Termux and Windows.
-- **Connection vs authentication vs inference** are represented separately in `ProviderStatus` and shown separately in the UI; `Test Connection` never spends tokens, `Test Prompt` proves inference.
-- Frontend kept as plain ES module JS so there is no bundler to install or maintain.
-- Providers identified by stable ids: `local-qwen`, `deepseek`, `openai`, `claude`.
-- `ProviderError` carries HTTP status so the server maps config errors (400) vs upstream failures (502).
-- `publicProviders()` strips API keys; `hasApiKey` is a boolean only.
-- Conversation turns are saved only after the model answers, inside a single SQLite transaction; failed requests leave no partial history.
-
-## Repo / environment facts
-
+## Environment / repo facts
 - Working dir: `/data/data/com.termux/files/home/projects/ZenAgentic`
 - Git branch: `master`
-- Commit history:
-  1. `Initial AgentFoundry v0.1 foundation` (baseline before rebrand)
-  2. `Rebrand to ZenAgentic and add provider connection status`
-  3. (this milestone) inference testing + persistent conversation history
+- Commits:
+  1. `9db8e8b` Initial AgentFoundry v0.1 foundation
+  2. `d17701c` Rebrand to ZenAgentic and add provider connection status
+  3. `306eb6e` Add model availability/inference checks and persistent conversation history
+  4. Phase 3 commit: Mission Control UI + persistent workspace (this milestone)
 - Git user: Matthew Wellings (email placeholder `YOUR_GITHUB_EMAIL`)
-- Platform: Termux on Android, Linux kernel 6.17.0-PRoot-Distro aarch64
-- Node v26.15.1, npm 11.21.3, bun also installed, git available
-- Live dev server: `http://127.0.0.1:3000` (run with `npm start`)
+- Platform: Termux on Android (aarch64), Node v26.15.1, npm 11.21.3
+- No remote push performed (per instructions).
 
-## Next steps (suggested order)
-
-1. **Connect the first real model**: put `DEEPSEEK_API_KEY=...` in `.env` (DeepSeek, cheapest supported cloud option), restart, then click Test Connection and Test Prompt. Alternatively run a local OpenAI-compatible server on `http://127.0.0.1:8080/v1`.
-2. Streaming responses (SSE from `/api/chat`; update `public/app.js` to append chunks).
-3. Settings UI for base URL / model / API key (store server-side, never return keys).
-4. Agent layer: tool definitions, tool-call loop, per-provider tool-call adapters.
-5. Multi-agent orchestration on top of the agent layer.
-6. Configurable per-provider temperature / max tokens.
-7. Windows 11 smoke test (PowerShell: `npm install`, `npm run build`, `npm start`).
+## Suggested next steps
+1. Connect a real model (DeepSeek key in `.env` or local llama.cpp/Ollama server) and verify `inference-ready`.
+2. Optional: browser settings editor for provider base URL / model / key (store server-side, never return secrets).
+3. Streaming chat responses (SSE) and cancel button.
+4. Agent execution layer: tools, tool-call loop per provider, approval gates, audit log.
+5. Multi-agent orchestration and cost-aware routing using `usage_events`.
+6. Memory graph if real relations (e.g. memory ↔ project ↔ tags) are added.
+7. Import/restore from exported JSON or SQLite backup.
+8. Windows 11 smoke test in PowerShell.
 
 ## How to resume
-
 ```sh
 cd ~/projects/ZenAgentic
-npm run typecheck  # type check
-npm test           # verifies current state (build + 21 tests)
-npm start          # serves UI on http://127.0.0.1:3000
+npm run typecheck
+npm test
+npm start     # http://127.0.0.1:3000, data in ./data/zenagentic.db
 ```
-
-Read `src/providers.ts`, `src/store.ts` and `src/server.ts` first; they are the core of the backend. The UI entry point is `public/app.js`.
+Key backend files: `src/store.ts`, `src/providers.ts`, `src/server.ts`, `src/pricing.ts`. UI: `public/index.html`, `public/styles.css`, `public/app.js`.

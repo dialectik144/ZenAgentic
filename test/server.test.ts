@@ -69,15 +69,21 @@ test("end-to-end: static UI, providers, status, chat, inference test, history", 
     assert.match(index.headers.get("content-type") ?? "", /text\/html/);
     const indexHtml = await index.text();
     assert.match(indexHtml, /<title>ZenAgentic<\/title>/);
-    assert.match(indexHtml, /<span>ZenAgentic<\/span>/);
-    assert.match(indexHtml, /<h1>ZenAgentic<\/h1>/);
-    assert.match(indexHtml, /Test Connection/);
-    assert.match(indexHtml, /Test Prompt/);
+    assert.match(indexHtml, /<strong>ZenAgentic<\/strong>/);
+    assert.match(indexHtml, /Mission Control/);
+    for (const view of ["dashboard", "chat", "projects", "agents", "memory", "inbox", "settings"]) {
+      assert.match(indexHtml, new RegExp(`data-view="${view}"`));
+    }
+    assert.equal(/prompt studio/i.test(indexHtml), false);
     assert.equal(/agentfoundry/i.test(indexHtml), false);
     const appJs = await (await fetch(`${baseUrl}/app.js`)).text();
     assert.equal(/agentfoundry/i.test(appJs), false);
-    assert.match(appJs, /testConnection|runProviderCheck/);
-    assert.equal((await fetch(`${baseUrl}/styles.css`)).status, 200);
+    assert.match(appJs, /Test Connection/);
+    assert.match(appJs, /Test Prompt/);
+    assert.match(appJs, /ZenAgentic/);
+    const stylesCss = await (await fetch(`${baseUrl}/styles.css`)).text();
+    assert.match(stylesCss, /@media \(max-width: 820px\)/);
+    assert.match(stylesCss, /--bg: #07080d/);
 
     // Connection test: reachable fake upstream + matching model -> authenticated, not inference-ready
     const localStatusRes = await fetch(`${baseUrl}/api/providers/local-qwen/test`, {

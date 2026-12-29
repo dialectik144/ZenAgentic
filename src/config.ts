@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parsePricing } from "./pricing.js";
+import type { PricingTable } from "./pricing.js";
 import type { ProviderConfig } from "./types.js";
 
 export interface AppConfig {
@@ -8,6 +10,8 @@ export interface AppConfig {
   defaultProvider: string;
   /** Directory for persistent data (SQLite database). Defaults to ./data. */
   dataDir: string;
+  /** Optional per-model token pricing (USD per 1M tokens) from MODEL_PRICING. */
+  pricing: PricingTable;
   providers: ProviderConfig[];
 }
 
@@ -61,6 +65,7 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       description:
         "Runs on your own machine or local network through an OpenAI-compatible server such as llama.cpp, Ollama or LM Studio. No API key needed.",
       kind: "openai-compatible",
+      category: "local",
       baseUrl: localBase,
       model: value(env, "LOCAL_MODEL", "qwen2.5-7b-instruct"),
       apiKey: value(env, "LOCAL_API_KEY", "not-needed"),
@@ -72,6 +77,7 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       label: "DeepSeek",
       description: "Cloud-hosted DeepSeek model via its OpenAI-compatible API. Requires an API key.",
       kind: "openai-compatible",
+      category: "cloud",
       baseUrl: value(env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
       model: value(env, "DEEPSEEK_MODEL", "deepseek-chat"),
       apiKey: deepseekKey,
@@ -84,6 +90,7 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       label: "OpenAI",
       description: "Optional OpenAI cloud models. Requires an API key.",
       kind: "openai-compatible",
+      category: "cloud",
       baseUrl: value(env, "OPENAI_BASE_URL", "https://api.openai.com/v1"),
       model: value(env, "OPENAI_MODEL", "gpt-4o-mini"),
       apiKey: openaiKey,
@@ -96,6 +103,7 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       label: "Claude (Anthropic)",
       description: "Optional Anthropic Claude models via the Messages API. Requires an API key.",
       kind: "anthropic",
+      category: "cloud",
       baseUrl: value(env, "CLAUDE_BASE_URL", "https://api.anthropic.com"),
       model: value(env, "CLAUDE_MODEL", "claude-3-5-haiku-latest"),
       apiKey: claudeKey,
@@ -120,6 +128,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
     port,
     defaultProvider,
     dataDir: value(merged, "DATA_DIR", resolve(process.cwd(), "data")),
+    pricing: parsePricing(merged.MODEL_PRICING),
     providers,
   };
 }
@@ -131,6 +140,7 @@ export function publicProviders(config: AppConfig) {
     label: p.label,
     description: p.description,
     kind: p.kind,
+    category: p.category,
     model: p.model,
     baseUrl: p.baseUrl,
     available: p.available,

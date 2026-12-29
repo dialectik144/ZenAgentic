@@ -12,6 +12,8 @@ export interface ProviderConfig {
   label: string;
   description: string;
   kind: ProviderKind;
+  /** "local" for on-device/LAN model servers, "cloud" for hosted APIs. */
+  category: "local" | "cloud";
   baseUrl: string;
   model: string;
   apiKey: string;
@@ -34,6 +36,12 @@ export type ConnectionStatus = "connected" | "disconnected" | "error" | "unconfi
  */
 export type ProviderState = ConnectionStatus | "authenticated" | "inference-ready";
 
+export interface TokenUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
 export interface ProviderStatus {
   id: string;
   status: ProviderState;
@@ -44,6 +52,7 @@ export interface ProviderStatus {
   message: string;
   checkedAt: string;
   reply?: string;
+  usage?: TokenUsage;
   availableModels?: string[];
 }
 
@@ -51,6 +60,7 @@ export interface ChatResult {
   provider: string;
   model: string;
   reply: string;
+  usage?: TokenUsage;
 }
 
 export class ProviderError extends Error {
