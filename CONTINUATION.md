@@ -10,6 +10,13 @@ Last updated: 2026-12-29
 - **Working tree:** clean after the recovery commit.
 - **Running process:** **current build**, restarted 2026-12-29 for model discovery (ZenAgentic only; OpenCode untouched) on `http://127.0.0.1:3000`. Pre-restart DB backup copies are session-local under `/tmp/opencode/zen-pre-*/`; the live DB migrated in place.
 
+## Windows handoff preparation (2026-12-29)
+
+- **Audit:** startup scripts are cross-platform (`package.json` uses `node` + `&&` only; test runner is `scripts/run-tests.mjs` with explicit file enumeration); platform-specific code stays in `src/platform.ts` (state dirs, executable lookup, environment detection) and guarded `/proc` reads in `src/benchmark.ts` (Linux-only, returns null elsewhere). No shell scripts, no hardcoded `/tmp`/`/usr` in app code. Source/data/credentials separation verified: `.gitignore` covers `.env`, `data/`, `*.db*`, OpenCode `service*.json`; secrets are env-config only.
+- **Confirmed portability fixes (from CI run 52520150723's three Windows-26 failures, re-inspected in current code):** (1) `ConversationStore` leaked its DB handle when the schema-version guard threw — on Windows that locks the file (EPERM on cleanup); the guard now closes the DB before throwing. (2) Platform-adapter test asserted POSIX-joined paths (`/xdg/opencode`); expectations now built with `path.join`. (3) Coding workspace-restriction test used literal `/tmp` (nonexistent on Windows → 400 instead of 403); now uses a real existing temp directory outside the roots. Other `/tmp` literals in tests are opaque strings (store/prompt fixtures) and platform-neutral.
+- **Guide:** new short `docs/WINDOWS.md` (bundle transfer from Android, `.env` recreation — never copied, JSON-export-first data move with SQLite-copy alternative and its caveats, OpenCode Windows discovery paths, first-run checklist), linked from `docs/SETUP.md`. Existing data is never overwritten by the guide's procedure.
+- **Verification honesty:** all checks ran on this Android/Termux (Linux) environment only — `npm run typecheck` exit 0, `npm test` **80/80 pass**, `npm run build` exit 0. **Windows support is NOT verified**: the three fixes above are inspection-based and locally regression-tested, but no Windows execution or new CI run exists yet (push requires approval). First Windows run should follow the `docs/WINDOWS.md` checklist and record actual results here.
+
 ## Main user flow verification (2026-12-29)
 
 - **Journey traced step by step** (dashboard availability → model choice → start chat/coding → running model + waiting/working/blocked/finished → result/file changes) through the real frontend code and backend.
@@ -83,7 +90,7 @@ Last updated: 2026-12-29
 - **Prepared but not physically validated.** Node built-ins only; `node:path` throughout; `src/platform.ts` isolates platform differences. Physical Windows 11 execution remains **unverified**.
 - **Actual CI evidence (GitHub run 52520150723 on pushed `070988a`, workflow `.github/workflows/ci.yml`, Ubuntu+Windows × Node 22/24/26): FAILED 5 of 6 jobs.** Only `ubuntu-latest` + Node 26 passed.
   - Node 22/24 (Ubuntu and Windows): `node --test dist/test` failed discovery — `Cannot find module '.../dist/test'`. Fixed locally by `scripts/run-tests.mjs` (explicit file enumeration); unverified in CI until pushed.
-  - Windows + Node 26 (discovery worked): 3 tests failed at `070988a` — coding workflow expected 403 got 400; schema/WAL test `EPERM` on temp-dir cleanup; security/platform test expected `/xdg/opencode` in Windows state dirs. **These three are not yet fixed** (outside the audit-fix scope) and must be addressed before claiming Windows-green CI.
+  - Windows + Node 26 (discovery worked): 3 tests failed at `070988a` — coding workflow expected 403 got 400; schema/WAL test `EPERM` on temp-dir cleanup; security/platform test expected `/xdg/opencode` in Windows state dirs. These three were addressed in the Windows handoff pass below (DB handle leak on schema-guard throw, POSIX path assertions, `/tmp` literal) — fixed in code/tests but still unverified on Windows.
 - Newer local commits (including test-discovery and security fixes) are unpushed, so no newer CI run exists yet.
 
 ## Migration readiness (unchanged)
@@ -92,7 +99,7 @@ Last updated: 2026-12-29
 
 ## Remaining blockers / limitations
 
-- No physical Windows 11 run and no green CI run; Windows-26 test failures from run 52520150723 (coding 400≠403, schema EPERM cleanup, platform XDG dirs) remain unfixed. No real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
+- No physical Windows 11 run and no green CI run; Windows-26 test failures from run 52520150723 (coding 400≠403, schema EPERM cleanup, platform XDG dirs) have targeted fixes but no Windows/CI re-run yet. No real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
 - Verification execution (`POST /api/verify`) remains unimplemented (policies/consent only).
 - MCP/plugin/local-executable runtime execution remains unimplemented (registry/discovery/test only).
 - External calendar integrations remain unimplemented.

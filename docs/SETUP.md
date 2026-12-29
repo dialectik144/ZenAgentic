@@ -39,6 +39,8 @@ termux-wake-unlock
 
 ## Windows 11 (PowerShell)
 
+Short handoff checklist (bundle transfer, credential separation, first-run verification): [WINDOWS.md](WINDOWS.md). Windows support is **not yet verified** — see the verification status there.
+
 ```powershell
 cd C:\path\to\ZenAgentic
 npm ci

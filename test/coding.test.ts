@@ -655,9 +655,10 @@ test("API: coding agent workflow with OpenCode service", async () => {
     assert.equal(options.data.defaultModel.id, "free-model");
     assert.equal(options.text.includes(password), false);
 
-    // Workspace restriction
+    // Workspace restriction: an existing directory outside WORKSPACE_ROOTS
+    // (the temp parent dir — "/tmp" is not an existing path on Windows).
     assert.equal(
-      (await jsonRequest(`${base}/api/coding/options?directory=${encodeURIComponent("/tmp")}`, "GET"))
+      (await jsonRequest(`${base}/api/coding/options?directory=${encodeURIComponent(dir)}`, "GET"))
         .status,
       403,
     );

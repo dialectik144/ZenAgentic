@@ -714,11 +714,15 @@ export class ConversationStore {
     if (existingVersionRow) {
       const existingVersion = Number.parseInt(existingVersionRow.value, 10);
       if (!Number.isInteger(existingVersion) || existingVersion < 1) {
+        this.db.close();
         throw new Error(
           `Invalid ZenAgentic schema version in database: "${existingVersionRow.value}"`,
         );
       }
       if (existingVersion > SCHEMA_VERSION) {
+        // Close first: a leaked handle blocks file deletion/replacement on
+        // Windows (EPERM) and would keep the refused database locked.
+        this.db.close();
         throw new Error(
           `Unsupported ZenAgentic database schema version ${existingVersion}; this build supports up to ${SCHEMA_VERSION}. Upgrade ZenAgentic before opening this database.`,
         );

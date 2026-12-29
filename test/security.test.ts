@@ -536,10 +536,11 @@ test("security/platform adapters: pure request guard and cross-platform state di
     LOCALAPPDATA: "/local",
     APPDATA: "/roam",
   });
-  assert.ok(dirs.includes("/xdg/opencode"));
-  assert.ok(dirs.includes("/home/user/.local/state/opencode"));
-  assert.ok(dirs.includes("/local/opencode/state"));
-  assert.ok(dirs.includes("/local/opencode"));
-  assert.ok(dirs.includes("/roam/opencode"));
-  assert.ok(dirs.includes("/home/user/.config/opencode"));
+  // Expectations built with path.join so they hold on Windows separators too.
+  assert.ok(dirs.includes(join("/xdg", "opencode")));
+  assert.ok(dirs.includes(join("/home/user", ".local", "state", "opencode")));
+  assert.ok(dirs.includes(join("/local", "opencode", "state")));
+  assert.ok(dirs.includes(join("/local", "opencode")));
+  assert.ok(dirs.includes(join("/roam", "opencode")));
+  assert.ok(dirs.includes(join("/home/user", ".config", "opencode")));
 });
