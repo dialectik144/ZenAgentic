@@ -3,6 +3,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PricingTable } from "./pricing.js";
+import type { CodingReviewState } from "./review.js";
 import type { ProviderConfig, ProviderKind, Role } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -312,6 +313,7 @@ export interface CodingSessionRecord {
   recordedCostUsd: number;
   timeoutMs: number;
   runStartedAt: string | null;
+  review: CodingReviewState | null;
 }
 
 export const RUNTIME_KINDS = [
@@ -631,7 +633,7 @@ function importJson(value: unknown, fallback: unknown): string {
 }
 
 /** Current SQLite schema version stored in meta.schema_version. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
@@ -665,6 +667,19 @@ function parseToolPermissions(
     if (value === "allow" || value === "ask" || value === "deny") out[key] = value;
   }
   return out;
+}
+
+function parseReviewState(raw: string | null | undefined): CodingReviewState | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as CodingReviewState;
+    }
+  } catch {
+    /* ignore malformed JSON */
+  }
+  return null;
 }
 
 function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
@@ -1084,7 +1099,8 @@ export class ConversationStore {
         recorded_output_tokens INTEGER NOT NULL DEFAULT 0,
         recorded_cost_usd REAL NOT NULL DEFAULT 0,
         timeout_ms INTEGER NOT NULL DEFAULT 120000,
-        run_started_at TEXT
+        run_started_at TEXT,
+        review_json TEXT NOT NULL DEFAULT 'null'
       );
       CREATE INDEX IF NOT EXISTS idx_coding_sessions_updated ON coding_sessions (updated_at DESC);
 
@@ -1160,6 +1176,7 @@ export class ConversationStore {
     this.ensureColumn("memories", "visibility", "TEXT NOT NULL DEFAULT 'private'");
     this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
     this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
+    this.ensureColumn("coding_sessions", "review_json", "TEXT NOT NULL DEFAULT 'null'");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_usage_task ON usage_events (task_id);");
     // Created after ensureColumn migrations: older databases may lack
     // tasks.parent_task_id until the migration above runs (creating this
@@ -3030,6 +3047,7 @@ export class ConversationStore {
     recorded_cost_usd: number;
     timeout_ms: number;
     run_started_at: string | null;
+    review_json: string | null;
   }): CodingSessionRecord {
     return {
       id: row.id,
@@ -3047,6 +3065,7 @@ export class ConversationStore {
       recordedCostUsd: Number(row.recorded_cost_usd),
       timeoutMs: Number(row.timeout_ms),
       runStartedAt: row.run_started_at,
+      review: parseReviewState(row.review_json),
     };
   }
 
@@ -3064,8 +3083,8 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO coding_sessions (id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at, timeout_ms, run_started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO coding_sessions (id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at, timeout_ms, run_started_at, review_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -3080,6 +3099,7 @@ export class ConversationStore {
         now,
         input.timeoutMs ?? 120000,
         now,
+        "null",
       );
     return this.getCodingSession(input.id)!;
   }
@@ -3088,7 +3108,7 @@ export class ConversationStore {
     const row = this.db
       .prepare(
         `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
-                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at, review_json
          FROM coding_sessions WHERE id = ?`,
       )
       .get(id) as Parameters<ConversationStore["mapCodingSession"]>[0] | undefined;
@@ -3099,7 +3119,7 @@ export class ConversationStore {
     const rows = this.db
       .prepare(
         `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
-                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at, review_json
          FROM coding_sessions ORDER BY updated_at DESC, created_at DESC`,
       )
       .all() as Array<Parameters<ConversationStore["mapCodingSession"]>[0]>;
@@ -3120,6 +3140,7 @@ export class ConversationStore {
       recordedCostUsd?: number;
       timeoutMs?: number;
       runStartedAt?: string | null;
+      review?: CodingReviewState | null;
     },
   ): CodingSessionRecord | null {
     const existing = this.getCodingSession(id);
@@ -3130,7 +3151,7 @@ export class ConversationStore {
         `UPDATE coding_sessions
          SET title = ?, status = ?, latest_prompt = ?, agent = ?, provider_id = ?, model_id = ?,
              recorded_input_tokens = ?, recorded_output_tokens = ?, recorded_cost_usd = ?,
-             timeout_ms = ?, run_started_at = ?, updated_at = ?
+             timeout_ms = ?, run_started_at = ?, review_json = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -3145,6 +3166,7 @@ export class ConversationStore {
         changes.recordedCostUsd ?? existing.recordedCostUsd,
         changes.timeoutMs ?? existing.timeoutMs,
         changes.runStartedAt !== undefined ? changes.runStartedAt : existing.runStartedAt,
+        changes.review !== undefined ? JSON.stringify(changes.review) : JSON.stringify(existing.review),
         now,
         id,
       );
@@ -4719,8 +4741,8 @@ export class ConversationStore {
           `INSERT OR IGNORE INTO coding_sessions
              (id, title, directory, agent, provider_id, model_id, status, latest_prompt,
               created_at, updated_at, recorded_input_tokens, recorded_output_tokens,
-              recorded_cost_usd, timeout_ms, run_started_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              recorded_cost_usd, timeout_ms, run_started_at, review_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of codingSessions) {
           const now = new Date().toISOString();
@@ -4741,6 +4763,7 @@ export class ConversationStore {
               importNumber(row.recordedCostUsd, 0),
               importNumber(row.timeoutMs, 120000),
               importOptText(row.runStartedAt),
+              importJson(row.review, null),
             ).changes,
           );
         }

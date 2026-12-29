@@ -251,7 +251,7 @@ test("agent profile (fixture): selected profile reaches OpenCode — instruction
 
 test("agent profile UI: unsupported options are labelled unavailable/descriptive", () => {
   const app = readFileSync("public/app.js", "utf8");
-  assert.match(app, /stored only — verification execution unavailable/);
+  assert.match(app, /stored only — not wired to automatic verification or task review/);
   assert.match(app, /descriptive only — not enforced/);
   assert.match(app, /descriptive only — enforcement is via Tool permissions/);
   assert.match(app, /automatic verification execution is not implemented/);

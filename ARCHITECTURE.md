@@ -26,7 +26,7 @@ The Mission Control interface must eventually present all of these surfaces from
 | Dashboard | System status, connected/disconnected providers, active/recent tasks, agents, pending approvals/failures, model readiness, integration health, verification status, usage/spend gauges, relationship map | Implemented with real backend state; visual/responsive layout unverified in headless browser |
 | Projects | Project metadata, descriptions, tasks, explicit delegation, dependencies, run/cancel/retry, history and results | Implemented & tested (API/orchestration); visual layout unverified |
 | Chat | Provider-based chat with connection diagnostics and saved conversations | Implemented & tested (fake upstream); live cloud Chat blocked on credentials |
-| Coding Agent | Real OpenCode-backed coding sessions, approvals, diffs, test output, resume, cancel | Implemented & verified live with OpenCode v2.7.0 |
+| Coding Agent | Real OpenCode-backed coding sessions, approvals, diffs, test output, resume, cancel, and manual task review (deterministic checks + explicit model review) | Implemented & verified live with OpenCode v2.7.0; task review tested with disposable project |
 | Agents | Persistent profiles: purpose, instructions, provider/model/registered model, runtime, tool permissions, project/memory scope, budgets, verification policy, concurrency | Implemented & tested; profile-driven execution works for OpenCode runtime |
 | Models | Dedicated view: providers/endpoints (built-in + custom), model profiles (enable/disable, capabilities, limits, pricing, observations), runtimes, free connection checks | Implemented & tested via API; visual layout unverified |
 | Integrations | Unified MCP/OpenCode/local-executable/service/remote-api/plugin/custom registry with lifecycle flags, state checks and graph | Implemented & tested via API; visual layout unverified; non-OpenCode runtime execution planned |
@@ -36,7 +36,7 @@ The Mission Control interface must eventually present all of these surfaces from
 | Memory & relationships | Scoped persistent memory, project filter, provenance/source, visibility; interactive relationship map from real data | Scoped memory and real relationship graph implemented; ranked retrieval/context budgets/selection audit remain planned |
 | Tools / plugins / MCP | Independent enable state, permissions and configuration per tool | Tool registry + unified integration registry implemented; plugin/MCP runtime execution planned |
 | Inbox | Approvals, task completion/failure, errors, system notifications; mark read | Implemented (real application events) |
-| Verification | Optional independent writer–checker review using evidence/tests | Policy registry + remote consent implemented; execution planned (milestone 4) — UI explicitly says unavailable |
+| Verification | Optional independent writer–checker review using evidence/tests | Manual Coding Agent review implemented & tested (deterministic checks + explicit model review from an enabled policy); automatic verification triggers / `POST /api/verify` still planned (milestone 4) |
 | Calendar / integrations | Real task activity timeline; external calendar integrations later | Task activity calendar implemented; external calendar integration planned — no simulated calendar data |
 
 **Rule:** an item may be shown as available only when the underlying endpoint/engine actually supports it. Empty states and "planned" notices are preferred over decorative mock data.
@@ -68,6 +68,7 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Real Chat inference with DeepSeek / OpenAI / Claude / local Qwen | **Blocked** | Blocked on user-supplied cloud API key or a running local model server; no credentials in this environment. Registry-selected chat now preflights provider listing/connection and rejects unavailable selections clearly (no substitution) — `test/model-selection.test.ts` (fixtures) + live disconnected check 2026-12-29 |
 | Truthful model selection in execution (chat preflight; agent registry/override pinning vs recorded fallback; coding session validation against live OpenCode list) | **Tested** (fixtures + live options/disconnected probes) | `test/model-selection.test.ts`; Coding Agent offers only live-listed models (`getCodingOptions` + server-side revalidation on session create); agent execution pins explicit overrides always and registry models when their provider is offered by OpenCode, otherwise records the fallback source in task history; Agents UI labels distinguish pinned vs unpinned |
 | OpenCode Coding Agent session workflow (create, prompt, tools, diffs, tests, outcome) | **Tested** | Automated fake OpenCode v2 tests + live verification with OpenCode v2.7.0 and free model `opencode/deepseek-v4.1-flash-free` |
+| Manual coding-task review (`POST /api/coding/sessions/:id/checks`, `/model-review`): changed-files snapshot + deterministic test/typecheck/lint runs + explicit independent model review | **Tested** (fixtures + real disposable project scripts) / **Unverified** (rendered UI) | `test/review.test.ts`: real failing/passing `npm run test` child processes on a disposable project, diff snapshot, persisted review state, no reviewer configured message, explicit-only model call, evidence validation, failed-check contradiction rejection, cost/usage recording, stale-review reset after re-check; UI source checks only |
 | Coding Agent permission handling (approve once, reject, `always` refused, workspace isolation, credential non-exposure) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live approve/reject checks, 403 outside `WORKSPACE_ROOTS`, password-absence checks |
 | Coding Agent cancellation and concurrency limit | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; live interrupt returned `{interrupted:true}` |
 | Coding Agent session persistence and resume across restart | **Tested** | Live: stopped/restarted temp server, session detail survived, follow-up prompt returned `RESUMED`; store tests |
@@ -87,7 +88,8 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Scoped memory storage, project isolation, visibility filter for local/remote targets | **Tested** | `test/store.test.ts`, `test/orchestration.test.ts`, `test/foundation.test.ts` |
 | Memory provenance display, selective ranked retrieval, context budgets, selection audit UI | **Planned** | Requirements in §6 and milestone 5 |
 | Verification policies + remote-review consent validation | **Tested** | `test/orchestration.test.ts` |
-| Verification execution (`POST /api/verify`) | **Planned** | Milestone 4; not implemented |
+| Manual task review (deterministic checks + explicit model review) | **Tested** | `test/review.test.ts`; `src/review.ts`; enabled policy with reviewer model/agent selects the reviewer; no automatic/paid calls |
+| Automatic verification execution / `POST /api/verify` / automatic triggers | **Planned** | Milestone 4; not implemented (manual Coding Agent review exists) |
 | Task routing resolution (`/api/routing/resolve`) | **Tested** | `test/orchestration.test.ts`; automatic dispatch is Planned |
 | Automatic task routing / dispatch | **Planned** | Manual task-tree execution implemented; routing-rule-driven dispatch is planned |
 | Plugin/MCP runtime execution | **Planned** | Unified integration registry exists with lifecycle/test checks; no MCP/plugin tool execution loop yet |
@@ -143,6 +145,7 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
 | `src/config.ts` | Load `.env` + process env; define 4 built-in providers; parse `WORKSPACE_ROOTS` and `MODEL_PRICING` | Implemented |
 | `src/pricing.ts` | Parse `MODEL_PRICING` JSON; estimate USD cost from prompt/completion tokens | Implemented |
 | `src/providers.ts` | `Backend` interface + registry (`registerBackend`, `getBackend`); OpenAI-compatible and Anthropic chat and connection checks; model-availability verification; minimal inference test | Implemented |
+| `src/review.ts` | Deterministic task-review checks (fixed `npm run test/typecheck/lint` allowlist, no shell, bounded timeout/output), review prompt construction, strict evidence-validating response parser | Implemented & tested (`test/review.test.ts`) |
 | `src/routing.ts` | Pure deterministic routing: gates (enabled, provider availability/live status, privacy/local-only, declared capabilities, context limit, budget) before cost/latency optimisation; manual/low_cost/low_latency/local_only/privacy_restricted strategies; fallbacks; escalation recommendations; per-candidate explanations | Implemented & tested (`test/model-management.test.ts`) |
 | `src/budget.ts` | `BudgetTracker` in-flight reservations + `checkBudgetOrThrow` aggregate/per-task limits, pending spend, unknown-pricing blocking | Implemented & tested |
 | `src/opencode.ts` | Discover running OpenCode service via env or `service.json`/`service-*.json`; Basic auth `opencode:<password>` in memory only; typed wrapper for OpenCode v2 API; `CODING_PERMISSIONS`; permission risk assessment; never starts/restarts OpenCode | Implemented (tested with OpenCode v2.7.0) |
@@ -208,7 +211,8 @@ Effective orchestration applies the most restrictive policy across the root→ta
 - Seeded default policy `verify-default` is **disabled** and requires no model. Verification is optional and does not require a frontier model.
 - Remote reviewer guard: selecting a cloud/remote model for review is rejected unless `allowRemoteReview: true` is explicitly set.
 - API: `GET/POST /api/registry/verification-policies`, `PATCH/DELETE /api/registry/verification-policies/:id`.
-- Actual automatic verification calls are **planned** (the policy storage, consent invariant and evidence fields are implemented).
+- **Manual review (implemented):** Coding Agent (`POST /api/coding/sessions/:id/checks` then `/model-review`) runs available deterministic `test`/`typecheck`/`lint` npm scripts first without a shell/timeout bounded, snapshots the changed-files diff, and only then allows an explicit model review request. The reviewer is the first enabled policy with a reviewer model (or reviewer agent model); no enabled policy means the UI says plainly that no reviewer is configured. Model review is a pure chat call (no tools/file edits), wrapped untrusted diff/check evidence, must return JSON issues each with specific evidence, and is rejected if it omits evidence or claims tests passed while deterministic checks failed. Paid/remote calls require explicit click + `allowRemoteReview`; usage is recorded (`source: review`). Review state persists in `coding_sessions.review_json` (schema v5).
+- **Still planned:** automatic verification triggers (`always`/`on_code_change`) and `POST /api/verify` writer–checker execution for arbitrary tasks.
 
 ### 3.7 Unified integration registry (`integrations`)
 Persistent registry for MCP servers/tools, OpenCode, local executables and services, remote APIs, plugins and future custom adapters (`/api/integrations`, `/api/integrations/:id`, `/api/integrations/:id/test`):
@@ -334,13 +338,14 @@ Memory is treated as a dedicated subsystem, not a generic text field.
 - Untrusted content can never override permissions, the permission policy, or the user's explicit instructions. Permission checks are enforced by the ZenAgentic server and the execution backend (OpenCode), never by prompt text or model output. A model output cannot grant itself or another agent permissions.
 - Approvals are explicit and one-time (`once` / `reject`); no content can auto-approve or persist an `always` rule through ZenAgentic.
 - Tool output is escaped when rendered (`public/app.js` uses `esc()` for all dynamic HTML) and is never interpreted as application configuration.
-- Future plugin/MCP runtime and verification prompts must keep system/developer/user instruction layers separate from untrusted evidence and must never forward secrets or unscoped private memory.
+- Task-review prompts keep reviewer instructions separate from delimited untrusted diff/check evidence; future plugin/MCP runtime and automatic verification prompts must do the same and never forward secrets or unscoped private memory.
 
 ## 8. API surface (current)
 
 Existing: `/api/health`, `/api/providers*`, `/api/dashboard`, `/api/projects*`, `/api/tasks*`, `/api/agents*`, `/api/memories*`, `/api/inbox*`, `/api/usage`, `/api/errors`, `/api/export`, `/api/backup`, `/api/conversations*`, `/api/chat`, `/api/system`, `/api/coding/*`.
 
 Added for orchestration: `/api/registry`, `/api/registry/providers/:id`, `/api/registry/models*`, `/api/registry/runtimes*`, `/api/registry/tools*`, `/api/registry/verification-policies*`, `/api/registry/routing-rules*`, `/api/registry/orchestration`, `/api/routing/resolve`, `/api/memories/context`.
+Added for task review: `/api/coding/sessions/:id/checks` (POST, deterministic checks + diff snapshot), `/api/coding/sessions/:id/model-review` (POST, explicit independent model review); session detail returns `review` and `reviewer` configuration.
 
 Added for distributed execution: `/api/workers` (admin CRUD + revoke), `/api/workers/register` (enrolment token), worker-authenticated `/api/workers/:id/heartbeat`, `/api/workers/:id/tasks/lease`, `/api/workers/:id/tasks/:taskId/events|result|cancel-check`, `/api/remote-tasks*` (create/list/detail/cancel/reconcile), `GET /api/providers/:id/readiness`; dashboard gains `devices`, relationships gain worker/remote-task nodes.
 
@@ -386,7 +391,7 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 | 5.6 | Execution-foundation security & reliability: optional bearer auth, Host/Origin/cross-site guards, non-loopback bind guard, symlink-safe workspace and static containment, cancellation permission cleanup, coding-session list reconciliation, OpenCode per-location snapshot retry | Done |
 | 5.7 | Universal model management & deterministic routing: Ollama + custom provider registry, expanded model profiles (capabilities/limits/pricing/observed metrics), routing engine (manual/low-cost/low-latency/local-only/privacy/fallbacks/escalation), concurrent budget reservations, per-task limits, usage latency/throughput/retries, Mission Control registry UI | Done |
 | 5.8 | Plugins/MCP integration registry, expanded agent profiles, controlled parent-child multi-agent orchestration via OpenCode, permission/memory/budget inheritance, cancellation/failure propagation, restart reconciliation, relationship view | Done (this milestone) |
-| 6 | Browser CRUD polish for registries, automatic verification execution endpoint, routing-rule-driven dispatch, plugin/MCP runtime adapters, parallel execution inside one tree | Planned |
+| 6 | Browser CRUD polish for registries, automatic verification execution endpoint, routing-rule-driven dispatch, plugin/MCP runtime adapters, parallel execution inside one tree | Planned (manual Coding Agent task review implemented meanwhile) |
 | 7 | Agent execution and tool loop (OpenCode/own providers), per-agent model routing, independent verification with evidence and test results | Planned |
 | 8 | Multi-agent orchestration, parallel scheduling, shared project memory injection with privacy checks, cost-aware selection | Planned |
 | 9 | Optional self-hosted VPS/rented GPU runtimes and Windows 11 verification | Planned |

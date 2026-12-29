@@ -36,6 +36,15 @@ import {
   timingSafeEqualStrings,
 } from "./security.js";
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
+import {
+  buildReviewMessages,
+  diffSnapshotsMatch,
+  normalizeReviewDiff,
+  parseModelReviewReport,
+  reviewContradictsChecks,
+  runDeterministicChecks,
+} from "./review.js";
+import type { CodingReviewState, ReviewDiffFile, ReviewIssue } from "./review.js";
 import type { FetchLike } from "./providers.js";
 import {
   AGENT_MEMORY_ACCESS,
@@ -1115,6 +1124,198 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (reviewerAgentId && !store.getAgent(reviewerAgentId)) {
       throw new ProviderError(`Unknown agent: ${reviewerAgentId}`, 400);
     }
+  }
+
+  type ReviewerSelection =
+    | {
+        configured: false;
+        message: string;
+        policyId: string | null;
+        policyName: string | null;
+        modelRegistryId: string | null;
+        providerId: string | null;
+        modelId: string | null;
+        label: string | null;
+        locationClass: LocationClass | null;
+        allowRemoteReview: boolean;
+      }
+    | {
+        configured: true;
+        policy: ReturnType<ConversationStore["getVerificationPolicy"]> & object;
+        model: ModelRecord;
+        provider: ReturnType<typeof resolveProvider> & object;
+        message: string;
+        policyId: string;
+        policyName: string;
+        modelRegistryId: string | null;
+        providerId: string;
+        modelId: string;
+        label: string;
+        locationClass: LocationClass;
+        allowRemoteReview: boolean;
+      };
+
+  function unavailableReviewer(
+    message: string,
+    policy?: ReturnType<ConversationStore["getVerificationPolicy"]> | null,
+  ): ReviewerSelection {
+    return {
+      configured: false,
+      message,
+      policyId: policy?.id ?? null,
+      policyName: policy?.name ?? null,
+      modelRegistryId: policy?.modelRegistryId ?? null,
+      providerId: null,
+      modelId: null,
+      label: null,
+      locationClass: null,
+      allowRemoteReview: policy?.allowRemoteReview ?? false,
+    };
+  }
+
+  function resolveReviewer(): ReviewerSelection {
+    const enabledPolicies = store.listVerificationPolicies().filter((p) => p.enabled);
+    if (enabledPolicies.length === 0) {
+      return unavailableReviewer(
+        "No reviewer configured: enable a verification policy with a reviewer model in Settings.",
+      );
+    }
+    let selectedPolicy: (typeof enabledPolicies)[number] | null = null;
+    for (const policy of enabledPolicies) {
+      if (policy.modelRegistryId || policy.reviewerAgentId) {
+        selectedPolicy = policy;
+        break;
+      }
+    }
+    if (!selectedPolicy) {
+      return unavailableReviewer(
+        "No reviewer configured: enabled verification policies do not specify a reviewer model or reviewer agent.",
+      );
+    }
+    const policy = selectedPolicy;
+    let model: ModelRecord | null = null;
+    if (policy.modelRegistryId) {
+      model = store.getModel(policy.modelRegistryId);
+      if (!model) {
+        return unavailableReviewer(
+          `Reviewer configured in policy "${policy.name}" refers to a missing model profile.`,
+          policy,
+        );
+      }
+    } else if (policy.reviewerAgentId) {
+      const agent = store.getAgent(policy.reviewerAgentId);
+      if (!agent) {
+        return unavailableReviewer(
+          `Reviewer configured in policy "${policy.name}" refers to a missing agent.`,
+          policy,
+        );
+      }
+      if (agent.modelRegistryId) {
+        model = store.getModel(agent.modelRegistryId);
+      } else {
+        const agentProvider = resolveProvider(agent.providerId);
+        const modelId = agent.model || agentProvider?.model || "";
+        if (modelId) {
+          model =
+            store
+              .listModels()
+              .find((m) => m.providerId === agent.providerId && m.modelId === modelId) ?? null;
+        }
+      }
+      if (!model) {
+        return unavailableReviewer(
+          `Reviewer agent "${agent.name}" in policy "${policy.name}" has no matching model profile.`,
+          policy,
+        );
+      }
+    }
+    if (!model) {
+      return unavailableReviewer(
+        `No reviewer configured in policy "${policy.name}": no reviewer model selected.`,
+        policy,
+      );
+    }
+    if (!model.enabled) {
+      return unavailableReviewer(
+        `Reviewer model "${model.label}" (${model.providerId}/${model.modelId}) is disabled.`,
+        policy,
+      );
+    }
+    const providerRecord = store.getProviderConfig(model.providerId);
+    const resolved = providerRecord ? resolveProvider(providerRecord.id) : null;
+    if (!providerRecord || !resolved) {
+      return unavailableReviewer(
+        `Reviewer provider "${model.providerId}" is missing from the provider registry.`,
+        policy,
+      );
+    }
+    if (!providerRecord.enabled) {
+      return unavailableReviewer(
+        `Reviewer provider "${providerRecord.label}" is disabled.`,
+        policy,
+      );
+    }
+    if (!resolved.available) {
+      return unavailableReviewer(
+        `Reviewer provider "${providerRecord.label}" is not configured (missing API key).`,
+        policy,
+      );
+    }
+    const runtime = model.runtimeId
+      ? store.getRuntime(model.runtimeId)
+      : providerRecord.runtimeId
+        ? store.getRuntime(providerRecord.runtimeId)
+        : null;
+    const locationClass = effectiveLocationClass(providerRecord, runtime);
+    if (locationClass !== "local" && !policy.allowRemoteReview) {
+      return unavailableReviewer(
+        `Reviewer model "${model.providerId}/${model.modelId}" is remote (${locationClass}) and policy "${policy.name}" does not allow remote review.`,
+        policy,
+      );
+    }
+    const label = model.label || `${model.providerId}/${model.modelId}`;
+    return {
+      configured: true,
+      policy,
+      model,
+      provider: resolved,
+      message: `Reviewer configured: ${label} (${model.providerId}/${model.modelId}) via policy "${policy.name}"${locationClass !== "local" ? ` · ${locationClass}; remote review explicitly allowed` : ""}.`,
+      policyId: policy.id,
+      policyName: policy.name,
+      modelRegistryId: policy.modelRegistryId,
+      providerId: model.providerId,
+      modelId: model.modelId,
+      label,
+      locationClass,
+      allowRemoteReview: policy.allowRemoteReview,
+    };
+  }
+
+  function publicReviewerView(selection: ReviewerSelection) {
+    return {
+      configured: selection.configured,
+      policyId: selection.policyId,
+      policyName: selection.policyName,
+      modelRegistryId: selection.modelRegistryId,
+      providerId: selection.providerId,
+      modelId: selection.modelId,
+      label: selection.label,
+      locationClass: selection.locationClass,
+      allowRemoteReview: selection.allowRemoteReview,
+      message: selection.message,
+    };
+  }
+
+  async function currentReviewDiff(
+    client: OpenCodeClient,
+    sessionId: string,
+  ): Promise<ReviewDiffFile[]> {
+    const diffResp = await client.getSessionDiff(sessionId);
+    return normalizeReviewDiff(diffResp.data);
+  }
+
+  function publicSessionWithReview(session: CodingSessionRecord) {
+    return { ...session, review: session.review ?? null };
   }
 
   function parseToolPermissionsBody(
@@ -5861,7 +6062,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         };
       });
       sendJson(res, 200, {
-        session: updated,
+        session: publicSessionWithReview(updated),
+        review: updated.review ?? null,
+        reviewer: publicReviewerView(resolveReviewer()),
         opencode: {
           id,
           title: sessionInfo.title ?? updated.title,
@@ -5986,6 +6189,226 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
       }
       sendJson(res, 200, { interrupted: Boolean(result.interrupted), rejectedPermissions });
+      return;
+    }
+
+    const codingChecksMatch = /^\/api\/coding\/sessions\/([^/]+)\/checks$/.exec(path);
+    if (codingChecksMatch && method === "POST") {
+      const id = decodeParam(codingChecksMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const client = await requireAppOpenCodeClient();
+      const [changedFiles, checksResult] = await Promise.all([
+        currentReviewDiff(client, id),
+        runDeterministicChecks(stored.directory),
+      ]);
+      const now = new Date().toISOString();
+      const review: CodingReviewState = {
+        checks: checksResult.checks,
+        checksStatus: checksResult.status,
+        checksRanAt: now,
+        changedFiles,
+        diffCheckedAt: now,
+        modelReview: null,
+        updatedAt: now,
+      };
+      const updated = store.updateCodingSession(id, { review }) ?? stored;
+      sendJson(res, 200, {
+        review,
+        session: publicSessionWithReview(updated),
+        reviewer: publicReviewerView(resolveReviewer()),
+      });
+      return;
+    }
+
+    const codingModelReviewMatch = /^\/api\/coding\/sessions\/([^/]+)\/model-review$/.exec(path);
+    if (codingModelReviewMatch && method === "POST") {
+      const id = decodeParam(codingModelReviewMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const review = stored.review;
+      if (!review || !review.checksRanAt) {
+        throw new ProviderError(
+          "Run deterministic checks before requesting an independent model review.",
+          409,
+        );
+      }
+      const selection = resolveReviewer();
+      if (!selection.configured) {
+        throw new ProviderError(selection.message, 400);
+      }
+      const client = await requireAppOpenCodeClient();
+      const currentDiff = await currentReviewDiff(client, id);
+      if (!diffSnapshotsMatch(currentDiff, review.changedFiles)) {
+        throw new ProviderError(
+          "Changed files differ from the snapshot used for deterministic checks. Run deterministic checks again before requesting a model review.",
+          409,
+        );
+      }
+      const messages = buildReviewMessages({
+        sessionTitle: stored.title,
+        directory: stored.directory,
+        diff: review.changedFiles,
+        checks: review.checks,
+        checksStatus: review.checksStatus,
+      });
+      const provider = { ...selection.provider, model: selection.model.modelId };
+      const price = resolveModelPrice(selection.model, selection.model.modelId, config.pricing);
+      const promptChars = messages.reduce((n, m) => n + m.content.length, 0);
+      const reservation = estimateReservationUsd(
+        price,
+        promptChars,
+        selection.model.outputLimit ?? 1200,
+      );
+      const requestId = randomUUID();
+      const settings = store.getOrchestrationSettings();
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        taskUsage: store.usageForTask(stored.id),
+        settings,
+        reservedUsd: reservation,
+        taskId: stored.id,
+        requestKey: requestId,
+        modelLabel: `${provider.id}/${provider.model}`,
+      });
+      const requestedAt = new Date().toISOString();
+      const startedAt = Date.now();
+      try {
+        const result = await chat(toProviderConfig(provider), messages, fetchImpl, {
+          timeoutMs: selection.policy.timeoutMs,
+          maxTokens: 1200,
+          maxRetries: 0,
+        });
+        const latencyMs = Date.now() - startedAt;
+        recordUsageFor(store, config, result, {
+          source: "review",
+          requestId,
+          taskId: stored.id,
+          price,
+          modelRecord: selection.model,
+          configuredModelId: selection.model.modelId,
+          latencyMs,
+          retries: result.retries ?? 0,
+        });
+        const completedAt = new Date().toISOString();
+        const parsed = parseModelReviewReport(result.reply);
+        let modelReview: NonNullable<CodingReviewState["modelReview"]>;
+        if (!parsed.ok) {
+          modelReview = {
+            status: "invalid",
+            policyId: selection.policyId,
+            policyName: selection.policyName,
+            modelRegistryId: selection.modelRegistryId,
+            providerId: selection.providerId,
+            modelId: selection.modelId,
+            requestedAt,
+            completedAt,
+            summary: "",
+            issues: [],
+            rawReport: result.reply.slice(0, 20_000),
+            error: parsed.error,
+            usage: result.usage,
+            estimatedCostUsd: estimateCostFromPrice(result.usage, price),
+            latencyMs,
+          };
+        } else if (
+          reviewContradictsChecks(parsed.summary, parsed.issues, review.checksStatus)
+        ) {
+          modelReview = {
+            status: "invalid",
+            policyId: selection.policyId,
+            policyName: selection.policyName,
+            modelRegistryId: selection.modelRegistryId,
+            providerId: selection.providerId,
+            modelId: selection.modelId,
+            requestedAt,
+            completedAt,
+            summary: parsed.summary,
+            issues: parsed.issues,
+            rawReport: result.reply.slice(0, 20_000),
+            error:
+              "Reviewer claimed tests passed even though the authoritative deterministic check failed.",
+            usage: result.usage,
+            estimatedCostUsd: estimateCostFromPrice(result.usage, price),
+            latencyMs,
+          };
+        } else {
+          modelReview = {
+            status: "complete",
+            policyId: selection.policyId,
+            policyName: selection.policyName,
+            modelRegistryId: selection.modelRegistryId,
+            providerId: selection.providerId,
+            modelId: selection.modelId,
+            requestedAt,
+            completedAt,
+            summary: parsed.summary,
+            issues: parsed.issues,
+            rawReport: result.reply.slice(0, 20_000),
+            error: "",
+            usage: result.usage,
+            estimatedCostUsd: estimateCostFromPrice(result.usage, price),
+            latencyMs,
+          };
+        }
+        const nextReview: CodingReviewState = {
+          ...review,
+          modelReview,
+          updatedAt: completedAt,
+        };
+        const updated = store.updateCodingSession(id, { review: nextReview }) ?? stored;
+        sendJson(res, 200, {
+          ok: modelReview.status === "complete",
+          review: nextReview,
+          session: publicSessionWithReview(updated),
+          reviewer: publicReviewerView(selection),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const clean = sanitizeMessage(`Model review failed: ${message}`).slice(0, 2000);
+        if (provider.available) {
+          recordProviderFailure(store, provider.id, 502, clean, provider.model);
+        }
+        const failedAt = new Date().toISOString();
+        const modelReview: NonNullable<CodingReviewState["modelReview"]> = {
+          status: "failed",
+          policyId: selection.policyId,
+          policyName: selection.policyName,
+          modelRegistryId: selection.modelRegistryId,
+          providerId: selection.providerId,
+          modelId: selection.modelId,
+          requestedAt,
+          completedAt: failedAt,
+          summary: "",
+          issues: [],
+          rawReport: "",
+          error: clean,
+          latencyMs: Date.now() - startedAt,
+        };
+        const nextReview: CodingReviewState = {
+          ...review,
+          modelReview,
+          updatedAt: failedAt,
+        };
+        const updated = store.updateCodingSession(id, { review: nextReview }) ?? stored;
+        sendJson(res, 502, {
+          error: clean,
+          review: nextReview,
+          session: publicSessionWithReview(updated),
+          reviewer: publicReviewerView(selection),
+        });
+      } finally {
+        budgetTracker.release(requestId);
+      }
       return;
     }
 

@@ -21,9 +21,9 @@ It aims to support open-weight, abliterated, frontier, local, cloud and self-hos
 ### Mission Control interface
 A dark, responsive, glass-surface dashboard with a compact sidebar and mobile slide-out navigation:
 
-1. **Dashboard** — Mission Control operational overview: local/cloud model source switch, live provider status, real workspace statistics, active/recent tasks, agent execution status, pending approvals/failures, model readiness, integration health, verification outcomes (explicitly unavailable execution), recent events/alerts, usage/cost/latency/throughput by model, and an interactive relationship map.
+1. **Dashboard** — Mission Control operational overview: local/cloud model source switch, live provider status, real workspace statistics, active/recent tasks, agent execution status, pending approvals/failures, model readiness, integration health, manual task review outcomes (automatic verification execution still unavailable), recent events/alerts, usage/cost/latency/throughput by model, and an interactive relationship map.
 2. **Chat** — modular provider chat with live connection diagnostics (`Connected` / `Authenticated` / `Inference ready` / `Disconnected` / `Error` / `Not configured`), Test Connection, Test Prompt and saved conversations.
-3. **Coding Agent** — real OpenCode-backed coding sessions with permissions, diffs, test output, cancel and resume (see below).
+3. **Coding Agent** — real OpenCode-backed coding sessions with permissions, diffs, test output, cancel, resume, and manual task review (deterministic checks + optional explicit model review).
 4. **Projects** — projects, tasks, explicit parent-child delegation, handoffs, dependencies, depth inheritance, run/cancel/retry, live history and results.
 5. **Agents** — persistent agent profiles: purpose, instructions, provider/model/registered model, runtime, tool permissions, project/memory scope, context/spending budgets, verification policy and concurrency.
 6. **Models** — provider registry (built-in + custom endpoints), model profiles (capabilities, limits, pricing, observations), runtimes, enable/disable, free connection checks and manual test selection.
@@ -36,7 +36,7 @@ A dark, responsive, glass-surface dashboard with a compact sidebar and mobile sl
 There is intentionally no Prompt Studio or prompting-template subsystem.
 
 ### Operational transparency
-Every surface distinguishes configured vs connected providers, idle/busy/unavailable agents, estimated vs reported vs unknown spending, real OpenCode execution vs fixture tests, pending vs completed verification (verification execution is not implemented), successful vs interrupted/failed tasks, and authorised vs blocked actions. Unknown values are shown as unknown rather than zero. Empty states are preferred over simulated data.
+Every surface distinguishes configured vs connected providers, idle/busy/unavailable agents, estimated vs reported vs unknown spending, real OpenCode execution vs fixture tests, manual vs automatic verification (manual Coding Agent review is implemented; automatic verification execution is not), successful vs interrupted/failed tasks, and authorised vs blocked actions. Unknown values are shown as unknown rather than zero. Empty states are preferred over simulated data.
 
 ### Interactive relationship map
 A lightweight SVG view (no external graph library) renders real stored relationships between agents, models, providers, runtimes, tools, projects, tasks, memories and integrations. It supports focusing by type, selecting a node to inspect its links, and jumping to the relevant configuration view. Links are derived from `GET /api/relationships` (persisted configuration and execution data only).
@@ -58,6 +58,7 @@ A lightweight SVG view (no external graph library) renders real stored relations
 - Discovers the already-running authenticated OpenCode v2 service (env or `service.json`/`service-*.json` across Termux/Linux/macOS/Windows); never starts, restarts or reconfigures it. Per-location model/agent snapshots are retried briefly for brand-new project directories.
 - Credentials stay in OpenCode; the password is read at runtime and never written to ZenAgentic's DB, logs, exports or browser.
 - Select a workspace directory, choose an available model and agent, submit a coding task, watch progress and tool execution, review proposed patches and diffs, approve once or reject sensitive operations, inspect test output and outcomes, cancel, and resume saved sessions.
+- Review step: a finished session shows changed files and test results together. Run deterministic checks (available `test`/`typecheck`/`lint` npm scripts, bounded, no shell) first; then, if an enabled verification policy configures a reviewer model/agent, explicitly request an independent model review. Reviewer calls are never automatic; the reviewer cannot edit files, must cite evidence per issue, and its report is rejected if it omits evidence or claims tests passed when checks failed. With no reviewer configured the UI says so plainly.
 - Workspace-bound session permissions: read/search/git inspection allowed; edits, shell/test commands, sensitive reads and web access require one-time approval; external directories, subagents, browser, skills, Code Mode and image generation are denied by default.
 - Verified live with OpenCode v2.7.0 and a free model: read file → find bug → approve edit → approve `npm test` → tests pass → session persisted across restart.
 
@@ -69,7 +70,7 @@ A lightweight SVG view (no external graph library) renders real stored relations
 - **Unified integration registry** (`/api/integrations`): MCP servers/tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters, each with identity, transport/endpoint/command, auth env reference (never a value), capabilities, permissions, config, installed/configured/enabled flags and persisted last state. Enabled integrations can be tested without inference charges; disabled integrations cannot execute (disabling OpenCode blocks new coding/orchestration runs).
 - **Controlled multi-agent task trees**: explicit delegation (`/api/tasks/:id/delegate`), parent/child tasks, handoffs/results, dependencies, depth limit, per-task workspace, and execution via OpenCode (`/api/tasks/:id/execute`). Children inherit or narrow project/workspace, budgets/context, tool permissions, memory access and privacy. Parent/dependency failure and cancellation propagate; active tasks reconcile on restart. One tree runs deterministically (sequential tasks); separate trees respect `maxParallelSessions`. No recursive agent spawning or unrestricted autonomy.
 - **Agent profiles**: name, role, purpose, description, instructions, provider/model/registered model, runtime, tool permissions (`name=allow|ask|deny`), project ids, memory access (`none`/`project`/`all`), context budget, spending limit, verification policy and concurrency.
-- Verification policies are optional and off by default; selecting a remote reviewer model requires explicit `allowRemoteReview: true`. Automatic verification execution is planned, not implemented.
+- Verification policies are optional and off by default; selecting a remote reviewer model requires explicit `allowRemoteReview: true`. Enabled policies configure the manual Coding Agent reviewer; automatic verification triggers and `POST /api/verify` are still planned, not implemented.
 - Memory scoping: `GET /api/memories/context` returns only memories safe for the target (`private` never goes to remote targets; `project` only within its project).
 - Safe JSON **export and restore** in Settings/API (transactional, merge or confirmed replace, never replaces the active database file).
 
@@ -111,7 +112,7 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node scripts/run-tests.mjs (70 tests)
+npm test              # build + node scripts/run-tests.mjs (84 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 npm run benchmark -- --help   # local inference benchmark CLI (requires a running local endpoint)
@@ -133,6 +134,7 @@ ZenAgentic/
 │   ├── routing.ts     # Deterministic model eligibility/strategy routing
 │   ├── budget.ts      # In-flight reservations + spend limits
 │   ├── orchestrator.ts# Tool policy intersection, memory scoping, delegated prompts
+│   ├── review.ts      # Deterministic checks + explicit model review helpers
 │   ├── security.ts    # Host/Origin/bearer-token request guard
 │   ├── platform.ts    # Cross-platform detection + OpenCode state dirs
 │   ├── opencode.ts    # OpenCode v2 client, discovery, permissions
@@ -150,7 +152,7 @@ ZenAgentic/
 
 - No cloud API keys or local model server are configured in this workspace; live Chat inference is pending user credentials (Coding Agent live-tested through OpenCode with a free model).
 - Controlled multi-agent execution is implemented for explicit parent-child task trees via OpenCode; there is no autonomous/recursive spawning, and tasks inside one tree run sequentially (separate trees respect `maxParallelSessions`).
-- Automatic verification execution is not implemented (policy storage/consent only).
+- Automatic verification triggers / `POST /api/verify` are not implemented; manual Coding Agent review (deterministic checks + explicit model review) is implemented.
 - Task routing can be previewed and used for Chat via `routeTaskType`; routing-rule-driven automatic dispatch of project tasks is not implemented yet.
 - Plugin/MCP registry entries support configuration, discovery and safety checks only; no MCP/plugin tool execution loop yet.
 - Local executables/services integrations are discovery-only; only OpenCode is executed as an agent runtime.

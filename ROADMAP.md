@@ -107,7 +107,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [x] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
 - [x] Authentication and security foundations are designed, implemented and tested before expanding model orchestration: single-user optional bearer token (`ZENAGENTIC_AUTH_TOKEN`), loopback-only Host/bind guards, Origin/Sec-Fetch-Site checks, request limits, secret handling, symlink-safe workspace/static containment (`test/security.test.ts`). Multi-user accounts/roles are not required for the local-first single-user model.
 
-## 4. Optional writer–checker verification — PLANNED (policy foundation exists)
+## 4. Optional writer–checker verification — PARTIAL (manual coding review implemented; automatic execution planned)
 **Depends on:** milestone 3.
 
 **Implemented foundations**
@@ -115,8 +115,10 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - Remote reviewer model requires explicit `allowRemoteReview: true`.
 - UI list/toggle/add policy; default policy disabled and requires no frontier model.
 
+**Implemented (manual coding-session review)**: deterministic `test`/`typecheck`/`lint` checks first + diff snapshot, explicit-only independent reviewer resolved from an enabled policy (no reviewer = plain message), evidence-required JSON findings, rejection of failed-check contradiction, persisted review state/usage (`test/review.test.ts`, schema v5).
+
 **Remaining acceptance criteria**
-- [ ] `POST /api/verify` (or equivalent) runs a separate reviewer model against statement/code/evidence/test results.
+- [ ] General `POST /api/verify` runs a separate reviewer model against arbitrary task statement/code/evidence/test results (manual coding-session review exists; automatic trigger paths do not).
 - [ ] Reviewer model must differ from the producing model; no frontier model is required by default.
 - [ ] Verification is skipped unless a matching enabled policy requests it.
 - [ ] Private/project memory is filtered by `selectMemoryContext` before any remote reviewer prompt.

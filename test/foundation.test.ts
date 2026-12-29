@@ -260,14 +260,21 @@ test("foundation: package metadata, cross-platform test script and OpenCode disc
   assert.match(ci, /windows-latest/);
   assert.match(ci, /node: \[22, 24, 26\]/);
 
-  // Process launching is not used by the application (no child_process in src/).
+  // Process launching is limited to the deterministic task-review runner
+  // (src/review.ts), which must use spawn without a shell and a fixed script
+  // allowlist. All other src modules must not spawn processes.
   for (const file of readdirSync("src").filter((f) => f.endsWith(".ts"))) {
+    if (file === "review.ts") continue;
     assert.equal(
       readFileSync(join("src", file), "utf8").includes("child_process"),
       false,
       `${file} should not spawn processes`,
     );
   }
+  const reviewSrc = readFileSync(join("src", "review.ts"), "utf8");
+  assert.match(reviewSrc, /shell: false/);
+  assert.equal(reviewSrc.includes("shell: true"), false);
+  assert.match(reviewSrc, /DETERMINISTIC_SCRIPTS = \["test", "typecheck", "lint"\]/);
 
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-paths-"));
   try {
@@ -389,8 +396,8 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
   const backupPath = join(dir, "backup.db");
   try {
     const store = new ConversationStore(dbPath);
-    assert.equal(store.schemaVersion, 4);
-    assert.equal(store.exportData().schemaVersion, 4);
+    assert.equal(store.schemaVersion, 5);
+    assert.equal(store.exportData().schemaVersion, 5);
 
     const project = store.createProject("WAL Project", "desc");
     const task = store.createTask({ title: "WAL Task", projectId: project.id });
@@ -415,7 +422,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
       assert.equal(backup.listMemories()[0]!.title, "WAL Memory");
       assert.equal(backup.usageSummary().requests, 1);
       assert.equal(backup.errorCount(), 1);
-      assert.equal(backup.schemaVersion, 4);
+      assert.equal(backup.schemaVersion, 5);
     } finally {
       backup.close();
     }
@@ -428,7 +435,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     const migrated = new ConversationStore(dbPath);
     try {
       assert.equal(migrated.listProjects()[0]!.name, "WAL Project");
-      assert.equal(migrated.schemaVersion, 4);
+      assert.equal(migrated.schemaVersion, 5);
     } finally {
       migrated.close();
     }
@@ -437,7 +444,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
       .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
       .get() as { value: string };
     rawCheck.close();
-    assert.equal(versionRow.value, "4");
+    assert.equal(versionRow.value, "5");
 
     // A future schema version must be refused instead of being opened/mutated.
     const rawFuture = new DatabaseSync(dbPath);
@@ -445,7 +452,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     rawFuture.close();
     assert.throws(
       () => new ConversationStore(dbPath),
-      /Unsupported ZenAgentic database schema version 999; this build supports up to 4/,
+      /Unsupported ZenAgentic database schema version 999; this build supports up to 5/,
     );
 
     // Incompatible export schema versions are rejected; legacy exports without one still import.
@@ -453,7 +460,7 @@ test("store: schema version guard, migration, incompatible export and WAL-consis
     try {
       assert.throws(
         () => memory.importData({ schemaVersion: 999, projects: [] }),
-        /Unsupported export schema version 999; this build supports up to 4/,
+        /Unsupported export schema version 999; this build supports up to 5/,
       );
       assert.throws(
         () => memory.importData({ schemaVersion: "two", projects: [] }),

@@ -132,6 +132,7 @@ const state = {
     gitStatus: null,
     gitDiff: null,
     gitDiffMode: "working",
+    reviewBusy: null,
   },
 };
 
@@ -1047,9 +1048,10 @@ function renderDashboard() {
         <dl class="kv">
           <dt>Policies configured</dt><dd>${verificationPolicies.length}</dd>
           <dt>Policies enabled</dt><dd>${verificationPolicies.filter((p) => p.enabled).length}</dd>
-          <dt>Verification runs</dt><dd>Not available yet</dd>
+          <dt>Task reviews run</dt><dd>${codingSessions.filter((s) => s.review && s.review.checksRanAt).length}</dd>
+          <dt>Model reviews requested</dt><dd>${codingSessions.filter((s) => s.review && s.review.modelReview).length}</dd>
         </dl>
-        <div class="empty-state" style="margin-top:0.5rem"><strong>Verification execution is not implemented yet</strong>Policies and remote-review consent are stored, but <code>POST /api/verify</code> does not exist yet, so there are no pending or completed verification outcomes to show.</div>
+        <div class="empty-state" style="margin-top:0.5rem"><strong>Manual task review lives in Coding Agent</strong>Finished coding sessions show changed files, deterministic check results and review state together; an independent model review is requested explicitly when an enabled policy has a reviewer model. Automatic verification triggers are not implemented yet.</div>
       </div>
 
       <div class="card">
@@ -2249,7 +2251,7 @@ function renderAgents() {
           <div class="field">
             <label for="agentVerificationPolicy">Verification policy</label>
             <select id="agentVerificationPolicy">${verificationOptions}</select>
-            <span class="hint">Stored assignment only — automatic verification execution is not implemented.</span>
+            <span class="hint">Stored assignment only — manual Coding Agent review uses enabled verification policies.</span>
           </div>
         </div>
         <div class="field" style="margin-top: 0.65rem">
@@ -2304,7 +2306,7 @@ function renderAgents() {
                   ? Object.entries(a.toolPermissions).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join(" ")
                   : `<span class="muted">inherit global</span>`
               }</dd>
-              <dt>Verification</dt><dd>${a.verificationPolicyId ? `${esc(a.verificationPolicyId)} <span class="muted">(stored only — verification execution unavailable)</span>` : "none"}</dd>
+              <dt>Verification</dt><dd>${a.verificationPolicyId ? `${esc(a.verificationPolicyId)} <span class="muted">(stored only — not wired to automatic verification or task review)</span>` : "none"}</dd>
               <dt>Permission labels</dt><dd>${
                 a.permissions && a.permissions.length > 0
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
@@ -3054,7 +3056,7 @@ function renderSettings() {
       <dl class="kv">
         <dt>Version</dt><dd>${esc(state.health?.version || "0.1.0")}</dd>
         <dt>Server</dt><dd>Local Node.js server on this device</dd>
-        <dt>AI execution</dt><dd>Chat, provider tests, Coding Agent (OpenCode), controlled task-tree execution via OpenCode, and remote workers are implemented; automatic verification execution is not yet implemented.</dd>
+        <dt>AI execution</dt><dd>Chat, provider tests, Coding Agent (OpenCode), controlled task-tree execution via OpenCode, manual task review (deterministic checks + optional explicit model review) and remote workers are implemented; automatic verification execution is not yet implemented.</dd>
       </dl>
     </div>
   `;
@@ -3162,7 +3164,7 @@ function registrySectionHtml(registry) {
       <h3 class="card-title">Universal orchestration foundation</h3>
       <p class="hint">
         Separate registries hold providers/endpoints, models, runtimes, agents, tools/plugins/MCP, integrations and verification policies.
-        Controlled parent-child task orchestration through OpenCode is implemented; automatic verification execution is <strong>not implemented yet</strong>.
+        Controlled parent-child task orchestration through OpenCode and manual Coding Agent task review are implemented; automatic verification execution is <strong>not implemented yet</strong>.
         Enforced today: provider/model/integration enable switches, concurrency limit, per-session timeout, aggregate and per-task spending limits,
         tool/agent permission intersection, per-agent model assignment and privacy-scoped memory context.
       </p>
@@ -3393,7 +3395,7 @@ function registrySectionHtml(registry) {
       <div class="grid two-col" style="margin-top: 0.75rem">
         <div class="item-card">
           <strong class="item-title">Verification policies</strong>
-          <p class="hint">Selective independent verification is switchable per policy and does not require a frontier model. Remote reviewer models require explicit consent. Automatic verification execution is not implemented yet.</p>
+          <p class="hint">Manual Coding Agent review uses the first enabled policy with a reviewer model (you can also point a policy at a reviewer agent). Remote reviewer models require explicit consent. Paid/external review calls are never automatic; automatic verification execution is not implemented yet.</p>
           <div class="stack">
             ${
               policies.length === 0
@@ -4620,35 +4622,168 @@ function codingPermissionsHtml(permissions) {
     </div>`;
 }
 
+function reviewDiffKey(diff) {
+  return JSON.stringify(
+    (diff || []).map((d) => [
+      d.file || "",
+      d.status || "",
+      Number(d.additions || 0),
+      Number(d.deletions || 0),
+      d.patch || "",
+    ]),
+  );
+}
+
+function codingDiffEntriesHtml(diff, emptyText) {
+  if (!diff || diff.length === 0) {
+    return `<div class="empty-state">${esc(emptyText)}</div>`;
+  }
+  return diff
+    .map(
+      (d) => `
+      <div class="diff-entry">
+        <div class="row spread">
+          <span class="item-title mono">${esc(d.file)}</span>
+          <span class="item-meta small muted">${esc(d.status)} · +${esc(d.additions)} −${esc(d.deletions)}</span>
+        </div>
+        <pre class="code-block">${esc(d.patch || "")}</pre>
+      </div>`,
+    )
+    .join("");
+}
+
+function codingChecksHtml(review) {
+  if (!review || !review.checksRanAt) {
+    return `<div class="empty-state"><strong>Deterministic checks not run yet</strong>Run deterministic checks to execute the workspace's available test/typecheck/lint scripts. An independent model review can only be requested after deterministic checks.</div>`;
+  }
+  const checks = review.checks || [];
+  if (checks.length === 0) {
+    return `<div class="empty-state"><strong>No deterministic checks available</strong>No test, typecheck or lint script was found in the workspace package.json (checks ran at ${esc(formatDate(review.checksRanAt))}).</div>`;
+  }
+  return `
+    <div class="small muted" style="margin-bottom:0.4rem">Checks ran at ${esc(formatDate(review.checksRanAt))} · overall status: <strong>${esc(review.checksStatus)}</strong></div>
+    <div class="stack">
+      ${checks
+        .map((c) => {
+          const cls = c.status === "passed" ? "COMPLETED" : "FAILED";
+          return `
+          <div class="item-card">
+            <div class="row spread">
+              <span class="item-title mono">${esc(c.command)}</span>
+              <span class="chip ${cls}">${esc(c.status)}</span>
+            </div>
+            <span class="item-meta">
+              <span>exit code: ${esc(c.exitCode === null ? "none" : c.exitCode)}</span>
+              <span>${esc(c.durationMs)} ms</span>
+              ${c.timedOut ? `<span>timed out</span>` : ""}
+              ${c.outputTruncated ? `<span>output truncated</span>` : ""}
+              <span>ran ${esc(formatDate(c.ranAt))}</span>
+            </span>
+            <pre class="code-block">${esc(c.output || "(no output)")}</pre>
+          </div>`;
+        })
+        .join("")}
+    </div>`;
+}
+
+function codingModelReviewHtml(detail, review, hasChecks) {
+  const reviewer = detail.reviewer || {
+    configured: false,
+    message: "No reviewer configured: enable a verification policy with a reviewer model in Settings.",
+  };
+  const busy = state.coding.reviewBusy === "model";
+  if (!reviewer.configured) {
+    const msg = String(reviewer.message || "No reviewer configured.");
+    const plain = /^No reviewer configured/i.test(msg);
+    const rest = plain ? msg.replace(/^No reviewer configured:\s*/i, "") : msg;
+    return `
+      <div class="notice" id="codingReviewerNotice">
+        <strong>${plain ? "No reviewer configured." : "Reviewer unavailable."}</strong> ${esc(rest)}
+      </div>
+      ${review?.modelReview ? codingModelReviewResultHtml(review.modelReview) : ""}`;
+  }
+  const modelReview = review?.modelReview || null;
+  return `
+    <div class="row spread" style="align-items:flex-start;gap:0.6rem">
+      <div>
+        <strong>Independent model review</strong>
+        <div class="small muted">${esc(reviewer.message || "")}</div>
+      </div>
+      <button type="button" class="btn sm" id="codingModelReviewBtn" ${!hasChecks || state.coding.reviewBusy ? "disabled" : ""}>${busy ? "Reviewing…" : "Request independent model review"}</button>
+    </div>
+    <p class="hint">Explicit request only — never runs automatically. Sends the changed-files diff and deterministic check results to <span class="mono">${esc(reviewer.providerId)}/${esc(reviewer.modelId)}</span>${reviewer.locationClass && reviewer.locationClass !== "local" ? ` (${esc(reviewer.locationClass)}; remote review explicitly allowed)` : ""}. The reviewer cannot edit files or change check results; its report is separate from the authoritative deterministic checks.${!hasChecks ? " Run deterministic checks first." : ""}</p>
+    ${modelReview ? codingModelReviewResultHtml(modelReview) : `<div class="small muted">No model review requested yet.</div>`}`;
+}
+
+function codingModelReviewResultHtml(mr) {
+  const meta = `<span class="item-meta"><span>policy: ${esc(mr.policyName || mr.policyId)}</span><span>reviewer: <span class="mono">${esc(mr.providerId)}/${esc(mr.modelId)}</span></span><span>completed ${esc(formatDate(mr.completedAt))}</span>${mr.estimatedCostUsd !== null && mr.estimatedCostUsd !== undefined ? `<span>estimated cost $${Number(mr.estimatedCostUsd).toFixed(4)}</span>` : ""}</span>`;
+  if (mr.status === "failed") {
+    return `<div class="notice" style="margin-top:0.5rem"><strong>Model review failed.</strong> ${esc(mr.error || "Unknown error")}${meta}</div>`;
+  }
+  if (mr.status === "invalid") {
+    return `
+      <div class="notice" style="margin-top:0.5rem">
+        <strong>Review response rejected.</strong> ${esc(mr.error || "Response did not meet the evidence requirements")}${meta}
+        ${mr.rawReport ? `<details><summary>Raw reviewer response (not accepted as findings)</summary><pre class="code-block">${esc(mr.rawReport)}</pre></details>` : ""}
+      </div>`;
+  }
+  const issues = mr.issues || [];
+  return `
+    <div class="item-card" style="margin-top:0.5rem">
+      <div class="row spread">
+        <strong class="item-title">Review report <span class="chip COMPLETED">complete</span></strong>
+      </div>
+      ${meta}
+      <div style="margin-top:0.4rem">${esc(mr.summary || "")}</div>
+      ${
+        issues.length === 0
+          ? `<div class="small muted" style="margin-top:0.4rem">No specific issues reported with evidence.</div>`
+          : `<ul class="policy-list" style="margin-top:0.4rem">${issues
+              .map(
+                (i) => `<li><strong>[${esc(i.severity)}]</strong> ${esc(i.description)}<div class="mono small muted">Evidence: ${esc(i.evidence)}</div></li>`,
+              )
+              .join("")}</ul>`
+      }
+      ${mr.rawReport ? `<details><summary>Raw reviewer response</summary><pre class="code-block">${esc(mr.rawReport)}</pre></details>` : ""}
+    </div>`;
+}
+
 function codingDiffHtml(detail) {
-  const diff = detail.opencode.diff || [];
+  const oc = detail.opencode;
+  const stored = detail.session;
+  const review = detail.review || stored.review || null;
+  const hasChecks = Boolean(review && review.checksRanAt);
+  const liveDiff = oc.diff || [];
+  const snapshotDiff = hasChecks ? review.changedFiles || [] : liveDiff;
+  const staleSnapshot = hasChecks && reviewDiffKey(snapshotDiff) !== reviewDiffKey(liveDiff);
   const gitStatus = state.coding.gitStatus;
   const gitDiff = state.coding.gitDiff;
+  const busy = state.coding.reviewBusy === "checks";
   return `
-    <div class="card section">
+    <div class="card section" id="codingReviewCard">
       <div class="card-head">
-        <h3 class="card-title">File changes (${diff.length})</h3>
+        <div>
+          <h3 class="card-title">Task review: changed files, test results &amp; review state</h3>
+          <div class="small muted">Changed files (${snapshotDiff.length})${hasChecks ? ` · snapshot at deterministic check ${esc(formatDate(review.diffCheckedAt || review.checksRanAt))}` : " · current session diff"}</div>
+        </div>
         <div class="row">
+          <button type="button" class="btn sm primary" id="codingRunChecksBtn" ${state.coding.reviewBusy ? "disabled" : ""}>${busy ? "Running checks…" : "Run deterministic checks"}</button>
           <button type="button" class="btn sm" id="codingGitStatusBtn">Git status</button>
           <button type="button" class="btn sm" id="codingGitDiffBtn">Git diff</button>
         </div>
       </div>
-      ${
-        diff.length === 0
-          ? `<div class="empty-state">No file changes recorded by this session yet.</div>`
-          : diff
-              .map(
-                (d) => `
-          <div class="diff-entry">
-            <div class="row spread">
-              <span class="item-title mono">${esc(d.file)}</span>
-              <span class="item-meta small muted">${esc(d.status)} · +${esc(d.additions)} −${esc(d.deletions)}</span>
-            </div>
-            <pre class="code-block">${esc(d.patch || "")}</pre>
-          </div>`,
-              )
-              .join("")
-      }
+
+      ${staleSnapshot ? `<div class="notice" style="margin-bottom:0.5rem"><strong>Outdated snapshot.</strong> Current session changed files differ from the snapshot tested above. Run deterministic checks again before requesting a model review.</div>` : ""}
+
+      <h4 class="field-label">Changed files (${snapshotDiff.length})</h4>
+      ${codingDiffEntriesHtml(snapshotDiff, "No file changes recorded by this session yet.")}
+
+      <h4 class="field-label" style="margin-top:0.7rem">Deterministic checks</h4>
+      ${codingChecksHtml(review)}
+
+      <h4 class="field-label" style="margin-top:0.7rem">Model review</h4>
+      ${codingModelReviewHtml(detail, review, hasChecks)}
+
       ${
         gitStatus
           ? `<div class="git-result">
@@ -4873,6 +5008,76 @@ function bindCodingSessionEvents() {
         renderCodingSessionArea();
       } catch (err) {
         toast(`Git diff failed: ${err.message}`, "error");
+      }
+    });
+  }
+
+  const runChecksBtn = document.getElementById("codingRunChecksBtn");
+  if (runChecksBtn) {
+    runChecksBtn.addEventListener("click", async () => {
+      if (state.coding.reviewBusy) return;
+      state.coding.reviewBusy = "checks";
+      renderCodingSessionArea();
+      try {
+        const result = await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/checks`,
+          { method: "POST" },
+        );
+        await fetchCodingDetail(sessionId, { silent: true });
+        state.coding.detail = { ...(state.coding.detail || {}), review: result.review, reviewer: result.reviewer };
+        toast(
+          result.review.checksStatus === "none"
+            ? "No deterministic checks available"
+            : `Deterministic checks: ${result.review.checksStatus}`,
+          result.review.checksStatus === "failed" ? "error" : "ok",
+        );
+      } catch (err) {
+        toast(`Deterministic checks failed to run: ${err.message}`, "error");
+      } finally {
+        state.coding.reviewBusy = null;
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+      }
+    });
+  }
+
+  const modelReviewBtn = document.getElementById("codingModelReviewBtn");
+  if (modelReviewBtn) {
+    modelReviewBtn.addEventListener("click", async () => {
+      if (state.coding.reviewBusy) return;
+      state.coding.reviewBusy = "model";
+      renderCodingSessionArea();
+      try {
+        const result = await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/model-review`,
+          { method: "POST" },
+        );
+        await fetchCodingDetail(sessionId, { silent: true });
+        state.coding.detail = {
+          ...(state.coding.detail || {}),
+          review: result.review,
+          reviewer: result.reviewer,
+        };
+        const status = result.review?.modelReview?.status;
+        toast(
+          status === "complete" ? "Model review completed" : `Model review ${status || "finished"}`,
+          status === "complete" ? "ok" : "error",
+        );
+      } catch (err) {
+        try {
+          await fetchCodingDetail(sessionId, { silent: true });
+        } catch {
+          /* keep the error toast */
+        }
+        toast(`Model review failed: ${err.message}`, "error");
+      } finally {
+        state.coding.reviewBusy = null;
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
       }
     });
   }

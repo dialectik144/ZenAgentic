@@ -267,7 +267,7 @@ test("audit: legacy pre-migration database opens and migrates instead of crashin
 
     const store = new ConversationStore(dbPath);
     try {
-      assert.equal(store.schemaVersion, 4);
+      assert.equal(store.schemaVersion, 5);
       const task = store.getTask("legacy-task-1");
       assert.ok(task);
       assert.equal(task!.title, "Legacy task");
