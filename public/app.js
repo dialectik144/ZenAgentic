@@ -409,7 +409,7 @@ function updateGlobalProviderBadge() {
   const label = status ? statusLabel(status.status) : "Not checked";
   const registryModel = state.view === "chat" ? selectedChatRegistryModel() : null;
   const modelLabel = registryModel ? ` / ${registryModel.modelId}` : "";
-  globalProviderBadge.innerHTML = `<span class="dot ${statusDotClass(status?.status)}"></span>${esc(provider.label)}${esc(modelLabel)} · ${esc(label)}`;
+  globalProviderBadge.innerHTML = `<span class="dot ${statusDotClass(status?.status)}"></span><span class="pill-text">${esc(provider.label)}${esc(modelLabel)} · ${esc(label)}</span>`;
 }
 
 function updateSidebarStatus() {

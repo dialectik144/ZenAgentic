@@ -1843,8 +1843,34 @@ details.advanced > summary:hover {
     min-height: 200px;
   }
 
+  .pill-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
   .composer {
     padding: 0.5rem;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .composer textarea {
+    order: -1;
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .composer #chatImageChip {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .composer #send {
+    margin-left: auto;
   }
 
   .kv {

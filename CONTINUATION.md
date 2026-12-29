@@ -5,17 +5,32 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest pushed code commit:** `d4fa5cf` (Windows CRLF test fix, on `b755567`). Local `master` may carry newer unpushed commits — check `git log`/`git status` for live state (at the last code pass: `3af2505`, audit-M1 fix, local only).
-- **GitHub/CI state:** `origin/master` is `d4fa5cf`; CI run `52599372480` on `d4fa5cf` passed all 6 jobs (Ubuntu+Windows × Node 22/24/26). This supersedes the older failed-run notes in the dated sections below (e.g. run `52520150723`).
-- **Working tree:** clean at the start of the latest documentation cleanup (verified via `git status`); live state is always whatever `git status` shows now.
-- **Running process:** the pre-existing ZenAgentic on `http://127.0.0.1:3000` has been **left untouched** by recent passes (OpenCode untouched; existing sessions preserved), and its current build/schema state has not been re-verified in those passes — do not restart it except at a user-chosen moment.
+- **HEAD:** `4dece41` (`Add repository audit findings`), synced with `origin/master` (`0` ahead/behind), plus **unstaged, uncommitted local fixes** from the final integration audit below (not staged, committed, or pushed).
+- **GitHub/CI state:**
+  - Latest run on `4dece41`: GitHub Actions run `52604657349` — **5/6 passed, 1 failed** (`windows-latest × Node 22` failed 1/146 on `test/model-management.test.ts:417`, `TypeError: fetch failed` after 20.68 s; Ubuntu 22/24/26 and Windows 24/26 passed).
+  - Prior run on `dd41522`: run `52602764274` — **5/6 passed, 1 failed** (`windows-latest × Node 24` failed `test/store.test.ts:39` conversation ordering; fixed locally below).
+  - Last all-green CI run: `52599372480` on `d4fa5cf` (6/6 pass) — does **not** verify `3af2505`..`4dece41` or the local unstaged fixes below.
+- **Running process:** any pre-existing ZenAgentic/OpenCode service was left untouched.
 
-## Overview OpenCode false-Ready fix — audit M1 (2026-12-29, local only)
+## Final integration audit + bounded fixes (2026-12-29, unstaged local changes)
+
+- **Audit report:** written to `audit/FINAL_INTEGRATION_AUDIT.md` (preserving `audit/REPOSITORY_AUDIT_2026-12-30.md` untouched as historical evidence). Reconciled end-to-end task contract, clarification (not implemented beyond playbook ambiguity hint), context receipt (post-execution `context_selected` only; no pre-run preview), cost/budget, MCP stdio (manual calls + server-wide `allow` only; not wired to agent loops), verification, playbook proposals, and workload-aware model/subagent selection.
+- **Bounded defects fixed locally (uncommitted):**
+  1. `src/store.ts` + `test/store.test.ts`: added `c.rowid DESC` tie-breaker to `listConversations()` and deterministic tied-timestamp regression test (addresses `dd41522` Windows Node 24 ordering failure).
+  2. `src/playbooks.ts` + `test/playbooks.test.ts`: hardened `resolveInside()` with `realpathSync()` canonical containment and added playbook + toolbox symlink-escape regression tests.
+  3. `public/styles.css` + `public/app.js`: wrapped mobile Chat `.composer` (`≤820px`) so `#input` spans full width above a compact `Attach image` + chip + `Send` row, and wrapped `#globalProviderBadge` text in `<span class="pill-text">` with `text-overflow: ellipsis`.
+- **Verified checks (Ubuntu 24.04 Linux, Node v22.23.5):**
+  - `npm run typecheck` exit 0; `node --check public/app.js` exit 0; `npm run build` exit 0.
+  - Affected suites (`store`, `playbooks`, `playbook-proposals`, `chat-workspace`, `frontend-routes`, `ux-audit-phase1`): **27/27 pass, 0 fail**.
+  - Live headless Chromium on disposable `http://127.0.0.1:3458` (`1440×900` & `390×844`): Overview `CODING RUNTIME (OPENCODE)` confirmed `Enabled — not checked` (`3af2505` M1 fix); mobile topbar pill truncates cleanly (`"Local Qwen · ..."`, no overlap); mobile Chat `#input` is `333px` full width on row 1 with zero horizontal overflow; desktop Chat composer unchanged (`945.6px` single row).
+- **Still unverified:** CI on the new local fixes (uncommitted/unpushed), physical Windows 11 execution, live OpenCode/inference/vision/playbook-dir/remote-worker runs.
+
+## Overview OpenCode false-Ready fix — audit M1 (2026-12-29, historical — committed as `3af2505`)
 
 - **Defect re-verified in current code before fixing:** Overview `codingReady` required only `executionStatus === "available"`, which the server returns for an enabled OpenCode integration whose `lastState` is still `unchecked` (adapter supported+enabled, no live check passed). Result: green `Ready` chip + “Start a coding task” CTA on a machine with no OpenCode reachable (`UX_MASTER_AUDIT.md` M1, live-verified at `6ecfb1e`; unchanged at `d4fa5cf`).
 - **Fix (UI-only, smallest):** `codingReady` now also requires `lastState === "available"`; enabled-but-unchecked shows an `Enabled — not checked` chip (REVIEW styling) with “Run Test in Integrations…” guidance instead of Ready/Start. Server `executionStatus` semantics unchanged (other consumers/tests rely on them). Regression assertions added in `test/overview-shell.test.ts`.
-- **Checks (this phone/Linux, Node v26.15.1):** `node --check public/app.js` pass; `npm run typecheck` pass; affected suites (`overview-shell`, `integrations`) 7/7 pass; full `npm test` **146/146 pass**. Rendered layout **not visually verified** (no browser in this environment) — source/API-level evidence only, as before.
-- **Status:** committed locally on top of `d4fa5cf`; **not pushed** (awaiting explicit user instruction; CI therefore not yet run on this commit — last green CI remains run `52599372480` on `d4fa5cf`). Private playbook untouched; main phone server not restarted.
+- **Checks (this phone/Linux, Node v26.15.1):** `node --check public/app.js` pass; `npm run typecheck` pass; affected suites (`overview-shell`, `integrations`) 7/7 pass; full `npm test` **146/146 pass**. Subsequently visually verified in Chromium at `1440×900` during the final integration audit above.
+- **Status:** pushed on `master` as `3af2505`. Private playbook untouched; main phone server not restarted.
 
 ## Windows CI CRLF test fix (2026-12-29)
 

@@ -1355,7 +1355,7 @@ export class ConversationStore {
         `SELECT c.id, c.title, c.created_at, c.updated_at,
                 (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
          FROM conversations c
-         ORDER BY c.updated_at DESC, c.created_at DESC`,
+         ORDER BY c.updated_at DESC, c.created_at DESC, c.rowid DESC`,
       )
       .all() as Array<{
       id: string;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 
 /**
@@ -110,7 +110,14 @@ export function discoverPlaybooks(dir: string): PlaybookInfo[] {
 function resolveInside(baseDir: string, candidate: string): string | null {
   const base = resolve(baseDir);
   const target = resolve(base, candidate);
-  return target === base || target.startsWith(base + sep) ? target : null;
+  if (target !== base && !target.startsWith(base + sep)) return null;
+  try {
+    const realBase = realpathSync(base);
+    const realTarget = realpathSync(target);
+    return realTarget === realBase || realTarget.startsWith(realBase + sep) ? realTarget : null;
+  } catch {
+    return null;
+  }
 }
 
 export function resolvePlaybookPath(dir: string, playbookId: string): string | null {

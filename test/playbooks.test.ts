@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
@@ -288,6 +288,53 @@ test("playbooks: selection persists across a real store close/reopen; unconfigur
     assert.match(rejected.data.error, /not configured/);
   } finally {
     await close(appServer);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("playbooks: symlinks escaping playbookDir or workspaceDir are rejected", (t) => {
+  const { dir, playbookDir, workspace } = makeFixtures();
+  try {
+    const outsidePlaybook = join(dir, "outside-playbook.md");
+    const outsideSecret = join(dir, "outside-toolbox.txt");
+    writeFileSync(outsidePlaybook, "# Outside Playbook\nOUTSIDE-PLAYBOOK-SECRET\n", "utf8");
+    writeFileSync(outsideSecret, "OUTSIDE-TOOLBOX-SECRET\n", "utf8");
+    const playbookLink = join(playbookDir, "escape.md");
+    const toolboxLink = join(workspace, "escape-toolbox.txt");
+    try {
+      symlinkSync(outsidePlaybook, playbookLink);
+      symlinkSync(outsideSecret, toolboxLink);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EPERM" || code === "EACCES") {
+        t.skip("symlink creation not permitted in this environment");
+        return;
+      }
+      throw err;
+    }
+
+    // Playbook symlink pointing outside PLAYBOOK_DIR must be refused.
+    assert.throws(
+      () => loadPlaybookContext({ playbookDir, playbookId: "escape.md", workspaceDir: workspace }),
+      /Unknown playbook/,
+    );
+
+    // Toolbox symlink pointing outside workspaceDir must be skipped and never read.
+    writeFileSync(
+      join(playbookDir, "symlink-toolbox.md"),
+      "# Symlink Toolbox\n\n## Toolbox\n- `escape-toolbox.txt`\n- `TOOLBOX.md`\n",
+      "utf8",
+    );
+    const loaded = loadPlaybookContext({
+      playbookDir,
+      playbookId: "symlink-toolbox.md",
+      workspaceDir: workspace,
+    });
+    assert.deepEqual(loaded.toolboxFiles.map((f) => f.path), ["TOOLBOX.md"]);
+    assert.ok(loaded.skippedToolboxRefs.includes("escape-toolbox.txt"));
+    const formatted = formatPlaybookContext(loaded);
+    assert.equal(formatted.includes("OUTSIDE-TOOLBOX-SECRET"), false);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

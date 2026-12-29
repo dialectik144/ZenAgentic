@@ -85,3 +85,25 @@ test("appendTurn throws for unknown conversation and rolls back", () => {
     store.close();
   }
 });
+
+test("listConversations orders deterministically when updated_at and created_at tie", () => {
+  const store = new ConversationStore(":memory:");
+  try {
+    const c1 = store.createConversation("First tied");
+    const c2 = store.createConversation("Second tied");
+    const tiedTs = "2026-12-29T12:00:00.000Z";
+    const db = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    db.prepare("UPDATE conversations SET created_at = ?, updated_at = ? WHERE id IN (?, ?)").run(
+      tiedTs,
+      tiedTs,
+      c1.id,
+      c2.id,
+    );
+    const list = store.listConversations();
+    assert.equal(list.length, 2);
+    assert.equal(list[0]!.id, c2.id, "later-inserted row wins on timestamp tie");
+    assert.equal(list[1]!.id, c1.id);
+  } finally {
+    store.close();
+  }
+});
