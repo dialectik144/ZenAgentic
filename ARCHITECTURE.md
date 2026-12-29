@@ -1,12 +1,14 @@
 # ZenAgentic Architecture
 
-ZenAgentic is a local-first, lightweight **universal AI control centre**. It is not just an OpenCode wrapper or a chat app: the long-term goal is one Mission Control workspace that can manage any combination of open-weight, abliterated, frontier, local, cloud, and self-hosted GPU models; multiple concurrently active agents; independently enabled plugins/tools; optional independent verification; and shared project memory.
+ZenAgentic is a local-first, lightweight **universal AI operating environment and Mission Control**. It is not just an OpenCode wrapper or a chat app: the long-term goal is one Mission Control workspace that can manage any combination of open-weight, abliterated, frontier, local, cloud, and self-hosted GPU models; multiple concurrently active agents; independently enabled plugins/tools; optional independent verification; and shared project memory. OpenCode is an important coding execution backend, not the entire product or a permanent dependency for every AI workflow.
+
+Companion documents: [AGENTS.md](AGENTS.md) (agent rules), [CONTINUATION.md](CONTINUATION.md) (verified current state), [ROADMAP.md](ROADMAP.md) (milestones), [docs/SETUP.md](docs/SETUP.md), [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
 This document describes the intended architecture, the registries that separate concerns, the invariants that must hold, and the order in which components are implemented. Items marked **implemented** exist in the codebase with tests; items marked **planned** are documented foundations only and must not be presented as operational.
 
 ## 1. Design principles
 
-1. **Local-first and zero-runtime-dependency** — Node.js 22.5+ built-ins only (`node:http`, `fetch`, `node:sqlite`, `node:test`). Dev dependencies are only `typescript` and `@types/node`. No Docker, no paid hosting, no model downloads required.
+1. **Local-first and zero-runtime-dependency** — Node.js >= 22.13 built-ins only (`node:http`, `fetch`, `node:sqlite`, `node:test`). Dev dependencies are only `typescript` and `@types/node`. No Docker, no paid hosting, no model downloads required.
 2. **Modular registries** — providers/endpoints, models, runtimes, agents/policies, tools/plugins/MCP, and verification policies are separate persisted registries joined by IDs, never collapsed into one model list.
 3. **Attributes are overlapping, not exclusive** — a model can be local + open-weight + abliterated, or cloud + open-weight, or cloud + frontier. They are stored as independent tags/fields rather than mutually exclusive provider types.
 4. **State truthfulness** — availability, authentication, inference readiness and actual running state are separate values. No UI or API ever assumes a model is usable just because it was selected or configured.
@@ -147,7 +149,15 @@ Added for orchestration: `/api/registry`, `/api/registry/providers/:id`, `/api/r
 
 ## 10. Dependencies
 
-Runtime: none (Node 22.5+ built-ins only). Dev: `typescript` (^7.x), `@types/node` (^26). External optional services: an existing authenticated OpenCode v2 service (tested with v2.7.0) and any OpenAI-compatible/Anthropic provider endpoints the user configures.
+Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@types/node` (^26). External optional services: an existing authenticated OpenCode v2 service (tested with v2.7.0) and any OpenAI-compatible/Anthropic provider endpoints the user configures.
+
+## 10a. Backup, export and restore
+
+- `GET /api/export` produces a JSON snapshot of all workspace data (conversations/messages, projects, tasks + history, agents, memories with visibility, inbox, coding sessions, usage events, error records, non-secret provider configs and registries). It never includes API keys or the OpenCode password.
+- `GET /api/backup` writes a consistent SQLite snapshot using `VACUUM INTO` and returns it as a `.db` download.
+- `POST /api/restore` accepts `{ export: <exported JSON>, mode?: "merge" | "replace", confirm?: "REPLACE" }`. It imports inside one SQLite transaction and never replaces the active database file. `merge` keeps existing rows and inserts missing ones by id; `replace` clears workspace data first and requires `confirm: "REPLACE"`. Invalid payloads return HTTP 400 and roll back. Imported data never contains secrets because none are stored or exported.
+- The browser Settings page exposes JSON export, SQLite backup download and merge restore. SQLite file restore is a documented offline procedure (`docs/SETUP.md`).
+- Automated tests in `test/foundation.test.ts` verify merge, replace, rollback on invalid data, preservation of existing rows and absence of secrets using disposable databases.
 
 ## 11. Implementation order
 
@@ -158,7 +168,8 @@ Runtime: none (Node 22.5+ built-ins only). Dev: `typescript` (^7.x), `@types/nod
 | 2 | Model-availability / inference checks, persistent conversation history | Done |
 | 3 | Mission Control UI + SQLite workspace (projects, tasks, agents, memory, inbox, usage, errors, export/backup) | Done |
 | 4 | OpenCode-backed Coding Agent harness (real sessions, approvals, diffs, resume, cancel) | Done & verified live with OpenCode v2.7.0 |
-| 5 | Universal orchestration foundations: separate registries, model enable/disable, tool/plugin registry, verification policies + remote consent, routing rules, memory privacy scoping, concurrency limit, timeout, spending limit | Done (this milestone) |
+| 5 | Universal orchestration foundations: separate registries, model enable/disable, tool/plugin registry, verification policies + remote consent, routing rules, memory privacy scoping, concurrency limit, timeout, spending limit | Done |
+| 5.5 | Foundation & repository intelligence: audit, Node >= 22.13 + cross-platform test script, Windows/Ubuntu CI, hardening `.gitignore`, safe JSON export/restore, documentation consolidation (AGENTS/README/ARCHITECTURE/ROADMAP/CONTINUATION/docs) | Done (this milestone) |
 | 6 | Browser settings CRUD for all registries, routing editor, verification execution endpoint, task→agent→model selection | Planned |
 | 7 | Agent execution and tool loop (OpenCode/own providers), per-agent model routing, independent verification with evidence and test results | Planned |
 | 8 | Multi-agent orchestration, parallel scheduling, shared project memory injection with privacy checks, cost-aware selection | Planned |

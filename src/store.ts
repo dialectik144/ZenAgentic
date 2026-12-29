@@ -321,6 +321,59 @@ export interface OrchestrationSettings {
   updatedAt: string;
 }
 
+export interface ImportCounts {
+  conversations: number;
+  messages: number;
+  projects: number;
+  agents: number;
+  tasks: number;
+  taskEvents: number;
+  memories: number;
+  inbox: number;
+  providerConfigs: number;
+  usageEvents: number;
+  errors: number;
+  codingSessions: number;
+  models: number;
+  runtimes: number;
+  tools: number;
+  verificationPolicies: number;
+  routingRules: number;
+}
+
+function importText(row: Record<string, unknown>, key: string, table: string): string {
+  const value = row[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`Invalid export data: ${table} entry is missing "${key}"`);
+  }
+  return value;
+}
+
+function importOptText(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function importTextOr(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function importOptNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function importNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function importBoolInt(value: unknown, fallback = true): number {
+  const bool = typeof value === "boolean" ? value : fallback;
+  return bool ? 1 : 0;
+}
+
+function importJson(value: unknown, fallback: unknown): string {
+  return JSON.stringify(value ?? fallback);
+}
+
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
 
@@ -1165,30 +1218,35 @@ export class ConversationStore {
     const existing = this.db.prepare("SELECT COUNT(*) AS n FROM agents").get() as { n: number };
     if (Number(existing.n) === 0) {
       const defaults: Array<{
+        id: string;
         name: string;
         role: AgentRole;
         description: string;
         permissions: string[];
       }> = [
         {
+          id: "agent-planner",
           name: "Planner",
           role: "planner",
           description: "Breaks objectives into concrete, ordered tasks.",
           permissions: ["read", "plan"],
         },
         {
+          id: "agent-builder",
           name: "Builder",
           role: "builder",
           description: "Implements approved changes in the workspace.",
           permissions: ["read", "edit"],
         },
         {
+          id: "agent-researcher",
           name: "Researcher",
           role: "researcher",
           description: "Investigates files, code and documentation.",
           permissions: ["read", "search"],
         },
         {
+          id: "agent-reviewer",
           name: "Reviewer",
           role: "reviewer",
           description: "Checks completed work and identifies problems.",
@@ -1197,6 +1255,7 @@ export class ConversationStore {
       ];
       for (const def of defaults) {
         this.createAgent({
+          id: def.id,
           name: def.name,
           role: def.role,
           description: def.description,
@@ -1280,6 +1339,7 @@ export class ConversationStore {
   }
 
   createAgent(input: {
+    id?: string;
     name: string;
     role: AgentRole;
     description?: string;
@@ -1287,7 +1347,7 @@ export class ConversationStore {
     model?: string;
     permissions?: string[];
   }): Agent {
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -2732,6 +2792,593 @@ export class ConversationStore {
         now,
       );
     return this.getOrchestrationSettings();
+  }
+
+  /**
+   * Safely import a ZenAgentic JSON export (the `data` object produced by
+   * exportData). Never touches the database file itself; runs in one
+   * transaction. "merge" keeps existing rows and inserts missing ones;
+   * "replace" clears workspace data first (callers must require confirmation).
+   */
+  importData(
+    data: Record<string, unknown>,
+    options: { mode?: "merge" | "replace" } = {},
+  ): { mode: "merge" | "replace"; counts: ImportCounts } {
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      throw new Error("Invalid export data: expected a JSON object");
+    }
+    const knownKeys = [
+      "conversations",
+      "projects",
+      "tasks",
+      "agents",
+      "memories",
+      "inbox",
+      "providerConfigs",
+      "usageEvents",
+      "errors",
+      "codingSessions",
+      "models",
+      "runtimes",
+      "tools",
+      "verificationPolicies",
+      "routingRules",
+      "orchestrationSettings",
+    ];
+    if (!knownKeys.some((key) => key in data)) {
+      throw new Error("Invalid export data: no recognized ZenAgentic collections found");
+    }
+    const mode: "merge" | "replace" = options.mode === "replace" ? "replace" : "merge";
+    const collection = (key: string): Array<Record<string, unknown>> | null => {
+      const value = data[key];
+      if (value === undefined || value === null) return null;
+      if (!Array.isArray(value)) {
+        throw new Error(`Invalid export data: "${key}" must be an array`);
+      }
+      return value.map((entry) => {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          throw new Error(`Invalid export data: "${key}" entries must be objects`);
+        }
+        return entry as Record<string, unknown>;
+      });
+    };
+
+    const counts: ImportCounts = {
+      conversations: 0,
+      messages: 0,
+      projects: 0,
+      agents: 0,
+      tasks: 0,
+      taskEvents: 0,
+      memories: 0,
+      inbox: 0,
+      providerConfigs: 0,
+      usageEvents: 0,
+      errors: 0,
+      codingSessions: 0,
+      models: 0,
+      runtimes: 0,
+      tools: 0,
+      verificationPolicies: 0,
+      routingRules: 0,
+    };
+
+    const conversations = collection("conversations");
+    const projects = collection("projects");
+    const agents = collection("agents");
+    const tasks = collection("tasks");
+    const memories = collection("memories");
+    const inbox = collection("inbox");
+    const providerConfigs = collection("providerConfigs");
+    const usageEvents = collection("usageEvents");
+    const errors = collection("errors");
+    const codingSessions = collection("codingSessions");
+    const models = collection("models");
+    const runtimes = collection("runtimes");
+    const tools = collection("tools");
+    const verificationPolicies = collection("verificationPolicies");
+    const routingRules = collection("routingRules");
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      if (mode === "replace") {
+        this.db.exec(`
+          DELETE FROM messages;
+          DELETE FROM conversations;
+          DELETE FROM task_events;
+          DELETE FROM tasks;
+          DELETE FROM projects;
+          DELETE FROM memories;
+          DELETE FROM inbox;
+          DELETE FROM coding_permission_notices;
+          DELETE FROM coding_sessions;
+          DELETE FROM usage_events;
+          DELETE FROM error_records;
+          DELETE FROM agents;
+        `);
+        if (models !== null) this.db.exec("DELETE FROM models;");
+        if (runtimes !== null) this.db.exec("DELETE FROM runtimes;");
+        if (tools !== null) this.db.exec("DELETE FROM tools;");
+        if (verificationPolicies !== null) this.db.exec("DELETE FROM verification_policies;");
+        if (routingRules !== null) this.db.exec("DELETE FROM routing_rules;");
+        if (providerConfigs !== null) this.db.exec("DELETE FROM provider_configs;");
+      }
+
+      // Runtimes
+      if (runtimes) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO runtimes (id, name, kind, address, enabled, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of runtimes) {
+          const id = importText(row, "id", "runtimes");
+          const name = importText(row, "name", "runtimes");
+          const kind = importText(row, "kind", "runtimes");
+          if (!RUNTIME_KINDS.includes(kind as RuntimeKind)) {
+            throw new Error(`Invalid export data: unknown runtime kind "${kind}"`);
+          }
+          const now = new Date().toISOString();
+          counts.runtimes += Number(
+            stmt.run(
+              id,
+              name,
+              kind,
+              importTextOr(row.address, ""),
+              importBoolInt(row.enabled, true),
+              importTextOr(row.notes, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Provider configs (non-secret only; always upserted so enabled flags restore)
+      if (providerConfigs) {
+        const stmt = this.db.prepare(
+          `INSERT INTO provider_configs
+             (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             label = excluded.label, kind = excluded.kind, base_url = excluded.base_url,
+             model = excluded.model, requires_api_key = excluded.requires_api_key,
+             enabled = excluded.enabled, updated_at = excluded.updated_at,
+             category = excluded.category, description = excluded.description,
+             api_key_env = excluded.api_key_env, runtime_id = excluded.runtime_id`,
+        );
+        for (const row of providerConfigs) {
+          const id = importText(row, "id", "providerConfigs");
+          const label = importText(row, "label", "providerConfigs");
+          const kind = importText(row, "kind", "providerConfigs");
+          if (kind !== "openai-compatible" && kind !== "anthropic") {
+            throw new Error(`Invalid export data: unknown provider kind "${kind}"`);
+          }
+          const category = row.category === "local" ? "local" : "cloud";
+          counts.providerConfigs += Number(
+            stmt.run(
+              id,
+              label,
+              kind,
+              importText(row, "baseUrl", "providerConfigs"),
+              importText(row, "model", "providerConfigs"),
+              importBoolInt(row.requiresApiKey, false),
+              importBoolInt(row.enabled, true),
+              importTextOr(row.updatedAt, new Date().toISOString()),
+              category,
+              importTextOr(row.description, ""),
+              importOptText(row.apiKeyEnv),
+              importOptText(row.runtimeId),
+            ).changes,
+          );
+        }
+      }
+
+      // Models
+      if (models) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO models
+             (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
+              input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of models) {
+          const now = new Date().toISOString();
+          counts.models += Number(
+            stmt.run(
+              importText(row, "id", "models"),
+              importText(row, "providerId", "models"),
+              importText(row, "modelId", "models"),
+              importText(row, "label", "models"),
+              importBoolInt(row.enabled, true),
+              importJson(row.capabilities, {}),
+              importJson(row.settings, {}),
+              importJson(Array.isArray(row.tags) ? row.tags : [], []),
+              importOptNumber(row.inputPricePer1M),
+              importOptNumber(row.outputPricePer1M),
+              importOptText(row.runtimeId),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Agents
+      if (agents) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO agents
+             (id, name, role, description, provider_id, model, permissions, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of agents) {
+          const id = importText(row, "id", "agents");
+          const name = importText(row, "name", "agents");
+          if (!isAgentRole(row.role)) {
+            throw new Error(`Invalid export data: unknown agent role "${String(row.role)}"`);
+          }
+          const now = new Date().toISOString();
+          counts.agents += Number(
+            stmt.run(
+              id,
+              name,
+              row.role,
+              importTextOr(row.description, ""),
+              importTextOr(row.providerId, "local-qwen"),
+              importTextOr(row.model, ""),
+              importJson(Array.isArray(row.permissions) ? row.permissions : [], []),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Conversations + messages
+      if (conversations) {
+        const convStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at)
+           VALUES (?, ?, ?, ?)`,
+        );
+        const msgStmt = this.db.prepare(
+          `INSERT INTO messages (conversation_id, role, content, provider, model, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const conv of conversations) {
+          const id = importText(conv, "id", "conversations");
+          const now = new Date().toISOString();
+          const changes = Number(
+            convStmt.run(
+              id,
+              importTextOr(conv.title, "New conversation"),
+              importTextOr(conv.createdAt, now),
+              importTextOr(conv.updatedAt, now),
+            ).changes,
+          );
+          counts.conversations += changes;
+          if (changes === 0) continue; // merge: keep existing conversation and its messages
+          const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+          for (const rawMsg of msgs) {
+            const msg = rawMsg as Record<string, unknown>;
+            if (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "system") {
+              throw new Error("Invalid export data: unknown message role");
+            }
+            counts.messages += Number(
+              msgStmt.run(
+                id,
+                msg.role,
+                importText(msg, "content", "messages"),
+                importOptText(msg.provider),
+                importOptText(msg.model),
+                importTextOr(msg.createdAt, now),
+              ).changes,
+            );
+          }
+        }
+      }
+
+      // Projects
+      if (projects) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO projects (id, name, description, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        );
+        for (const row of projects) {
+          const now = new Date().toISOString();
+          counts.projects += Number(
+            stmt.run(
+              importText(row, "id", "projects"),
+              importText(row, "name", "projects"),
+              importTextOr(row.description, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Tasks + history
+      if (tasks) {
+        const taskStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO tasks
+             (id, project_id, agent_id, title, description, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const eventStmt = this.db.prepare(
+          `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
+        );
+        for (const row of tasks) {
+          const id = importText(row, "id", "tasks");
+          if (!isTaskStatus(row.status)) {
+            throw new Error(`Invalid export data: unknown task status "${String(row.status)}"`);
+          }
+          const now = new Date().toISOString();
+          const changes = Number(
+            taskStmt.run(
+              id,
+              importOptText(row.projectId),
+              importOptText(row.agentId),
+              importText(row, "title", "tasks"),
+              importTextOr(row.description, ""),
+              row.status,
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+          counts.tasks += changes;
+          if (changes === 0) continue;
+          const history = Array.isArray(row.history) ? row.history : [];
+          for (const rawEvent of history) {
+            const ev = rawEvent as Record<string, unknown>;
+            counts.taskEvents += Number(
+              eventStmt.run(
+                id,
+                importTextOr(ev.type, "event"),
+                importTextOr(ev.message, ""),
+                importTextOr(ev.createdAt, now),
+              ).changes,
+            );
+          }
+        }
+      }
+
+      // Memories
+      if (memories) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO memories
+             (id, title, content, tags, source, project_id, visibility, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of memories) {
+          const now = new Date().toISOString();
+          const visibility = isMemoryVisibility(row.visibility) ? row.visibility : "private";
+          counts.memories += Number(
+            stmt.run(
+              importText(row, "id", "memories"),
+              importText(row, "title", "memories"),
+              importText(row, "content", "memories"),
+              importJson(Array.isArray(row.tags) ? row.tags : [], []),
+              importTextOr(row.source, ""),
+              importOptText(row.projectId),
+              visibility,
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Inbox
+      if (inbox) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO inbox (id, type, title, message, read, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of inbox) {
+          const type = importText(row, "type", "inbox");
+          if (!(INBOX_TYPES as readonly string[]).includes(type)) {
+            throw new Error(`Invalid export data: unknown inbox type "${type}"`);
+          }
+          counts.inbox += Number(
+            stmt.run(
+              importText(row, "id", "inbox"),
+              type,
+              importText(row, "title", "inbox"),
+              importTextOr(row.message, ""),
+              importBoolInt(row.read, false),
+              importTextOr(row.createdAt, new Date().toISOString()),
+            ).changes,
+          );
+        }
+      }
+
+      // Coding sessions
+      if (codingSessions) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO coding_sessions
+             (id, title, directory, agent, provider_id, model_id, status, latest_prompt,
+              created_at, updated_at, recorded_input_tokens, recorded_output_tokens,
+              recorded_cost_usd, timeout_ms, run_started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of codingSessions) {
+          const now = new Date().toISOString();
+          counts.codingSessions += Number(
+            stmt.run(
+              importText(row, "id", "codingSessions"),
+              importText(row, "title", "codingSessions"),
+              importText(row, "directory", "codingSessions"),
+              importTextOr(row.agent, "build"),
+              importTextOr(row.providerId, "opencode"),
+              importTextOr(row.modelId, ""),
+              importTextOr(row.status, "idle"),
+              importTextOr(row.latestPrompt, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+              importNumber(row.recordedInputTokens, 0),
+              importNumber(row.recordedOutputTokens, 0),
+              importNumber(row.recordedCostUsd, 0),
+              importNumber(row.timeoutMs, 120000),
+              importOptText(row.runStartedAt),
+            ).changes,
+          );
+        }
+      }
+
+      // Usage events
+      if (usageEvents) {
+        const stmt = this.db.prepare(
+          `INSERT INTO usage_events
+             (provider, model, source, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of usageEvents) {
+          counts.usageEvents += Number(
+            stmt.run(
+              importText(row, "provider", "usageEvents"),
+              importText(row, "model", "usageEvents"),
+              importTextOr(row.source, "chat"),
+              importOptNumber(row.promptTokens),
+              importOptNumber(row.completionTokens),
+              importOptNumber(row.totalTokens),
+              importOptNumber(row.estimatedCostUsd),
+              importTextOr(row.createdAt, new Date().toISOString()),
+            ).changes,
+          );
+        }
+      }
+
+      // Error records
+      if (errors) {
+        const stmt = this.db.prepare(
+          `INSERT INTO error_records (provider, status, message, created_at) VALUES (?, ?, ?, ?)`,
+        );
+        for (const row of errors) {
+          counts.errors += Number(
+            stmt.run(
+              importOptText(row.provider),
+              typeof row.status === "number" ? row.status : null,
+              importText(row, "message", "errors"),
+              importTextOr(row.createdAt, new Date().toISOString()),
+            ).changes,
+          );
+        }
+      }
+
+      // Tools / plugins / MCP
+      if (tools) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO tools
+             (id, name, kind, enabled, permissions, config, description, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of tools) {
+          const kind = importText(row, "kind", "tools");
+          if (!TOOL_KINDS.includes(kind as ToolKind)) {
+            throw new Error(`Invalid export data: unknown tool kind "${kind}"`);
+          }
+          const now = new Date().toISOString();
+          counts.tools += Number(
+            stmt.run(
+              importText(row, "id", "tools"),
+              importText(row, "name", "tools"),
+              kind,
+              importBoolInt(row.enabled, true),
+              importJson(row.permissions, {}),
+              importJson(row.config, {}),
+              importTextOr(row.description, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Verification policies
+      if (verificationPolicies) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO verification_policies
+             (id, name, enabled, trigger, model_registry_id, reviewer_agent_id,
+              evidence_required, allow_remote_review, timeout_ms, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of verificationPolicies) {
+          const trigger = importTextOr(row.trigger, "on_request");
+          if (!VERIFICATION_TRIGGERS.includes(trigger as VerificationTrigger)) {
+            throw new Error(`Invalid export data: unknown verification trigger "${trigger}"`);
+          }
+          const now = new Date().toISOString();
+          counts.verificationPolicies += Number(
+            stmt.run(
+              importText(row, "id", "verificationPolicies"),
+              importText(row, "name", "verificationPolicies"),
+              importBoolInt(row.enabled, false),
+              trigger,
+              importOptText(row.modelRegistryId),
+              importOptText(row.reviewerAgentId),
+              importBoolInt(row.evidenceRequired, true),
+              importBoolInt(row.allowRemoteReview, false),
+              importNumber(row.timeoutMs, 120000),
+              importTextOr(row.notes, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Routing rules
+      if (routingRules) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO routing_rules
+             (id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of routingRules) {
+          const now = new Date().toISOString();
+          counts.routingRules += Number(
+            stmt.run(
+              importText(row, "id", "routingRules"),
+              importText(row, "taskType", "routingRules"),
+              importOptText(row.agentId),
+              importOptText(row.modelRegistryId),
+              importBoolInt(row.enabled, true),
+              importTextOr(row.notes, ""),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
+      // Orchestration settings
+      if (
+        typeof data.orchestrationSettings === "object" &&
+        data.orchestrationSettings !== null &&
+        !Array.isArray(data.orchestrationSettings)
+      ) {
+        const os = data.orchestrationSettings as Record<string, unknown>;
+        const maxParallel = importNumber(os.maxParallelSessions, 1);
+        const defaultTimeout = importNumber(os.defaultTimeoutMs, 120000);
+        this.db
+          .prepare(
+            `UPDATE orchestration_settings
+             SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?, updated_at = ?
+             WHERE id = 'default'`,
+          )
+          .run(
+            maxParallel,
+            defaultTimeout,
+            importOptNumber(os.spendingLimitUsd),
+            new Date().toISOString(),
+          );
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+    return { mode, counts };
   }
 
   exportData(): Record<string, unknown> {

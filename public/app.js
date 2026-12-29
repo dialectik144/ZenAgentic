@@ -2071,6 +2071,11 @@ function renderSettings() {
           <button id="backupBtn" type="button" class="btn primary">Download SQLite backup</button>
         </div>
         <p class="hint">Export JSON is human-readable. The SQLite backup is a complete copy of the database file.</p>
+        <div class="form-actions" style="margin-top: 0.6rem">
+          <input id="restoreFile" type="file" accept=".json,application/json" aria-label="JSON export to restore" />
+          <button id="restoreBtn" type="button" class="btn">Restore JSON (merge)</button>
+        </div>
+        <p class="hint">Restore imports conversations, projects, tasks, agents, memory and non-secret configuration from an exported JSON file. Existing records are kept (merge); the active database file is never overwritten.</p>
       </div>
     </div>
 
@@ -2149,6 +2154,37 @@ function renderSettings() {
       await refreshInboxBadge();
     } catch (err) {
       toast(`Backup failed: ${err.message}`, "error");
+    }
+  });
+  document.getElementById("restoreBtn").addEventListener("click", async () => {
+    const fileInput = document.getElementById("restoreFile");
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      toast("Choose an exported JSON file first", "error");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (
+        !window.confirm(
+          "Restore this JSON export into the current workspace? Existing records are kept (merge).",
+        )
+      ) {
+        return;
+      }
+      const result = await api("/api/restore", {
+        method: "POST",
+        body: { export: parsed, mode: "merge" },
+      });
+      const c = result.counts;
+      toast(
+        `Restored: ${c.conversations} chat(s), ${c.projects} project(s), ${c.tasks} task(s), ${c.agents} agent(s), ${c.memories} note(s)`,
+        "ok",
+      );
+      await refreshInboxBadge();
+      await reloadCurrentView();
+    } catch (err) {
+      toast(`Restore failed: ${err.message}`, "error");
     }
   });
   bindRegistryEvents();

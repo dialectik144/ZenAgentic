@@ -43,6 +43,7 @@ import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage, ChatResult } from "./types.js";
 
 const MAX_BODY_BYTES = 1_000_000;
+const MAX_RESTORE_BYTES = 50_000_000;
 const APP_VERSION = "0.1.0";
 
 const MIME: Record<string, string> = {
@@ -77,13 +78,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       throw new ProviderError("Request body too large", 413);
     }
     chunks.push(buf);
@@ -95,8 +96,9 @@ async function readJsonObject(
   req: IncomingMessage,
   res: ServerResponse,
   allowEmpty = false,
+  maxBytes = MAX_BODY_BYTES,
 ): Promise<Record<string, unknown> | null> {
-  const raw = await readBody(req);
+  const raw = await readBody(req, maxBytes);
   if (raw.trim() === "") {
     if (allowEmpty) return {};
     sendJson(res, 400, { error: "Invalid JSON body" });
@@ -1904,6 +1906,46 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     if (path === "/api/errors" && method === "GET") {
       sendJson(res, 200, { errors: store.listErrors(), count: store.errorCount() });
+      return;
+    }
+
+    // --- Restore from JSON export ----------------------------------------
+    if (path === "/api/restore" && method === "POST") {
+      const body = await readJsonObject(req, res, false, MAX_RESTORE_BYTES);
+      if (body === null) return;
+      const mode = body.mode === undefined ? "merge" : body.mode;
+      if (mode !== "merge" && mode !== "replace") {
+        throw new ProviderError('Field "mode" must be "merge" or "replace"', 400);
+      }
+      if (mode === "replace" && body.confirm !== "REPLACE") {
+        throw new ProviderError('Replace mode requires confirm: "REPLACE"', 400);
+      }
+      const exported = body.export;
+      if (typeof exported !== "object" || exported === null || Array.isArray(exported)) {
+        throw new ProviderError('Field "export" must be a JSON object', 400);
+      }
+      const wrapper = exported as Record<string, unknown>;
+      if (wrapper.app !== undefined && wrapper.app !== "ZenAgentic") {
+        throw new ProviderError('Field "export.app" must be "ZenAgentic"', 400);
+      }
+      const data =
+        typeof wrapper.data === "object" &&
+        wrapper.data !== null &&
+        !Array.isArray(wrapper.data)
+          ? (wrapper.data as Record<string, unknown>)
+          : wrapper;
+      let result;
+      try {
+        result = store.importData(data, { mode });
+      } catch (err) {
+        throw new ProviderError(err instanceof Error ? err.message : String(err), 400);
+      }
+      store.createInbox(
+        "system",
+        "Workspace restored",
+        `Restored from JSON export (${mode}): ${result.counts.conversations} conversation(s), ${result.counts.projects} project(s), ${result.counts.tasks} task(s), ${result.counts.agents} agent(s), ${result.counts.memories} memory note(s).`,
+      );
+      sendJson(res, 200, { ok: true, ...result });
       return;
     }
 

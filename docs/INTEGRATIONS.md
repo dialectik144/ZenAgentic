@@ -1,0 +1,133 @@
+# ZenAgentic Integrations
+
+Details for model providers, the OpenCode coding backend, tools/plugins/MCP, and future remote/GPU deployments.
+
+## Provider layer (Chat and Test Prompt)
+
+Implemented in `src/providers.ts` behind a `Backend` interface and registry:
+
+```ts
+interface Backend {
+  kind: "openai-compatible" | "anthropic";
+  chat(provider, messages, fetchImpl, options?: { maxTokens?: number }): Promise<ChatResult>;
+  check(provider, fetchImpl): Promise<CheckResult>;
+}
+```
+
+Built-in providers (`src/config.ts`):
+
+| Provider id | Label | Kind | Category | Default base URL | Default model | API key env |
+| --- | --- | --- | --- | --- | --- | --- |
+| `local-qwen` | Local Qwen | `openai-compatible` | `local` | `http://127.0.0.1:8080/v1` | `qwen2.5-7b-instruct` | none (`LOCAL_API_KEY` default `not-needed`) |
+| `deepseek` | DeepSeek | `openai-compatible` | `cloud` | `https://api.deepseek.com` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
+| `openai` | OpenAI | `openai-compatible` | `cloud` | `https://api.openai.com/v1` | `gpt-4o-mini` | `OPENAI_API_KEY` |
+| `claude` | Claude (Anthropic) | `anthropic` | `cloud` | `https://api.anthropic.com` | `claude-3-5-haiku-latest` | `CLAUDE_API_KEY` |
+
+- **OpenAI-compatible chat:** `POST {baseUrl}/chat/completions` with `Authorization: Bearer <apiKey>`, body `{ model, messages, stream: false, max_tokens? }`. Parses `choices[0].message.content` and optional `usage.prompt_tokens/completion_tokens/total_tokens`.
+- **Anthropic chat:** `POST {baseUrl}/v1/messages` with `x-api-key`, `anthropic-version: 2023-06-01`, system messages extracted, `max_tokens` (default 1024, 8 for inference test). Parses `content[].text` and `usage.input_tokens/output_tokens`.
+- **Connection check (no tokens spent):** OpenAI-compatible `GET {baseUrl}/models`; Anthropic `GET {baseUrl}/v1/models`. 2xx + configured model found → `authenticated`; model missing → `error`; 401/403 → `error` (credentials rejected); 404 → `error` (wrong address); network failure/timeout (5 s) → `disconnected`; missing cloud API key → `unconfigured`.
+- **Inference test:** sends `"Reply with the single word: OK"` with `maxTokens: 8`. Only a real reply returns `inference-ready`.
+- Upstream HTTP errors become HTTP 502 in ZenAgentic. Chat errors are recorded in `error_records` (sanitized: `Bearer ...` and `sk-...` redacted) and added to the Inbox.
+- Optional pricing: `MODEL_PRICING` JSON in `.env`, USD per 1M tokens; see `src/pricing.ts`. Without pricing, `estimatedCostUsd` is `null` and the UI says pricing is not configured.
+- New backends: add a `ProviderKind` in `src/types.ts`, implement `chat`/`check`, call `registerBackend(...)`, and add a provider definition in `src/config.ts`.
+
+## OpenCode coding backend
+
+Implemented in `src/opencode.ts`, exposed through `/api/coding/*`.
+
+### Service discovery (never starts or restarts OpenCode)
+
+Candidates are checked in order and validated with `GET /api/info` (2.5 s timeout):
+
+1. `OPENCODE_SERVER_URL` (+ `OPENCODE_PASSWORD` or `OPENCODE_SERVER_PASSWORD`)
+2. `OPENCODE_SERVICE_FILE`
+3. `$XDG_STATE_HOME/opencode/service.json` and `service-*.json`
+4. `~/.local/state/opencode/service.json` and `service-*.json`
+5. Windows: `%LOCALAPPDATA%\opencode\state`, `%LOCALAPPDATA%\opencode`, `%APPDATA%\opencode`
+6. Legacy `~/.config/opencode` (password only; no URL → ignored unless env supplies URL)
+
+Only loopback URLs (`127.0.0.1`, `localhost`, `::1`) are accepted. The registration file is read at runtime; the password is held in memory only and is never logged, returned, stored in SQLite, or committed. No OpenCode process is started, stopped or reconfigured.
+
+### Authentication
+
+Documented OpenCode v2 HTTP API: HTTP Basic auth with fixed username `opencode` and the service password (from `service.json` or `OPENCODE_PASSWORD`). `OpenCodeClient` builds the header per request.
+
+### API operations used (OpenAPI 3.1 from `GET /openapi.json`, OpenCode v2.7.0)
+
+- `GET /api/info`
+- `GET /api/project`
+- `GET /api/agent?location[directory]=...`
+- `GET /api/model?location[directory]=...`
+- `GET /api/model/default?location[directory]=...`
+- `GET /api/provider?location[directory]=...`
+- `POST /api/session` (body: `title`, `agent`, `model {providerID,id}`, `location {directory}`, `permissions`, `metadata {zenagentic:true}`)
+- `GET /api/session/:id`
+- `GET /api/session/active`
+- `POST /api/session/:id/prompt` (body `{text}`; returns when queued)
+- `GET /api/session/:id/message?order=asc&limit=200`
+- `GET /api/session/:id/permission`
+- `POST /api/session/:id/permission/:requestId/reply` (body `{decision: "once" | "reject", message?}`)
+- `POST /api/session/:id/interrupt?resume=false`
+- `GET /api/session/:id/diff`
+- `GET /api/vcs/status?location[directory]=...`
+- `GET /api/vcs/diff?location[directory]=...&mode=working`
+
+### Permissions enforced per session
+
+`CODING_PERMISSIONS` in `src/opencode.ts` is sent as the session ruleset (OpenCode: ordered rules, last match wins):
+
+- `*` → deny (default)
+- `read`/`glob`/`grep` → allow
+- `read *.env`, `read *.env.*` → ask; `read *.env.example` → allow
+- `edit` → ask
+- `shell` → ask; `git status|diff|log|show` shell commands → allow
+- `webfetch`, `websearch` → ask
+- `external_directory` → deny (workspace isolation)
+- `subagent`, `question`, `skill`, `browser`, `execute`, `generate_image` → deny
+
+The tools registry can further append rules: disabling a built-in tool (e.g. `edit`) appends `{action:name, resource:"*", effect:"deny"}` to new sessions. Approvals in ZenAgentic accept only `once` or `reject` — `always` is never offered. High-risk requests (sensitive paths, external directory, destructive/external shell commands, image generation) are flagged in the approval card.
+
+**Workspace restriction:** sessions are created at the validated selected directory (must exist; optional `WORKSPACE_ROOTS` allowlist). OpenCode shell directory inference is best effort; all shell commands require approval, and stronger isolation requires a VM/container (not installed by ZenAgentic).
+
+### Session states and events
+
+Derived from OpenCode's active-session map and last idle message outcome:
+`starting | running | waiting_approval | completed | failed | interrupted | idle`.
+
+ZenAgentic polls the session every 1.5 s in the browser while active (no server-side event loop). It normalizes OpenCode messages into user, assistant (text + tool calls with status/input/output/error), shell, idle, system/synthetic entries. Pending permissions become approval cards; terminal transitions create Inbox notifications and record usage/cost deltas.
+
+- Concurrency: `maxParallelSessions` (default 1) enforced at creation; excess → HTTP 429.
+- Timeout: `defaultTimeoutMs` (default 120000) stored per session; exceeded → interrupt + reject pending permissions + Inbox notice.
+- Cancellation: interrupt endpoint; pending permissions are rejected as a fallback.
+- Persistence: ZenAgentic stores session metadata in `coding_sessions`; transcripts, diffs and permissions are read live from OpenCode, so resuming works while the OpenCode session still exists in OpenCode's database.
+- Deleting/archiving saved sessions from the ZenAgentic UI is not implemented.
+
+## Tools, plugins and MCP
+
+Registry table `tools` (`/api/registry/tools`):
+- `kind`: `builtin` | `plugin` | `mcp`
+- `enabled`, `permissions` JSON, `config` JSON, `description`
+- Built-in entries mirror the coding permission policy (`read`, `glob`, `grep`, `edit`, `shell`, `webfetch`, `websearch`, `subagent`, `browser`, `skill`, `question`, `execute`, `generate_image`).
+- Built-in enable/disable and effect changes are applied to new OpenCode coding sessions.
+- **Plugin/MCP runtime execution is not implemented yet.** Entries are persisted configuration only (no tool execution loop for third-party plugins).
+- No plugin marketplace or external package downloads are performed.
+
+## Model and runtime registries
+
+- `models` (`/api/registry/models`): each model has its own `enabled`, `providerId`, `modelId`, `capabilities`, `settings`, `tags` (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), optional USD input/output price per 1M tokens and optional `runtimeId`. Disabling a provider or model blocks Chat/Test Prompt for it.
+- `runtimes` (`/api/registry/runtimes`): `local`, `lan`, `cloud-api`, `self-hosted-gpu`, `opencode`. Seeded with local, OpenCode and cloud. Custom runtimes are configuration only; no deployment is performed.
+- `routing_rules` (`/api/registry/routing-rules`) + `GET /api/routing/resolve?taskType=...`: resolves a task type to agent/model/provider and reports usability. Automatic dispatch is planned.
+
+## Future deployment (not provisioned)
+
+- Planned remote options: Hostinger VPS with private Tailscale access; rented GPU endpoints (e.g. an OpenAI-compatible server reachable over a private network).
+- Registering a future remote runtime does not provision infrastructure, download models or incur spending.
+- When implemented, credentials must remain in `.env`/runtime registration files, never in SQLite or Git, and the OpenCode/control server must never be publicly exposed.
+
+## Secrets checklist
+
+- `.env` is gitignored; `.env.example` contains placeholders only.
+- OpenCode `service.json` / `service-*.json` are gitignored and read at runtime only.
+- API responses never include secret values (`publicProviders()` returns `hasApiKey` boolean only; coding status/registry never returns the OpenCode password).
+- JSON exports and SQLite backups contain workspace data but no API keys or OpenCode password.
+- Error messages are sanitized for Bearer tokens and `sk-` keys before storage.
