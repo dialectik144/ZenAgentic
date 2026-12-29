@@ -10,6 +10,14 @@ Last updated: 2026-12-29
 - **Working tree:** clean after the recovery commit.
 - **Running process:** **current build**, restarted 2026-12-29 for model discovery (ZenAgentic only; OpenCode untouched) on `http://127.0.0.1:3000`. Pre-restart DB backup copies are session-local under `/tmp/opencode/zen-pre-*/`; the live DB migrated in place.
 
+## Model selection → real execution (2026-12-29)
+
+- **Chat:** selecting a registry model (directly or via routing) now preflights the provider with the free model-list check: disconnected provider or model-not-listed → clear HTTP 400 naming the selection, **no substitute model is used** and no inference is attempted. Disabled model/provider rejections unchanged. Providers that list nothing (`modelAvailable: null`) are not rejected on listing grounds. Configured routing fallbacks remain explicit policy (recorded in `routing.selectionReason`).
+- **Coding Agent:** already offered only live-listed OpenCode models and revalidates server-side on session create (400 if unavailable) — unchanged, re-verified live (81 models for this workspace, agents build/plan).
+- **Agent/task execution:** explicit model override is a strict pin (must be offered by OpenCode here, else the task fails and no session is created). A registry assignment pins execution when its provider is actually offered by OpenCode (disabled or unlisted → clear failure, no substitute); when its provider is a ZenAgentic-only provider, the assignment is saved configuration for chat/routing and OpenCode execution uses the documented free/default fallback — now **recorded in the task's `context_selected` history** (`model selection: …`) rather than silent. Agents UI Execution row distinguishes registry-pinned / override-pinned / unpinned / non-OpenCode-runtime, matching this behaviour.
+- **Tests:** `test/model-selection.test.ts` (deterministic **fixtures**, labelled as such): selected registry model actually sent to provider; disabled, not-listed, and disconnected selections rejected with zero inference attempts; persistence across DB reopen; agent registry pin available→executes with exactly that model, unavailable→fails with no session created, disabled→fails, unpinned→recorded default fallback. One existing budget fixture corrected to list its model. No live inference was run or paid for; live evidence is the disconnected Local Qwen rejection above plus the live OpenCode options listing. No tool-support claims added (capabilities remain declared-vs-verified as before).
+- ZenAgentic restarted once for the backend change (no active ops; DB backed up under `/tmp/opencode/zen-pre-selection/`; completed coding session preserved).
+
 ## Dynamic model discovery (2026-12-29)
 
 - **Provider discovery:** `GET /api/providers/:id/discovered-models` runs the existing free connection check (`GET /models` / Anthropic `/v1/models`, incl. Ollama's OpenAI-compatible listing) and returns each listed model with **distinct states**: `discovered` (endpoint listed it), `configured` (registry profile exists), `inferenceTested` (registry profile has verified `chat` from a real reply) — plus status/latency/location class. Provider checks now return the full model list (message text stays capped). Nothing is inferred from model names; no inference is run or paid for.
@@ -41,7 +49,7 @@ Last updated: 2026-12-29
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **77 tests, 77 pass, 0 fail** (locally, Node 26; includes `test/frontend-routes.test.ts` inventory + mobile-layout/wording source checks, the legacy-DB startup regression test, and `test/model-discovery.test.ts`)
+- `npm test` → **80 tests, 80 pass, 0 fail** (locally, Node 26; includes route-inventory/mobile source checks, legacy-DB regression, model discovery, and new `test/model-selection.test.ts`)
   - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
   - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.
   - Test discovery changed: `node --test dist/test` (worked only on Node 26) replaced by `scripts/run-tests.mjs`, which enumerates `dist/test/**/*.test.js` explicitly — the Node 22/24 failure mode seen in CI. Locally verified on Node 26 only; Node 22/24 and Windows CI re-runs remain unverified until pushed.

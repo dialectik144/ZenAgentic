@@ -2174,6 +2174,7 @@ function renderAgents() {
           <div class="field">
             <label for="agentRegistryModel">Registered model (optional)</label>
             <select id="agentRegistryModel">${registryModelOptions}</select>
+            <span class="hint">Saved assignment: execution pins this provider/model and fails if unavailable — it never substitutes another model.</span>
           </div>
           <div class="field">
             <label for="agentModel">Model / OpenCode model id override</label>
@@ -2262,7 +2263,13 @@ function renderAgents() {
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
                   : `<span class="muted">none</span>`
               }</dd>
-              <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode" ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it" : "Via OpenCode task trees (Projects → Execute), with one-time approvals"}</dd>
+              <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode"
+                ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it"
+                : a.registryModel
+                  ? `Registry model pins execution when its provider is offered by OpenCode (fails clearly if disabled/unavailable, no substitute); otherwise it is chat/routing configuration and OpenCode execution falls back, recorded in task history`
+                  : a.model
+                    ? "Model override applies at execution; it must be offered by OpenCode or the run fails (no substitute)"
+                    : "No model pinned — execution picks a live free/default OpenCode model and records the choice in task history"}</dd>
             </dl>
             <div class="item-actions">
               <button type="button" class="btn sm" data-edit-agent="${esc(a.id)}">Edit</button>

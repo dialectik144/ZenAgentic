@@ -2063,15 +2063,49 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     }
     const optionsData = await getCodingOptions(client, workspace);
     let model: (typeof optionsData.models)[number] | null = null;
-    if (agent.providerId && agent.model) {
+    // Model selection is pinned when the agent has a registry model or an
+    // explicit model override: it must be offered by OpenCode for this
+    // workspace, otherwise execution fails — another model is never silently
+    // substituted. Only an unpinned agent (no registry model, no override)
+    // falls back to a live free/default OpenCode model, and the source is
+    // recorded in the task history (context_selected event below).
+    let modelSource = "default fallback (no model pinned)";
+    const registryModel = agent.modelRegistryId ? store.getModel(agent.modelRegistryId) : null;
+    if (agent.modelRegistryId && !registryModel) {
+      return {
+        ok: false,
+        error: `Assigned registry model "${agent.modelRegistryId}" no longer exists; update the agent assignment (no substitute model was used)`,
+      };
+    }
+    // An explicit model override is an OpenCode-shaped pin and is strict.
+    // A registry assignment pins execution only when its provider is one
+    // OpenCode actually offers in this workspace; ZenAgentic-only registry
+    // providers are saved configuration for chat/routing, not OpenCode —
+    // execution then uses the recorded default fallback below (never a
+    // silent swap of a pinned OpenCode model).
+    const liveProviders = new Set(optionsData.models.map((m) => m.providerID));
+    const registryPinApplies = Boolean(registryModel && liveProviders.has(registryModel.providerId));
+    if (registryModel && registryPinApplies && !registryModel.enabled) {
+      return {
+        ok: false,
+        error: `Assigned registry model "${registryModel.label}" (${registryModel.providerId}/${registryModel.modelId}) is disabled; enable it or change the assignment (no substitute model was used)`,
+      };
+    }
+    if (registryModel && !registryPinApplies && !agent.model) {
+      modelSource = "registry assignment not offered by OpenCode runtime here; default fallback used";
+    }
+    const pinnedProvider = agent.model ? agent.providerId : registryPinApplies ? registryModel!.providerId : null;
+    const pinnedModel = agent.model || (registryPinApplies ? registryModel!.modelId : null);
+    if (pinnedProvider && pinnedModel) {
       model =
         optionsData.models.find(
-          (m) => m.providerID === agent.providerId && m.id === agent.model,
+          (m) => m.providerID === pinnedProvider && m.id === pinnedModel,
         ) ?? null;
+      modelSource = agent.model ? "model override" : "registry model assignment";
       if (!model) {
         return {
           ok: false,
-          error: `Configured OpenCode model "${agent.providerId}/${agent.model}" is not available in workspace ${workspace}`,
+          error: `Assigned ${agent.model ? "configured" : "registry"} model "${pinnedProvider}/${pinnedModel}" is not available in workspace ${workspace} (not offered by OpenCode here; no substitute model was used)`,
         };
       }
     } else if (agent.providerId) {
@@ -2079,6 +2113,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         optionsData.models.find((m) => m.providerID === agent.providerId && m.free) ??
         optionsData.models.find((m) => m.providerID === agent.providerId) ??
         null;
+      if (model && modelSource === "default fallback (no model pinned)") {
+        modelSource = "provider preference (no specific model pinned)";
+      }
     }
     if (!model) {
       model =
@@ -2211,7 +2248,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       store.addTaskEvent(
         task.id,
         "context_selected",
-        `Context: ${memorySelection.memories.length} memory note(s) selected, ${memorySelection.skippedForBudget} skipped by budget (${memorySelection.totalChars}/${memorySelection.maxChars} chars); ${effective.deniedTools.length} tool(s) denied; runtime ${runtime.name}; model ${model.providerID}/${model.id}`,
+        `Context: ${memorySelection.memories.length} memory note(s) selected, ${memorySelection.skippedForBudget} skipped by budget (${memorySelection.totalChars}/${memorySelection.maxChars} chars); ${effective.deniedTools.length} tool(s) denied; runtime ${runtime.name}; model ${model.providerID}/${model.id}; model selection: ${modelSource}`,
       );
       store.addTaskEvent(
         task.id,
@@ -5362,6 +5399,30 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           `Model "${resolved.id}/${targetModelId}" is disabled in the model registry.`,
           400,
         );
+      }
+      if (registryModel) {
+        // Truthful selection: a registry-selected model must actually be
+        // offered by its provider right now (free model-list check, no
+        // inference). Unavailable selections are rejected here instead of
+        // failing obscurely mid-chat or silently using another model.
+        // Providers that list nothing (modelAvailable null) are not rejected
+        // on listing grounds — unknown is not the same as unavailable.
+        const availability = await testProviderConnection(
+          { ...toProviderConfig(resolved), model: targetModelId },
+          fetchImpl,
+        );
+        if (!availability.connected) {
+          throw new ProviderError(
+            `Selected model "${resolved.id}/${targetModelId}" is unavailable: provider is disconnected (${availability.message})`,
+            400,
+          );
+        }
+        if (availability.modelAvailable === false) {
+          throw new ProviderError(
+            `Selected model "${resolved.id}/${targetModelId}" is not listed by its provider (no substitute model will be used). ${availability.message}`,
+            400,
+          );
+        }
       }
       const provider = { ...resolved, model: targetModelId };
       const modelRecord = registryModel ?? store.findModel(resolved.id, targetModelId);

@@ -824,7 +824,9 @@ test("API: unified model management, custom providers, manual selection, retries
 test("API: budget enforcement across concurrent requests, per-task limits and unknown pricing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-budget-"));
   const slowFake = await startFakeOpenAI({
-    models: ["fake-qwen"],
+    // Includes unpriced-model: registry-selected chats now preflight that the
+    // provider actually lists the selected model (see model-selection tests).
+    models: ["fake-qwen", "unpriced-model"],
     delayMs: 180,
     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
     reply: "slow ok",
