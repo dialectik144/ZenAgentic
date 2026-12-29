@@ -2367,6 +2367,57 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return TASK_SUCCESS_CHECKS.filter((c) => wanted.has(c));
   }
 
+  /**
+   * Clarify-before-run assessment (deterministic, no model call). A root task
+   * is ambiguous only under narrow, material signals: the goal is at most two
+   * words, there is no substantive description, and no success condition or
+   * checks were stated. Delegated children inherit the parent's contract and
+   * context, so they are never flagged separately. Everything else proceeds
+   * exactly as before.
+   */
+  function assessTaskClarification(input: {
+    title: string;
+    description: string;
+    successCondition: string;
+    successChecks: readonly string[];
+    hasParent: boolean;
+  }): { status: "not_needed" | "proposed"; question: string } {
+    if (input.hasParent) return { status: "not_needed", question: "" };
+    const goalWords = input.title.trim().split(/\s+/).filter(Boolean);
+    const vagueGoal = goalWords.length <= 2 && input.description.trim().length === 0;
+    if (!vagueGoal || input.successCondition.trim() !== "" || input.successChecks.length > 0) {
+      return { status: "not_needed", question: "" };
+    }
+    return {
+      status: "proposed",
+      question: `What does done look like for "${input.title.trim()}"? Confirm the goal as proposed, or describe the success condition and any checks (test/typecheck/lint) that must pass.`,
+    };
+  }
+
+  /** Short proposed/final contract summary recorded in task history (proposed and approved stay distinct events). */
+  function taskContractSummary(task: {
+    title: string;
+    successCondition: string;
+    successChecks: readonly string[];
+    workspace: string | null;
+    budgetLimitUsd: number | null;
+    localOnly: boolean;
+    privacyRestricted: boolean;
+  }): string {
+    const constraints = [
+      task.workspace ? `workspace ${task.workspace}` : null,
+      task.budgetLimitUsd !== null ? `budget $${Number(task.budgetLimitUsd).toFixed(4)}` : null,
+      task.localOnly ? "local-only" : null,
+      task.privacyRestricted ? "privacy-restricted" : null,
+    ].filter(Boolean);
+    return [
+      `Goal: ${task.title}`,
+      `Success condition: ${task.successCondition.trim() !== "" ? task.successCondition : "(none stated)"}`,
+      `Checks: ${task.successChecks.length > 0 ? task.successChecks.join(", ") : "(none stated)"}`,
+      `Constraints: ${constraints.length > 0 ? constraints.join(", ") : "(none stated)"}`,
+    ].join("; ");
+  }
+
   function listPlaybooks(): PlaybookInfo[] {
     return discoverPlaybooks(config.playbookDir);
   }
@@ -2761,12 +2812,21 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
       }
     }
+    const clarification = assessTaskClarification({
+      title,
+      description,
+      successCondition,
+      successChecks,
+      hasParent: Boolean(parent),
+    });
     try {
-      return store.createTask({
+      const created = store.createTask({
         title,
         description,
         successCondition,
         successChecks,
+        clarificationStatus: clarification.status,
+        clarificationQuestion: clarification.question,
         playbookId: playbook.playbookId,
         playbookTitle: playbook.playbookTitle,
         projectId,
@@ -2782,6 +2842,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         depth,
         dependsOn,
       });
+      if (created.clarificationStatus === "proposed") {
+        store.addTaskEvent(
+          created.id,
+          "clarification_proposed",
+          `Proposed contract (not yet approved) — ${taskContractSummary(created)}. Question: ${created.clarificationQuestion}`,
+        );
+      }
+      return created;
     } catch (err) {
       throw new ProviderError(err instanceof Error ? err.message : String(err), 400);
     }
@@ -5842,6 +5910,32 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         );
       }
       await requireAppOpenCodeClient();
+      // Clarify-before-run gate: no agent/session starts while any task in the
+      // tree still has only a proposed (unapproved) contract.
+      const pendingClarification = [root, ...store.getTaskDescendants(id)].filter(
+        (t) => t.clarificationStatus === "proposed",
+      );
+      if (pendingClarification.length > 0) {
+        for (const pending of pendingClarification) {
+          store.addTaskEvent(
+            pending.id,
+            "clarification_requested",
+            `Execution blocked pending clarification. ${pending.clarificationQuestion}`,
+          );
+        }
+        const first = pendingClarification[0]!;
+        sendJson(res, 400, {
+          error: `Clarification needed before execution: ${first.clarificationQuestion}`,
+          needsClarification: true,
+          tasks: pendingClarification.map((t) => ({
+            id: t.id,
+            title: t.title,
+            question: t.clarificationQuestion,
+            proposedContract: taskContractSummary(t),
+          })),
+        });
+        return;
+      }
       activeOrchestrations.set(id, { rootTaskId: id });
       void runTaskTree(id)
         .catch((err: unknown) => {
@@ -6023,6 +6117,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (patchSuccessChecks !== undefined) {
           changes.successChecks = patchSuccessChecks;
         }
+        // Clarify-before-run resolution: an answer approves the proposed
+        // contract (any successCondition/successChecks in the same PATCH are
+        // the user's corrections and become the final contract).
+        const clarificationAnswer =
+          body.clarificationAnswer !== undefined
+            ? (getString(body, "clarificationAnswer", { max: 2000 }) ?? "")
+            : null;
         if (body.playbookId !== undefined) {
           const playbook = parsePlaybookField(body, null);
           changes.playbookId = playbook.playbookId;
@@ -6153,6 +6254,20 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           ].filter(Boolean);
           store.addTaskEvent(id, "user_corrected", `User corrected ${fields.join(", ")} after execution.`);
           updated = store.getTask(id)!;
+        }
+        if (clarificationAnswer !== null && prePatchTask?.clarificationStatus === "proposed") {
+          const approved = store.updateTask(id, {
+            clarificationStatus: "approved",
+            clarificationAnswer,
+          });
+          if (approved) {
+            store.addTaskEvent(
+              id,
+              "clarification_approved",
+              `User-approved contract — ${taskContractSummary(approved)}. Answer: ${clarificationAnswer}`,
+            );
+            updated = store.getTask(id)!;
+          }
         }
         if (depsToSet !== undefined) {
           try {

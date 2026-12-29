@@ -87,6 +87,13 @@ export interface ProjectWithCounts extends Project {
 export const TASK_SUCCESS_CHECKS = ["test", "typecheck", "lint"] as const;
 export type TaskSuccessCheck = (typeof TASK_SUCCESS_CHECKS)[number];
 
+/** Clarify-before-run state: server-proposed contract awaiting the user, user-approved, or not needed. */
+export type TaskClarificationStatus = "not_needed" | "proposed" | "approved";
+
+export function sanitizeClarificationStatus(value: unknown): TaskClarificationStatus {
+  return value === "proposed" || value === "approved" ? value : "not_needed";
+}
+
 export interface Task {
   id: string;
   projectId: string | null;
@@ -100,6 +107,12 @@ export interface Task {
   successCondition: string;
   /** Deterministic checks (subset of TASK_SUCCESS_CHECKS) that must pass before verified completion. */
   successChecks: TaskSuccessCheck[];
+  /** Clarify-before-run: "proposed" blocks execution until the user approves/edits the contract. */
+  clarificationStatus: TaskClarificationStatus;
+  /** The single clarifying question posed with the proposed contract (empty when not needed). */
+  clarificationQuestion: string;
+  /** The user's answer when approving the contract (empty until approved). */
+  clarificationAnswer: string;
   /** Selected personal playbook (library-relative id), or null when none was chosen. */
   playbookId: string | null;
   /** Snapshot of the selected playbook's title at selection time. */
@@ -1231,6 +1244,9 @@ export class ConversationStore {
     this.ensureColumn("tasks", "handoff", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "success_condition", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "success_checks", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("tasks", "clarification_status", "TEXT NOT NULL DEFAULT 'not_needed'");
+    this.ensureColumn("tasks", "clarification_question", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "clarification_answer", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "playbook_id", "TEXT");
     this.ensureColumn("tasks", "playbook_title", "TEXT");
     this.ensureColumn("tasks", "result", "TEXT NOT NULL DEFAULT ''");
@@ -1569,6 +1585,9 @@ export class ConversationStore {
     description: string;
     success_condition: string;
     success_checks: string;
+    clarification_status: string | null;
+    clarification_question: string | null;
+    clarification_answer: string | null;
     playbook_id: string | null;
     playbook_title: string | null;
     status: TaskStatus;
@@ -1600,6 +1619,9 @@ export class ConversationStore {
       description: row.description,
       successCondition: row.success_condition ?? "",
       successChecks: sanitizeSuccessChecks(parseStringArray(row.success_checks)),
+      clarificationStatus: sanitizeClarificationStatus(row.clarification_status),
+      clarificationQuestion: row.clarification_question ?? "",
+      clarificationAnswer: row.clarification_answer ?? "",
       playbookId: row.playbook_id ?? null,
       playbookTitle: row.playbook_title ?? null,
       status: row.status,
@@ -1625,6 +1647,7 @@ export class ConversationStore {
   private static TASK_SELECT = `
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
            t.parent_task_id, t.title, t.description, t.success_condition, t.success_checks,
+           t.clarification_status, t.clarification_question, t.clarification_answer,
            t.playbook_id, t.playbook_title,
            t.status, t.workspace, t.handoff,
            t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
@@ -1887,6 +1910,9 @@ export class ConversationStore {
     description?: string;
     successCondition?: string;
     successChecks?: TaskSuccessCheck[];
+    clarificationStatus?: TaskClarificationStatus;
+    clarificationQuestion?: string;
+    clarificationAnswer?: string;
     playbookId?: string | null;
     playbookTitle?: string | null;
     projectId?: string | null;
@@ -1930,11 +1956,12 @@ export class ConversationStore {
         .prepare(
           `INSERT INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
-              success_checks, playbook_id, playbook_title, status,
+              success_checks, clarification_status, clarification_question, clarification_answer,
+              playbook_id, playbook_title, status,
               workspace, handoff, result, result_data, error, execution_session_id,
               started_at, completed_at, cancelled, budget_limit_usd, context_budget,
               local_only, privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1945,6 +1972,9 @@ export class ConversationStore {
           input.description ?? "",
           input.successCondition ?? "",
           JSON.stringify(sanitizeSuccessChecks(input.successChecks)),
+          sanitizeClarificationStatus(input.clarificationStatus),
+          input.clarificationQuestion ?? "",
+          input.clarificationAnswer ?? "",
           input.playbookId ?? null,
           input.playbookTitle ?? null,
           status,
@@ -1994,6 +2024,9 @@ export class ConversationStore {
       description?: string;
       successCondition?: string;
       successChecks?: TaskSuccessCheck[];
+      clarificationStatus?: TaskClarificationStatus;
+      clarificationQuestion?: string;
+      clarificationAnswer?: string;
       playbookId?: string | null;
       playbookTitle?: string | null;
       projectId?: string | null;
@@ -2043,7 +2076,8 @@ export class ConversationStore {
       this.db
         .prepare(
           `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?,
-             success_condition = ?, success_checks = ?, playbook_id = ?, playbook_title = ?, status = ?,
+             success_condition = ?, success_checks = ?, clarification_status = ?, clarification_question = ?,
+             clarification_answer = ?, playbook_id = ?, playbook_title = ?, status = ?,
              workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
              execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
              budget_limit_usd = ?, context_budget = ?, local_only = ?, privacy_restricted = ?,
@@ -2057,6 +2091,11 @@ export class ConversationStore {
           description,
           successCondition,
           JSON.stringify(successChecks),
+          changes.clarificationStatus !== undefined
+            ? sanitizeClarificationStatus(changes.clarificationStatus)
+            : existing.clarificationStatus,
+          changes.clarificationQuestion ?? existing.clarificationQuestion,
+          changes.clarificationAnswer ?? existing.clarificationAnswer,
           changes.playbookId !== undefined ? changes.playbookId : existing.playbookId,
           changes.playbookTitle !== undefined ? changes.playbookTitle : existing.playbookTitle,
           status,
@@ -5073,11 +5112,12 @@ export class ConversationStore {
         const taskStmt = this.db.prepare(
           `INSERT OR IGNORE INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
-              success_checks, playbook_id, playbook_title, status, workspace,
+              success_checks, clarification_status, clarification_question, clarification_answer,
+              playbook_id, playbook_title, status, workspace,
               handoff, result, result_data, error, execution_session_id, started_at,
               completed_at, cancelled, budget_limit_usd, context_budget, local_only,
               privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
@@ -5101,6 +5141,9 @@ export class ConversationStore {
               importTextOr(row.description, ""),
               importTextOr(row.successCondition, ""),
               JSON.stringify(sanitizeSuccessChecks(Array.isArray(row.successChecks) ? row.successChecks : [])),
+              sanitizeClarificationStatus(row.clarificationStatus),
+              importTextOr(row.clarificationQuestion, ""),
+              importTextOr(row.clarificationAnswer, ""),
               importOptText(row.playbookId),
               importOptText(row.playbookTitle),
               row.status,

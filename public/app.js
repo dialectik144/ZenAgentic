@@ -2297,7 +2297,7 @@ function taskDisplayState(t) {
     return { label: "Cancelled", cls: "FAILED", next: "Retry resets this work to pending and runs it again." };
   }
   if (t.status === "PENDING") {
-    return { label: "Pending", cls: "PENDING", next: "Run tree when you are ready to start." };
+    return { label: "Pending", cls: "PENDING", next: t.clarificationStatus === "proposed" ? "Clarify the proposed contract in History before running." : "Run tree when you are ready to start." };
   }
   if (t.status === "ACTIVE") {
     const executionStatus = t.execution?.status;
@@ -2611,6 +2611,24 @@ function renderProjects() {
                       ${
                         detail.verificationDetail && (detail.successChecks || []).length > 0
                           ? `<div class="item-meta small muted"><span>Checks: ${detail.verificationDetail.checks.map((c) => `${esc(c.script)}=${esc(c.status)}`).join(", ")}${detail.verificationDetail.checksRanAt ? ` · ran ${esc(formatDate(detail.verificationDetail.checksRanAt))}` : ""}</span></div>`
+                          : ""
+                      }
+                      ${
+                        detail.clarificationStatus === "proposed"
+                          ? `<div class="item-meta"><strong>Clarify before run</strong> <span class="muted">(proposed contract — not yet approved; execution is blocked)</span></div>
+                      <div class="item-meta small muted"><span>Goal: ${esc(detail.title)}; Success condition: ${esc(detail.successCondition || "(none stated)")}; Checks: ${detail.successChecks && detail.successChecks.length > 0 ? esc(detail.successChecks.join(", ")) : "(none stated)"}</span></div>
+                      <div class="item-meta small muted"><span>${esc(detail.clarificationQuestion || "")}</span></div>
+                      <div class="field">
+                        <label for="clarificationSuccess-${esc(t.id)}">Corrected success condition (optional)</label>
+                        <input id="clarificationSuccess-${esc(t.id)}" type="text" maxlength="2000" value="${esc(detail.successCondition || "")}" />
+                      </div>
+                      <div class="field">
+                        <label for="clarificationAnswer-${esc(t.id)}">Your answer</label>
+                        <textarea id="clarificationAnswer-${esc(t.id)}" maxlength="2000" rows="2" placeholder="Confirm as proposed, or describe what done looks like"></textarea>
+                      </div>
+                      <div class="item-actions">
+                        <button type="button" class="btn sm primary" data-clarification-approve="${esc(t.id)}">Approve contract</button>
+                      </div>`
                           : ""
                       }
                       ${(() => {
@@ -3101,6 +3119,29 @@ function bindProjectsEvents() {
         toast(err.message, "error");
       }
       await refreshTaskProposal(taskId);
+    });
+  });
+
+  document.querySelectorAll("[data-clarification-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-clarification-approve");
+      const answerEl = document.getElementById(`clarificationAnswer-${id}`);
+      const successEl = document.getElementById(`clarificationSuccess-${id}`);
+      const answer = answerEl ? answerEl.value.trim() : "";
+      const success = successEl ? successEl.value.trim() : "";
+      try {
+        await api(`/api/tasks/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: {
+            clarificationAnswer: answer || "Confirmed as proposed",
+            ...(success ? { successCondition: success } : {}),
+          },
+        });
+        toast("Contract approved — task can now run", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await reloadCurrentView();
     });
   });
 
