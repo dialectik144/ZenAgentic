@@ -132,6 +132,9 @@ a {
   flex-direction: column;
   gap: 0.2rem;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .nav-item {
@@ -1302,6 +1305,101 @@ textarea {
 .kv dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ */
+/* Relationship graph                                                 */
+/* ------------------------------------------------------------------ */
+
+.graph-wrap {
+  overflow-x: auto;
+  padding: 0.35rem 0 0.1rem;
+  -webkit-overflow-scrolling: touch;
+}
+
+.relationship-svg {
+  display: block;
+  min-height: 200px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.graph-col-label {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.graph-edge {
+  stroke: rgba(154, 164, 189, 0.32);
+  stroke-width: 1;
+}
+
+.graph-edge.highlight {
+  stroke: var(--accent-2);
+  stroke-width: 2;
+}
+
+.graph-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.graph-node rect {
+  fill: rgba(139, 123, 255, 0.14);
+  stroke: rgba(139, 123, 255, 0.45);
+  transition: stroke 0.12s ease, fill 0.12s ease;
+}
+
+.graph-node.graph-provider rect,
+.graph-node.graph-runtime rect {
+  fill: rgba(79, 140, 255, 0.14);
+  stroke: rgba(79, 140, 255, 0.45);
+}
+
+.graph-node.graph-project rect,
+.graph-node.graph-task rect {
+  fill: rgba(61, 220, 151, 0.12);
+  stroke: rgba(61, 220, 151, 0.4);
+}
+
+.graph-node.graph-memory rect {
+  fill: rgba(245, 185, 66, 0.12);
+  stroke: rgba(245, 185, 66, 0.4);
+}
+
+.graph-node.graph-integration rect,
+.graph-node.graph-tool rect {
+  fill: rgba(255, 107, 129, 0.1);
+  stroke: rgba(255, 107, 129, 0.35);
+}
+
+.graph-node text {
+  fill: var(--text);
+  font-size: 10px;
+  pointer-events: none;
+}
+
+.graph-node:hover rect,
+.graph-node:focus-visible rect {
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+
+.graph-node.selected rect {
+  fill: rgba(139, 123, 255, 0.38);
+  stroke: #fff;
+  stroke-width: 1.6;
+}
+
+.graph-details {
+  margin-top: 0.6rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(8, 9, 15, 0.45);
+  font-size: 0.82rem;
 }
 
 /* ------------------------------------------------------------------ */

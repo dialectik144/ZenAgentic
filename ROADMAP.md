@@ -45,7 +45,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (50 tests).
+- [x] `npm test` exits 0 with no skipped tests (53 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
@@ -141,11 +141,13 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [ ] Project isolation and remote-privacy rules are enforced in retrieval and covered by automated tests.
 - [ ] Memory data is included in backup/export/restore and remains recoverable; derived indexes are rebuildable.
 - [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config (plugin responses treated as untrusted and never able to override permissions).
-- [x] Relationship view in Mission Control built only from real stored configuration (providers, models, runtimes, agents, tools, projects, memories, tasks, integrations) via `GET /api/relationships`; no fabricated graph data.
+- [x] Interactive relationship map in Mission Control (lightweight SVG, focus by type, node inspection, jump to config view) built only from real stored configuration via `GET /api/relationships`; no fabricated graph data.
 - [ ] Calendar/integration entries only from real configured integrations (no simulated calendar data).
-- [ ] Mission Control surfaces cover Dashboard, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory relationships, Tools, Inbox and calendar integrations; each shows genuine state or an explicit empty/planned state.
+- [x] Mission Control surfaces cover Dashboard, Projects, Chat, Coding Agent, Agents, Models, Memory, Integrations, Inbox, Calendar (task activity), Settings; each shows genuine state or an explicit empty/planned state (external calendar integrations remain planned).
+- [x] Dashboard shows active/recent tasks, agent availability/execution status, provider/model readiness, usage/spend, pending approvals/failures, project activity, verification outcomes (explicitly unavailable), integration health, recent events/alerts and the relationship map.
+- [x] Lightweight relationship graph is interactive without external graph libraries and remains mobile-friendly (horizontal-scroll SVG, capped nodes, focus filter, node detail panel).
 - [ ] Full browser CRUD for runtimes, routing rules and verification policies; providers editing.
-- [ ] No Prompt Studio or prompting-template subsystem.
+- [x] No Prompt Studio or prompting-template subsystem.
 
 ## 6. Controlled multi-agent execution — PARTIAL (controlled foundation implemented)
 **Depends on:** milestones 3–5.

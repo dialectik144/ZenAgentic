@@ -20,23 +20,32 @@ It aims to support open-weight, abliterated, frontier, local, cloud and self-hos
 ### Mission Control interface
 A dark, responsive, glass-surface dashboard with a compact sidebar and mobile slide-out navigation:
 
-1. **Dashboard** — local/cloud model source switch, live provider status, real workspace statistics, recent conversations/tasks/projects/errors, usage by model.
+1. **Dashboard** — Mission Control operational overview: local/cloud model source switch, live provider status, real workspace statistics, active/recent tasks, agent execution status, pending approvals/failures, model readiness, integration health, verification outcomes (explicitly unavailable execution), recent events/alerts, usage/cost/latency/throughput by model, and an interactive relationship map.
 2. **Chat** — modular provider chat with live connection diagnostics (`Connected` / `Authenticated` / `Inference ready` / `Disconnected` / `Error` / `Not configured`), Test Connection, Test Prompt and saved conversations.
-3. **Coding Agent** — real OpenCode-backed coding sessions (see below).
-4. **Projects** — projects with descriptions, tasks, assignment, enforced task lifecycle and history.
-5. **Agents** — Planner, Builder, Researcher and Reviewer definitions with provider/model selection and permissions (definitions only; no autonomous execution yet).
-6. **Memory** — searchable notes with tags, source metadata, project link and visibility (`private` / `project` / `global`).
-7. **Inbox** — real application events: approvals, task completion/failure, model errors, system notices; mark read/read all/delete.
-8. **Settings** — provider summary (never secrets), storage/export/backup/restore, usage/cost, errors, and the universal orchestration foundation (registries, model/tool/policy toggles, execution limits).
+3. **Coding Agent** — real OpenCode-backed coding sessions with permissions, diffs, test output, cancel and resume (see below).
+4. **Projects** — projects, tasks, explicit parent-child delegation, handoffs, dependencies, depth inheritance, run/cancel/retry, live history and results.
+5. **Agents** — persistent agent profiles: purpose, instructions, provider/model/registered model, runtime, tool permissions, project/memory scope, context/spending budgets, verification policy and concurrency.
+6. **Models** — provider registry (built-in + custom endpoints), model profiles (capabilities, limits, pricing, observations), runtimes, enable/disable, free connection checks and manual test selection.
+7. **Memory** — searchable notes with tags, source metadata, project filter, visibility (`private` / `project` / `global`), edit/delete and context filtering.
+8. **Integrations** — unified MCP/OpenCode/local-executable/service/remote-api/plugin/custom registry with independent lifecycle state, test checks and the interactive relationship map.
+9. **Inbox** — real application events: approvals, task completion/failure, model errors, system notices; mark read/read all/delete.
+10. **Calendar** — real persisted task activity timeline grouped by date (external calendar integrations are not configured yet and are labelled as planned).
+11. **Settings** — orchestration and budget limits, routing rules/preview, full registry controls, storage/export/backup/restore, usage/cost, errors and provider/integration controls.
 
 There is intentionally no Prompt Studio or prompting-template subsystem.
+
+### Operational transparency
+Every surface distinguishes configured vs connected providers, idle/busy/unavailable agents, estimated vs reported vs unknown spending, real OpenCode execution vs fixture tests, pending vs completed verification (verification execution is not implemented), successful vs interrupted/failed tasks, and authorised vs blocked actions. Unknown values are shown as unknown rather than zero. Empty states are preferred over simulated data.
+
+### Interactive relationship map
+A lightweight SVG view (no external graph library) renders real stored relationships between agents, models, providers, runtimes, tools, projects, tasks, memories and integrations. It supports focusing by type, selecting a node to inspect its links, and jumping to the relevant configuration view. Links are derived from `GET /api/relationships` (persisted configuration and execution data only).
 
 ### Modular model providers and unified model management
 - **Local Qwen** — any OpenAI-compatible server (llama.cpp, LM Studio, vLLM, etc.).
 - **Ollama (local)** — built-in OpenAI-compatible provider at `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`).
 - **DeepSeek** — OpenAI-compatible cloud API; can point to a cloud-hosted abliterated DeepSeek endpoint via `DEEPSEEK_BASE_URL`.
 - **OpenAI** (optional) and **Claude / Anthropic** (optional, Messages API).
-- **Custom providers** — add any OpenAI-compatible or Anthropic endpoint (self-hosted GPU, rented GPU, LAN server) in Settings; API keys are referenced by environment variable name and never stored.
+- **Custom providers** — add any OpenAI-compatible or Anthropic endpoint (self-hosted GPU, rented GPU, LAN server) in Models/Settings; API keys are referenced by environment variable name and never stored.
 - **Model registry** — per-model enabled flag, provider, model id, display label, runtime/deployment, declared vs. verified capabilities, context/output limits, tool-calling and structured-output support, input/output USD pricing + currency + source, overlapping tags (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`), and observed latency, throughput, requests, failures and cost. Unknown values stay explicitly unknown.
 - **Intelligent deterministic routing** (`src/routing.ts`, `POST /api/routing/select`, Settings preview): manual selection, per-agent model assignment, task-specific policies, capability/context eligibility, low-cost-first, latency-sensitive, local-only/privacy-restricted, explicit escalation recommendations, and configurable fallbacks. Gates run before cost/latency optimisation; every model gets an explicit selected/excluded/recommended reason. No extra AI call is used to pick a model.
 - **Budgets and usage** — recorded request/task identifiers, tokens, estimated vs. reported cost, latency, throughput, retries and failures; aggregate and per-task spending limits with in-flight reservations, reconciliation against actual usage and safe handling of unknown pricing.
@@ -99,12 +108,12 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (50 tests)
+npm test              # build + node --test dist/test (53 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 ```
 
-CI: `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22 and 26 once the repository is pushed (push requires approval).
+CI: `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26 once the repository is pushed (push requires approval).
 
 Project structure:
 ```
@@ -115,9 +124,14 @@ ZenAgentic/
 ├── src/
 │   ├── types.ts       # Shared types, ProviderError, ProviderStatus
 │   ├── config.ts      # .env loader + provider definitions
-│   ├── pricing.ts     # MODEL_PRICING parser + cost estimator
+│   ├── pricing.ts     # MODEL_PRICING parser, price resolution, reservations
 │   ├── providers.ts   # Backend registry (OpenAI-compatible, Anthropic)
-│   ├── opencode.ts    # OpenCode v2 client, discovery, permissions, env detection
+│   ├── routing.ts     # Deterministic model eligibility/strategy routing
+│   ├── budget.ts      # In-flight reservations + spend limits
+│   ├── orchestrator.ts# Tool policy intersection, memory scoping, delegated prompts
+│   ├── security.ts    # Host/Origin/bearer-token request guard
+│   ├── platform.ts    # Cross-platform detection + OpenCode state dirs
+│   ├── opencode.ts    # OpenCode v2 client, discovery, permissions
 │   ├── store.ts       # SQLite persistence, registries, export/restore
 │   └── server.ts      # HTTP server, static files, JSON API
 ├── test/              # node:test suites
@@ -133,7 +147,7 @@ ZenAgentic/
 - Task routing can be previewed and used for Chat via `routeTaskType`; routing-rule-driven automatic dispatch of project tasks is not implemented yet.
 - Plugin/MCP registry entries support configuration, discovery and safety checks only; no MCP/plugin tool execution loop yet.
 - Local executables/services integrations are discovery-only; only OpenCode is executed as an agent runtime.
-- Full interrupted-task recovery UI is not implemented; active tasks are reconciled on read against OpenCode.
+- Full interrupted-task recovery UI is not implemented; active tasks are reconciled on read against OpenCode, and `POST /api/tasks/:id/retry` resets failed trees to PENDING.
 - Coding Agent requires a running OpenCode v2 service; no streaming (UI polls every 1.5 s).
 - Browser UI supports adding custom providers/models/runtimes/tools/policies and enabling/disabling models, tools, policies and providers; editing/deleting some registry entries is still API-only.
 - No backup restore UI for the raw SQLite file (JSON restore is in the UI; SQLite restore is documented and offline).

@@ -3600,18 +3600,33 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     // --- Dashboard ------------------------------------------------------
     if (path === "/api/dashboard" && method === "GET") {
+      await reconcileTaskExecutions();
       const usage = store.usageSummary();
+      const counts = store.dashboardCounts();
+      const inbox = store.listInbox();
+      const codingSessions = store.listCodingSessions();
       sendJson(res, 200, {
         app: "ZenAgentic",
         version: APP_VERSION,
-        counts: store.dashboardCounts(),
+        counts,
         providers: resolveProviders().map(publicProviderView),
         defaultProvider: config.defaultProvider,
         orchestration: store.getOrchestrationSettings(),
         recentConversations: store.listConversations().slice(0, 5),
         recentTasks: store.listTasks().slice(0, 5),
+        activeTasks: store.listTasks({ status: "ACTIVE" }).slice(0, 10),
+        failedTasks: store.listTasks({ status: "FAILED" }).slice(0, 10),
         projects: store.listProjects().slice(0, 5),
-        agents: store.listAgents(),
+        agents: store.listAgents().map(enrichAgent),
+        models: store.listModels().map(enrichModel),
+        integrations: store.listIntegrations(),
+        verificationPolicies: store.listVerificationPolicies(),
+        codingSessions: codingSessions.slice(0, 15),
+        activeCodingSessions: codingSessions.filter((s) =>
+          ["starting", "running", "waiting_approval"].includes(s.status),
+        ).length,
+        pendingApprovals: inbox.filter((n) => !n.read && n.type === "approval").length,
+        recentInbox: inbox.slice(0, 10),
         usage: {
           ...usage,
           pricingModels: configuredPricingModels(),
@@ -3764,6 +3779,53 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         rootTaskId: id,
         message: "Controlled task-tree execution started",
       });
+      return;
+    }
+
+    const taskRetryMatch = /^\/api\/tasks\/([^/]+)\/retry$/.exec(path);
+    if (taskRetryMatch && method === "POST") {
+      const id = decodeParam(taskRetryMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid task id", 400);
+      const task = store.getTask(id);
+      if (!task) {
+        sendJson(res, 404, { error: `Unknown task: ${id}` });
+        return;
+      }
+      if (task.status === "ACTIVE") {
+        sendJson(res, 409, { error: "Task is currently active; cancel it before retrying" });
+        return;
+      }
+      if (task.status === "COMPLETED") {
+        sendJson(res, 400, { error: "Completed tasks cannot be retried" });
+        return;
+      }
+      const targets = [task, ...store.getTaskDescendants(id)];
+      let reset = 0;
+      for (const target of targets) {
+        if (target.status !== "FAILED" && target.status !== "REVIEW" && target.status !== "ACTIVE") {
+          continue;
+        }
+        try {
+          if (target.status === "REVIEW") {
+            store.updateTask(target.id, { status: "ACTIVE" });
+          }
+          store.updateTask(target.id, {
+            status: "PENDING",
+            error: "",
+            result: "",
+            resultData: {},
+            executionSessionId: null,
+            startedAt: null,
+            completedAt: null,
+            cancelled: false,
+          });
+          store.addTaskEvent(target.id, "retry_reset", "Task reset to PENDING for retry");
+          reset += 1;
+        } catch {
+          /* ignore invalid transitions */
+        }
+      }
+      sendJson(res, 200, { ok: true, reset, task: store.getTask(id) });
       return;
     }
 

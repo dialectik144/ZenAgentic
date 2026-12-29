@@ -26,11 +26,14 @@ const VIEW_META = {
   dashboard: { title: "Dashboard", subtitle: "Mission Control overview" },
   chat: { title: "Chat", subtitle: "Talk to your configured model provider" },
   coding: { title: "Coding Agent", subtitle: "Run real coding tasks through OpenCode" },
-  projects: { title: "Projects", subtitle: "Projects, tasks and task history" },
-  agents: { title: "Agents", subtitle: "Role definitions for future orchestration" },
+  projects: { title: "Projects", subtitle: "Projects, delegated tasks and execution history" },
+  agents: { title: "Agents", subtitle: "Agent profiles, models, tools, memory and budgets" },
+  models: { title: "Models", subtitle: "Providers, model profiles, capabilities, pricing and runtimes" },
   memory: { title: "Memory", subtitle: "Saved notes and project knowledge" },
+  integrations: { title: "Integrations", subtitle: "MCP, OpenCode, plugins, local services and remote APIs" },
   inbox: { title: "Inbox", subtitle: "Task events, errors, approvals and system notices" },
-  settings: { title: "Settings", subtitle: "Providers, storage, backup and usage" },
+  calendar: { title: "Calendar", subtitle: "Task activity timeline (external calendar integrations planned)" },
+  settings: { title: "Settings", subtitle: "Registries, budgets, storage, backup and usage" },
 };
 
 const TRANSITION_ACTIONS = {
@@ -87,10 +90,13 @@ const state = {
   modelChecks: {},
   routingPreview: null,
   relationships: null,
+  calendarIntegrations: [],
+  graphFilter: "all",
+  graphSelected: null,
   taskDetails: {},
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
-  memoryFilters: { q: "", tag: "" },
+  memoryFilters: { q: "", tag: "", projectId: "" },
   renderToken: 0,
   chat: {
     initialized: false,
@@ -615,8 +621,22 @@ async function reloadCurrentView() {
 
 async function loadViewData(view) {
   if (view === "dashboard") {
-    const dash = await api("/api/dashboard");
+    const [dash, relationships] = await Promise.all([
+      api("/api/dashboard"),
+      api("/api/relationships"),
+    ]);
     state.dashboard = dash;
+    state.relationships = relationships;
+    state.registry = {
+      providers: dash.providers || [],
+      models: dash.models || [],
+      runtimes: dash.runtimes || [],
+      tools: dash.tools || [],
+      verificationPolicies: dash.verificationPolicies || [],
+      routingRules: dash.routingRules || [],
+      orchestration: dash.orchestration,
+      integrations: dash.integrations || [],
+    };
     applyProviders(dash.providers, dash.defaultProvider);
     await checkAllProviders();
     setInboxBadge(dash.counts.unreadInbox);
@@ -653,6 +673,18 @@ async function loadViewData(view) {
     state.registryModels = modelsData.models || [];
     state.registry = registry;
     state.runtimes = registry.runtimes || [];
+  } else if (view === "models") {
+    await loadProviders();
+    state.registry = await api("/api/registry");
+    state.runtimes = state.registry.runtimes || [];
+  } else if (view === "integrations") {
+    await loadProviders();
+    const [registry, relationships] = await Promise.all([
+      api("/api/registry"),
+      api("/api/relationships"),
+    ]);
+    state.registry = registry;
+    state.relationships = relationships;
   } else if (view === "memory") {
     await loadProviders();
     const p = await api("/api/projects");
@@ -660,8 +692,20 @@ async function loadViewData(view) {
     const params = new URLSearchParams();
     if (state.memoryFilters.q) params.set("q", state.memoryFilters.q);
     if (state.memoryFilters.tag) params.set("tag", state.memoryFilters.tag);
+    if (state.memoryFilters.projectId) params.set("projectId", state.memoryFilters.projectId);
     const data = await api(`/api/memories${params.toString() ? `?${params}` : ""}`);
     state.memories = data.memories || [];
+  } else if (view === "calendar") {
+    const [t, p, integrations] = await Promise.all([
+      api("/api/tasks"),
+      api("/api/projects"),
+      api("/api/integrations"),
+    ]);
+    state.tasks = t.tasks || [];
+    state.projects = p.projects || [];
+    state.calendarIntegrations = (integrations.integrations || []).filter((i) =>
+      String(i.kind).includes("calendar") || (i.capabilities || []).includes("calendar"),
+    );
   } else if (view === "inbox") {
     const data = await api("/api/inbox");
     state.inbox = data;
@@ -691,8 +735,11 @@ function renderView(view) {
   else if (view === "coding") renderCoding();
   else if (view === "projects") renderProjects();
   else if (view === "agents") renderAgents();
+  else if (view === "models") renderModelsView();
   else if (view === "memory") renderMemory();
+  else if (view === "integrations") renderIntegrationsView();
   else if (view === "inbox") renderInbox();
+  else if (view === "calendar") renderCalendarView();
   else if (view === "settings") renderSettings();
 }
 
@@ -713,19 +760,42 @@ function renderDashboard() {
     completionTokens: 0,
     totalTokens: 0,
     estimatedCostUsd: null,
+    reportedCostUsd: null,
+    totalCostUsd: null,
+    unknownCostRequests: 0,
     byModel: [],
     pricingModels: [],
   };
   const recentConversations = dash.recentConversations || [];
   const recentTasks = dash.recentTasks || [];
+  const activeTasks = dash.activeTasks || [];
+  const failedTasks = dash.failedTasks || [];
   const projects = dash.projects || [];
   const recentErrors = dash.recentErrors || [];
+  const agents = dash.agents || [];
+  const models = dash.models || [];
+  const integrations = dash.integrations || [];
+  const verificationPolicies = dash.verificationPolicies || [];
+  const codingSessions = dash.codingSessions || [];
+  const activeCodingSessions = codingSessions.filter((s) =>
+    ["starting", "running", "waiting_approval"].includes(s.status),
+  );
+  const recentInbox = dash.recentInbox || [];
+  const activeByAgent = new Map();
+  for (const t of activeTasks) {
+    if (t.agentId) activeByAgent.set(t.agentId, (activeByAgent.get(t.agentId) || 0) + 1);
+  }
 
   viewRoot.innerHTML = `
     <div class="hero">
       <div>
         <h2>Mission Control</h2>
         <p>A real, persistent workspace for your local-first AI agents.</p>
+      </div>
+      <div class="row">
+        <button type="button" class="btn sm" data-goto="projects">New task</button>
+        <button type="button" class="btn sm" data-goto="agents">Configure agent</button>
+        <button type="button" class="btn sm" data-goto="models">Manage models</button>
       </div>
     </div>
 
@@ -753,7 +823,7 @@ function renderDashboard() {
       <div class="stat">
         <div class="stat-label">Agents</div>
         <div class="stat-value">${formatTokens(c.agents)}</div>
-        <div class="stat-hint">Definitions only</div>
+        <div class="stat-hint">${agents.filter((a) => (activeByAgent.get(a.id) || 0) > 0).length} with active task(s)</div>
       </div>
       <div class="stat">
         <div class="stat-label">Memory notes</div>
@@ -763,12 +833,12 @@ function renderDashboard() {
       <div class="stat">
         <div class="stat-label">Unread inbox</div>
         <div class="stat-value">${formatTokens(c.unreadInbox)}</div>
-        <div class="stat-hint">${formatTokens(c.inbox)} total entries</div>
+        <div class="stat-hint">${formatTokens(dash.pendingApprovals || 0)} pending approval(s)</div>
       </div>
       <div class="stat">
         <div class="stat-label">Requests</div>
         <div class="stat-value">${formatTokens(usage.requests)}</div>
-        <div class="stat-hint">Model calls recorded</div>
+        <div class="stat-hint">Recorded model calls · ${activeCodingSessions.length} active coding session(s)</div>
       </div>
       <div class="stat">
         <div class="stat-label">Errors</div>
@@ -781,42 +851,36 @@ function renderDashboard() {
         <div class="stat-hint">Prompt ${formatTokens(usage.promptTokens)} · Completion ${formatTokens(usage.completionTokens)}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Estimated / reported spend</div>
+        <div class="stat-label">Cost (reported / estimated)</div>
         <div class="stat-value">${esc(formatCost(usage))}</div>
-        <div class="stat-hint">${usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} request(s) with unknown cost` : usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No MODEL_PRICING configured"}</div>
+        <div class="stat-hint">${usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} request(s) with unknown cost` : usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No pricing configured"}</div>
       </div>
     </div>
 
     <div class="grid two-col section">
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">Recent conversations</h3>
-          <button type="button" class="btn sm" data-goto="chat">Open chat</button>
-        </div>
-        ${
-          recentConversations.length === 0
-            ? `<div class="empty-state"><strong>No conversations yet</strong>Open Chat and send your first message.</div>`
-            : `<div class="list">${recentConversations
-                .map(
-                  (conv) => `
-              <div class="list-item clickable" data-open-conversation="${esc(conv.id)}" role="button" tabindex="0">
-                <span class="item-title">${esc(conv.title)}</span>
-                <span class="item-meta"><span>${conv.messageCount} messages</span><span>${esc(formatDate(conv.updatedAt))}</span></span>
-              </div>`,
-                )
-                .join("")}</div>`
-        }
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h3 class="card-title">Recent tasks</h3>
+          <h3 class="card-title">Active &amp; recent tasks</h3>
           <button type="button" class="btn sm" data-goto="projects">Open projects</button>
         </div>
         ${
+          activeTasks.length > 0
+            ? `<div class="notice info" style="margin-bottom:0.5rem"><strong>${activeTasks.length} active task(s)</strong> — see Projects for approvals and live events.</div>
+               <div class="list">${activeTasks
+                 .map(
+                   (task) => `
+                <div class="list-item">
+                  <span class="item-title">${esc(task.title)}</span>
+                  <span class="item-meta"><span class="chip ${esc(task.status)}">${esc(task.status)}</span><span>${esc(task.agentName || "unassigned")}</span>${task.parentTaskId ? `<span>child of ${esc(task.parentTaskId.slice(0, 8))}</span>` : ""}</span>
+                </div>`,
+                 )
+                 .join("")}</div>`
+            : `<div class="empty-state"><strong>No active tasks</strong>Start a task tree in Projects or delegate work.</div>`
+        }
+        ${
           recentTasks.length === 0
-            ? `<div class="empty-state"><strong>No tasks yet</strong>Create a project and add a task in Projects.</div>`
-            : `<div class="list">${recentTasks
+            ? `<div class="empty-state" style="margin-top:0.5rem"><strong>No tasks yet</strong>Create a project and add a task in Projects.</div>`
+            : `<div class="list" style="margin-top:0.5rem">${recentTasks
                 .map(
                   (task) => `
               <div class="list-item">
@@ -825,7 +889,158 @@ function renderDashboard() {
                   <span class="chip ${esc(task.status)}">${esc(task.status)}</span>
                   ${task.projectName ? `<span>${esc(task.projectName)}</span>` : `<span>No project</span>`}
                   ${task.agentName ? `<span>${esc(task.agentName)}</span>` : ""}
+                  ${task.error ? `<span class="danger-text">${esc(task.error.slice(0, 80))}</span>` : ""}
                 </span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Agents &amp; execution status</h3>
+          <button type="button" class="btn sm" data-goto="agents">Manage agents</button>
+        </div>
+        ${
+          agents.length === 0
+            ? `<div class="empty-state"><strong>No agents</strong>Create an agent in the Agents view.</div>`
+            : `<div class="list">${agents
+                .map((a) => {
+                  const active = activeByAgent.get(a.id) || 0;
+                  const runtimeDisabled = a.runtime && a.runtime.enabled === false;
+                  const label = runtimeDisabled ? "unavailable (runtime disabled)" : active > 0 ? `busy (${active} active task(s))` : "available (idle)";
+                  const cls = runtimeDisabled ? "FAILED" : active > 0 ? "ACTIVE" : "COMPLETED";
+                  return `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">${esc(a.name)}</span><span class="chip ${cls}">${esc(label)}</span></div>
+                <span class="item-meta"><span>${esc(a.role)}</span><span>${esc(a.providerLabel || a.providerId)}</span><span>${esc(a.effectiveModel || "model unknown")}</span><span>${esc(a.runtime?.name || "runtime-opencode (default)")}</span></span>
+              </div>`;
+                })
+                .join("")}</div>`
+        }
+        <p class="hint" style="margin-top:0.4rem">“Available” means configured; live OpenCode connection is shown in the Model source card.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Pending approvals &amp; failures</h3>
+          <button type="button" class="btn sm" data-goto="inbox">Open inbox</button>
+        </div>
+        <dl class="kv">
+          <dt>Pending approval notifications</dt><dd>${formatTokens(dash.pendingApprovals || 0)}</dd>
+          <dt>Active coding sessions</dt><dd>${formatTokens(activeCodingSessions.length)}</dd>
+          <dt>Failed tasks</dt><dd>${formatTokens(failedTasks.length)}</dd>
+          <dt>Recorded errors</dt><dd>${formatTokens(dash.errorCount || 0)}</dd>
+        </dl>
+        ${
+          activeCodingSessions.length > 0
+            ? `<div class="list" style="margin-top:0.5rem">${activeCodingSessions
+                .map(
+                  (s) => `
+              <div class="list-item">
+                <span class="item-title">${esc(s.title)}</span>
+                <span class="item-meta"><span class="chip ${codingStatusClass(s.status)}">${esc(s.status)}</span><span>${esc(s.directory)}</span><span>${esc(s.agent)} · ${esc(s.providerId)}/${esc(s.modelId)}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+            : `<div class="empty-state" style="margin-top:0.5rem">No active coding sessions or pending approvals.</div>`
+        }
+        ${
+          failedTasks.length > 0
+            ? `<div class="list" style="margin-top:0.5rem">${failedTasks
+                .slice(0, 5)
+                .map(
+                  (t) => `
+              <div class="list-item">
+                <span class="item-title">${esc(t.title)}</span>
+                <span class="item-meta"><span class="chip FAILED">FAILED</span><span class="danger-text">${esc((t.error || "No error message").slice(0, 140))}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+            : ""
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Model readiness</h3>
+          <button type="button" class="btn sm" data-goto="models">Manage models</button>
+        </div>
+        ${
+          models.length === 0
+            ? `<div class="empty-state"><strong>No model profiles</strong>Add models in the Models view.</div>`
+            : `<div class="list">${models
+                .map((m) => {
+                  const live = state.providerStatuses[m.providerId] || null;
+                  const providerState = !m.provider ? "provider missing" : !m.provider.enabled ? "provider disabled" : !m.provider.available ? "missing credentials" : live ? statusLabel(live.status) : "connection not checked";
+                  const cls = !m.enabled || !m.provider?.enabled || !m.provider?.available ? "FAILED" : live && (live.status === "authenticated" || live.status === "connected" || live.status === "inference-ready") ? "COMPLETED" : "REVIEW";
+                  return `
+                <div class="list-item">
+                  <div class="row spread"><span class="item-title">${esc(m.label)}</span><span class="chip ${m.enabled ? (cls === "COMPLETED" ? "COMPLETED" : cls) : "FAILED"}">${m.enabled ? esc(providerState) : "disabled"}</span></div>
+                  <span class="item-meta">
+                    <span>${esc(m.provider?.label || m.providerId)}</span>
+                    <span class="pill">${esc(m.provider?.category || "unknown")}</span>
+                    <span>${esc(m.modelId)}</span>
+                    <span>verified chat: ${m.verifiedCapabilities?.chat ? "yes" : "no"}</span>
+                    <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
+                    <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M}/${m.price.outputPer1M} (${esc(m.price.source)})` : "unknown"}</span>
+                    <span>requests: ${formatTokens(m.observations?.requests || 0)}</span>
+                    <span>avg latency: ${m.observations?.avgLatencyMs === null || m.observations?.avgLatencyMs === undefined ? "unknown" : Math.round(m.observations.avgLatencyMs) + " ms"}</span>
+                  </span>
+                </div>`;
+                })
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Integration health</h3>
+          <button type="button" class="btn sm" data-goto="integrations">Manage integrations</button>
+        </div>
+        ${
+          integrations.length === 0
+            ? `<div class="empty-state"><strong>No integrations</strong>Add MCP, plugin or service entries in Integrations.</div>`
+            : `<div class="list">${integrations
+                .map(
+                  (i) => `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span><span class="chip ${i.enabled ? (i.lastState === "available" ? "COMPLETED" : i.lastState === "failed" || i.lastState === "unauthenticated" ? "FAILED" : "REVIEW") : "FAILED"}">${i.enabled ? esc(i.lastState || "unchecked") : "disabled"}</span></div>
+                <span class="item-meta"><span>${esc(i.transport)}</span><span>${esc(i.endpoint || i.command || "no endpoint/command")}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : "not tested yet"}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Verification outcomes</h3>
+          <button type="button" class="btn sm" data-goto="settings">Verification policies</button>
+        </div>
+        <dl class="kv">
+          <dt>Policies configured</dt><dd>${verificationPolicies.length}</dd>
+          <dt>Policies enabled</dt><dd>${verificationPolicies.filter((p) => p.enabled).length}</dd>
+          <dt>Verification runs</dt><dd>Not available yet</dd>
+        </dl>
+        <div class="empty-state" style="margin-top:0.5rem"><strong>Verification execution is not implemented yet</strong>Policies and remote-review consent are stored, but <code>POST /api/verify</code> does not exist yet, so there are no pending or completed verification outcomes to show.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Recent events &amp; alerts</h3>
+          <button type="button" class="btn sm" data-goto="inbox">Open inbox</button>
+        </div>
+        ${
+          recentInbox.length === 0
+            ? `<div class="empty-state"><strong>No events</strong>Inbox notifications appear here.</div>`
+            : `<div class="list">${recentInbox
+                .map(
+                  (n) => `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">${esc(n.title)}</span><span class="chip">${esc(INBOX_LABELS[n.type] || n.type)}</span></div>
+                <span class="item-meta"><span>${n.read ? "read" : "unread"}</span><span>${esc(formatDate(n.createdAt))}</span>${n.message ? `<span>${esc(n.message.slice(0, 120))}</span>` : ""}</span>
               </div>`,
                 )
                 .join("")}</div>`
@@ -852,6 +1067,30 @@ function renderDashboard() {
                 .join("")}</div>`
         }
       </div>
+    </div>
+
+    ${relationshipGraphCardHtml()}
+
+    <div class="grid two-col section">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Recent conversations</h3>
+          <button type="button" class="btn sm" data-goto="chat">Open chat</button>
+        </div>
+        ${
+          recentConversations.length === 0
+            ? `<div class="empty-state"><strong>No conversations yet</strong>Open Chat and send your first message.</div>`
+            : `<div class="list">${recentConversations
+                .map(
+                  (conv) => `
+              <div class="list-item clickable" data-open-conversation="${esc(conv.id)}" role="button" tabindex="0">
+                <span class="item-title">${esc(conv.title)}</span>
+                <span class="item-meta"><span>${conv.messageCount} messages</span><span>${esc(formatDate(conv.updatedAt))}</span></span>
+              </div>`,
+                )
+                .join("")}</div>`
+        }
+      </div>
 
       <div class="card">
         <div class="card-head">
@@ -865,7 +1104,7 @@ function renderDashboard() {
                 .map(
                   (err) => `
               <div class="list-item">
-                <span class="item-title">${esc(err.provider || "unknown provider")} ${err.status ? `(HTTP ${err.status})` : ""}</span>
+                <span class="item-title">${esc(err.provider || "unknown provider")} ${err.model ? `· ${esc(err.model)}` : ""} ${err.status ? `(HTTP ${err.status})` : ""}</span>
                 <span class="item-meta"><span>${esc(err.message)}</span></span>
                 <span class="item-meta"><span>${esc(formatDate(err.createdAt))}</span></span>
               </div>`,
@@ -901,6 +1140,7 @@ function renderDashboard() {
 
   bindProviderPanelEvents();
   bindDashboardEvents();
+  renderRelationshipGraph();
 }
 
 function bindDashboardEvents() {
@@ -2116,6 +2356,10 @@ function renderMemory() {
           <label for="memoryTag">Tag filter</label>
           <input id="memoryTag" type="text" placeholder="e.g. architecture" value="${esc(state.memoryFilters.tag)}" />
         </div>
+        <div class="field">
+          <label for="memoryProjectFilter">Project filter</label>
+          <select id="memoryProjectFilter">${projectOptionsHtml(state.memoryFilters.projectId || null)}</select>
+        </div>
         <div class="form-actions" style="margin-top: 0">
           <button type="submit" class="btn primary">Search</button>
           <button type="button" class="btn ghost" id="clearMemorySearch">Clear</button>
@@ -2166,7 +2410,7 @@ function renderMemory() {
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">Saved notes (${state.memories.length})</h3>
-        ${state.memoryFilters.q || state.memoryFilters.tag ? `<span class="pill">Filtered</span>` : ""}
+        ${state.memoryFilters.q || state.memoryFilters.tag || state.memoryFilters.projectId ? `<span class="pill">Filtered</span>` : ""}
       </div>
       <div class="stack">
         ${
@@ -2206,11 +2450,13 @@ function bindMemoryEvents() {
     e.preventDefault();
     state.memoryFilters.q = document.getElementById("memorySearch").value.trim();
     state.memoryFilters.tag = document.getElementById("memoryTag").value.trim();
+    state.memoryFilters.projectId = document.getElementById("memoryProjectFilter").value;
     void reloadCurrentView();
   });
   document.getElementById("clearMemorySearch").addEventListener("click", () => {
     state.memoryFilters.q = "";
     state.memoryFilters.tag = "";
+    state.memoryFilters.projectId = "";
     void reloadCurrentView();
   });
   const form = document.getElementById("memoryForm");
@@ -3079,6 +3325,12 @@ function routingPreviewHtml(preview) {
     </div>`;
 }
 
+function renderRegistryHostView() {
+  if (state.view === "settings") renderSettings();
+  else if (state.view === "models") renderModelsView();
+  else if (state.view === "integrations") renderIntegrationsView();
+}
+
 function bindRegistryEvents() {
   const orchForm = document.getElementById("orchForm");
   if (orchForm) {
@@ -3206,7 +3458,7 @@ function bindRegistryEvents() {
       try {
         const data = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: "POST" });
         state.providerStatuses[id] = data;
-        renderSettings();
+        renderRegistryHostView();
       } catch (err) {
         toast(err.message, "error");
       }
@@ -3233,7 +3485,7 @@ function bindRegistryEvents() {
         const data = await api(`/api/models/${encodeURIComponent(id)}/check`, { method: "POST" });
         state.modelChecks = state.modelChecks || {};
         state.modelChecks[id] = data.status;
-        renderSettings();
+        renderRegistryHostView();
       } catch (err) {
         toast(err.message, "error");
       }
@@ -4333,6 +4585,576 @@ function scheduleCodingPoll() {
     }
     scheduleCodingPoll();
   }, 1500);
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Models and Integrations views
+// ---------------------------------------------------------------------------
+
+function integrationRegistryCardHtml(registry) {
+  const integrations = (registry && registry.integrations) || [];
+  return `
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Unified integration registry</h3>
+        <span class="pill">${integrations.length} integration(s)</span>
+      </div>
+      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored.</p>
+      <div class="stack">
+        ${
+          integrations.length === 0
+            ? `<div class="empty-state"><strong>No integrations registered</strong>Add one below.</div>`
+            : integrations
+                .map(
+                  (i) => `
+          <div class="list-item">
+            <div class="row spread">
+              <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
+              <div class="row">
+                <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
+                <button type="button" class="btn sm ${i.enabled ? "" : "ghost"}" data-toggle-integration="${esc(i.id)}" data-enabled="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
+                <button type="button" class="btn sm" data-test-integration="${esc(i.id)}">Test</button>
+                ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
+              </div>
+            </div>
+            <span class="item-meta">
+              <span class="mono">${esc(i.id)}</span>
+              <span>transport: ${esc(i.transport)}</span>
+              <span>endpoint: ${esc(i.endpoint || "—")}</span>
+              <span>command: ${esc(i.command || "—")}</span>
+              <span>auth: ${esc(i.authType)}${i.authEnv ? ` (${esc(i.authEnv)})` : ""}</span>
+              <span>capabilities: ${esc((i.capabilities || []).join(", ") || "none")}</span>
+              <span>installed: ${i.installed ? "yes" : "no"}</span>
+              <span>configured: ${i.configured ? "yes" : "no"}</span>
+              <span>last state: ${esc(i.lastState || "unchecked")}</span>
+            </span>
+            ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
+          </div>`,
+                )
+                .join("")
+        }
+      </div>
+      <form id="integrationForm" class="stack" style="margin-top: 0.7rem">
+        <div class="form-grid">
+          <div class="field"><label for="integrationName">Name</label><input id="integrationName" type="text" placeholder="e.g. My MCP server" /></div>
+          <div class="field"><label for="integrationId">Id (optional)</label><input id="integrationId" type="text" placeholder="auto from name" /></div>
+          <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
+          <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
+          <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
+          <div class="field"><label for="integrationCommand">Command (optional; never executed by test)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
+          <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
+          <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
+          <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
+          <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn sm">Add integration</button></div>
+      </form>
+    </div>`;
+}
+
+function modelManagementHtml(registry) {
+  const providers = (registry && registry.providers) || [];
+  const models = (registry && registry.models) || [];
+  const runtimes = (registry && registry.runtimes) || [];
+  const statusFor = (id) => state.providerStatuses[id] || null;
+  const modelCheckFor = (id) => (state.modelChecks || {})[id] || null;
+  const providerOptions =
+    providers.length === 0
+      ? `<option value="">No providers</option>`
+      : providers
+          .map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`)
+          .join("");
+  const runtimeOptions = runtimes
+    .map((r) => `<option value="${esc(r.id)}">${esc(r.name)} (${esc(r.kind)})</option>`)
+    .join("");
+  return `
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Provider registry (endpoints)</h3>
+        <span class="pill">${providers.length} provider(s)</span>
+      </div>
+      <p class="hint">Built-in providers come from .env and can be enabled/disabled here. Custom providers (OpenAI-compatible or Anthropic) persist in SQLite for Ollama, self-hosted or rented GPU endpoints. API keys stay server-side and are referenced by environment variable name only.</p>
+      <div class="stack">
+        ${providers
+          .map((p) => {
+            const st = statusFor(p.id);
+            return `
+          <div class="list-item">
+            <div class="row spread">
+              <span class="item-title">${esc(p.label)} <span class="pill">${esc(p.kind)}</span> <span class="pill">${esc(p.category)}</span></span>
+              <div class="row">
+                <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
+                <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-provider="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
+                <button type="button" class="btn sm" data-check-provider="${esc(p.id)}">Check connection</button>
+              </div>
+            </div>
+            <span class="item-meta">
+              <span class="mono">${esc(p.id)}</span>
+              <span class="mono">${esc(p.baseUrl)}</span>
+              <span>default model: ${esc(p.model)}</span>
+              <span>${p.isBuiltin ? "built-in (.env)" : "custom profile"}</span>
+              <span>${p.available ? "configured credentials/local endpoint" : "missing API key"}</span>
+              <span>${p.requiresApiKey ? `API key env: ${esc(p.apiKeyEnv || "not set")}` : "no API key required"}</span>
+            </span>
+            ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
+          </div>`;
+          })
+          .join("")}
+      </div>
+      <form id="providerForm" class="stack" style="margin-top: 0.7rem">
+        <div class="form-grid">
+          <div class="field"><label for="provLabel">Label</label><input id="provLabel" type="text" placeholder="e.g. Rented GPU Qwen" /></div>
+          <div class="field"><label for="provId">Id (optional)</label><input id="provId" type="text" placeholder="auto from label" /></div>
+          <div class="field"><label for="provKind">API type</label><select id="provKind"><option value="openai-compatible">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
+          <div class="field"><label for="provCategory">Category</label><select id="provCategory"><option value="cloud">Cloud / remote</option><option value="local">Local</option></select></div>
+          <div class="field"><label for="provBaseUrl">Base URL</label><input id="provBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1" /></div>
+          <div class="field"><label for="provModel">Default model id</label><input id="provModel" type="text" placeholder="qwen2.5:7b" /></div>
+          <div class="field"><label for="provApiKeyEnv">API key env var (optional)</label><input id="provApiKeyEnv" type="text" placeholder="MY_GPU_API_KEY" /></div>
+          <div class="field"><label for="provRequiresKey">Requires API key</label><select id="provRequiresKey"><option value="0">No</option><option value="1">Yes</option></select></div>
+          <div class="field"><label for="provRuntime">Runtime</label><select id="provRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+          <div class="field"><label for="provDescription">Description</label><input id="provDescription" type="text" placeholder="Optional" /></div>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn sm">Add provider</button></div>
+      </form>
+    </div>
+
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Model registry</h3>
+        <span class="pill">${models.length} model(s)</span>
+      </div>
+      <p class="hint">Each model profile is independently enabled/disabled. Unknown limits, capabilities, prices and measurements stay explicitly unknown. "Check connection" only reads the provider's model list and never runs inference or spends tokens.</p>
+      <div class="stack">
+        ${
+          models.length === 0
+            ? `<div class="empty-state"><strong>No model profiles yet</strong>Add a model below.</div>`
+            : models
+                .map((m) => {
+                  const obs = m.observations || {};
+                  const check = modelCheckFor(m.id);
+                  return `
+            <div class="list-item">
+              <div class="row spread">
+                <span class="item-title">${esc(m.label)}</span>
+                <div class="row">
+                  <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
+                  <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
+                  <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
+                  <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
+                </div>
+              </div>
+              <span class="item-meta">
+                <span>${esc(m.provider?.label || m.providerId)}</span>
+                <span class="pill">${esc(m.provider?.category || "unknown")}</span>
+                <span class="mono">${esc(m.providerId)}/${esc(m.modelId)}</span>
+                <span class="pill">${m.runtime ? esc(m.runtime.kind + ": " + m.runtime.name) : "no runtime"}</span>
+                ${(m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
+              </span>
+              <span class="item-meta">
+                <span>context: ${m.contextLimit === null ? "unknown" : formatTokens(m.contextLimit)}</span>
+                <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
+                <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
+                <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
+                <span>declared: ${esc(JSON.stringify(m.capabilities || {}))}</span>
+                <span>verified: ${esc(JSON.stringify(m.verifiedCapabilities || {}))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>
+              </span>
+              <span class="item-meta">
+                <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
+                <span>observed requests: ${formatTokens(obs.requests || 0)}</span>
+                <span>failures: ${formatTokens(obs.failures || 0)}</span>
+                <span>avg latency: ${obs.avgLatencyMs === null || obs.avgLatencyMs === undefined ? "unknown" : `${Number(obs.avgLatencyMs).toFixed(1)} ms`}</span>
+                <span>avg throughput: ${obs.avgThroughputTps === null || obs.avgThroughputTps === undefined ? "unknown" : `${Number(obs.avgThroughputTps).toFixed(1)} tok/s`}</span>
+                <span>unknown-cost requests: ${formatTokens(obs.unknownCostRequests || 0)}</span>
+              </span>
+              ${check ? `<span class="item-meta"><span class="status ${esc(check.status)}">${esc(statusLabel(check.status))}</span><span>${esc(check.message || "")}</span></span>` : ""}
+              <span class="item-meta"><span class="mono">${esc(m.id)}</span></span>
+            </div>`;
+                })
+                .join("")
+        }
+      </div>
+      <form id="modelForm" class="stack" style="margin-top: 0.7rem">
+        <div class="form-grid">
+          <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
+          <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
+          <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
+          <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
+          <div class="field"><label for="modelContextLimit">Context limit</label><input id="modelContextLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+          <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+          <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+          <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+          <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+          <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+          <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
+      </form>
+    </div>
+
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Execution runtimes</h3>
+        <span class="pill">${runtimes.length} runtime(s)</span>
+      </div>
+      <div class="stack">
+        ${runtimes
+          .map(
+            (r) => `
+          <div class="list-item">
+            <div class="row spread"><span class="item-title">${esc(r.name)}</span><span class="pill">${esc(r.kind)}</span></div>
+            <span class="item-meta"><span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span><span class="mono">${esc(r.address || "address not set")}</span></span>
+            <span class="item-meta"><span>${esc(r.notes || "")}</span></span>
+          </div>`,
+          )
+          .join("")}
+      </div>
+      <form id="runtimeForm" class="stack" style="margin-top: 0.7rem">
+        <div class="form-grid">
+          <div class="field"><label for="runtimeName">Name</label><input id="runtimeName" type="text" placeholder="e.g. Rented GPU" /></div>
+          <div class="field"><label for="runtimeKind">Kind</label><select id="runtimeKind"><option value="self-hosted-gpu">self-hosted-gpu</option><option value="local">local</option><option value="lan">lan</option><option value="cloud-api">cloud-api</option><option value="opencode">opencode</option></select></div>
+          <div class="field"><label for="runtimeAddress">Address</label><input id="runtimeAddress" type="text" placeholder="Optional URL/host" /></div>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn sm">Add runtime</button></div>
+      </form>
+    </div>`;
+}
+
+function renderModelsView() {
+  const registry = state.registry || {};
+  viewRoot.innerHTML = `
+    <div class="notice info section">
+      <strong>Model management.</strong> Providers and model profiles persist in SQLite. Disabling a provider or model prevents new requests without deleting configuration. Connection checks only read the provider model list and never incur inference charges.
+    </div>
+    ${modelManagementHtml(registry)}
+    <div class="card section">
+      <div class="card-head"><h3 class="card-title">Related controls</h3></div>
+      <p class="hint">Task routing policies, orchestration limits (max parallel sessions, delegation depth, spending limits), verification policies and backup are in <strong>Settings</strong>. OpenCode models are listed live in <strong>Coding Agent</strong>.</p>
+      <div class="form-actions">
+        <button type="button" class="btn sm" data-goto="settings">Open Settings</button>
+        <button type="button" class="btn sm" data-goto="coding">Open Coding Agent</button>
+        <button type="button" class="btn sm" data-goto="integrations">Open Integrations</button>
+      </div>
+    </div>`;
+  bindRegistryEvents();
+  viewRoot.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => navigate(el.getAttribute("data-goto")));
+  });
+}
+
+function renderIntegrationsView() {
+  const registry = state.registry || {};
+  viewRoot.innerHTML = `
+    <div class="notice info section">
+      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. Only OpenCode is executed as an agent runtime today; MCP, plugin and local-executable entries are configuration and discovery only.
+    </div>
+    ${integrationRegistryCardHtml(registry)}
+    ${relationshipGraphCardHtml()}
+  `;
+  bindRegistryEvents();
+  renderRelationshipGraph();
+}
+
+// ---------------------------------------------------------------------------
+// Calendar view (real task activity; external calendar integrations planned)
+// ---------------------------------------------------------------------------
+
+function renderCalendarView() {
+  const tasks = state.tasks || [];
+  const integrations = state.calendarIntegrations || [];
+  const projectName = (id) => (state.projects || []).find((p) => p.id === id)?.name || "";
+  const events = [];
+  for (const t of tasks) {
+    if (t.createdAt) {
+      events.push({ time: t.createdAt, date: t.createdAt.slice(0, 10), label: "created", task: t });
+    }
+    if (t.completedAt) {
+      events.push({
+        time: t.completedAt,
+        date: t.completedAt.slice(0, 10),
+        label: t.status === "COMPLETED" ? "completed" : "ended",
+        task: t,
+      });
+    }
+    if (t.updatedAt && t.updatedAt !== t.createdAt) {
+      events.push({ time: t.updatedAt, date: t.updatedAt.slice(0, 10), label: "updated", task: t });
+    }
+  }
+  events.sort((a, b) => String(b.time).localeCompare(String(a.time)));
+  const groups = new Map();
+  for (const e of events) {
+    if (!groups.has(e.date)) groups.set(e.date, []);
+    groups.get(e.date).push(e);
+  }
+  viewRoot.innerHTML = `
+    <div class="notice info section">
+      <strong>Task activity calendar.</strong> External calendar integrations are not configured yet${integrations.length ? "" : " (0 configured)"}. This view shows real persisted task dates from ZenAgentic's database.
+    </div>
+    ${
+      events.length === 0
+        ? `<div class="card"><div class="empty-state"><strong>No task activity yet</strong>Create and run tasks in Projects; their created, updated and completed dates will appear here.</div></div>`
+        : [...groups.entries()]
+            .map(
+              ([date, list]) => `
+        <div class="card section">
+          <div class="card-head"><h3 class="card-title">${esc(date)}</h3><span class="pill">${list.length} event(s)</span></div>
+          <div class="stack">
+            ${list
+              .map(
+                (e) => `
+              <div class="list-item">
+                <div class="row spread">
+                  <span class="item-title">${esc(e.task.title)}</span>
+                  <span class="row"><span class="chip ${esc(e.label === "completed" ? "COMPLETED" : e.label === "ended" ? "FAILED" : "PENDING")}">${esc(e.label)}</span><span class="chip ${esc(e.task.status)}">${esc(e.task.status)}</span></span>
+                </div>
+                <span class="item-meta">
+                  <span>${esc(new Date(e.time).toLocaleTimeString())}</span>
+                  <span>Agent: ${esc(e.task.agentName || "unassigned")}</span>
+                  <span>Project: ${esc(e.task.projectName || projectName(e.task.projectId) || "none")}</span>
+                  ${e.task.parentTaskId ? `<span>Parent task: ${esc(e.task.parentTaskId.slice(0, 8))}</span>` : ""}
+                </span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+        </div>`,
+            )
+            .join("")
+    }`;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive relationship graph (lightweight SVG, real persisted data)
+// ---------------------------------------------------------------------------
+
+const GRAPH_CATEGORY_ORDER = [
+  "agent",
+  "model",
+  "provider",
+  "runtime",
+  "tool",
+  "project",
+  "task",
+  "memory",
+  "integration",
+];
+const GRAPH_CATEGORY_LABELS = {
+  agent: "Agents",
+  model: "Models",
+  provider: "Providers",
+  runtime: "Runtimes",
+  tool: "Tools",
+  project: "Projects",
+  task: "Tasks",
+  memory: "Memory",
+  integration: "Integrations",
+};
+const GRAPH_CATEGORY_VIEWS = {
+  agent: "agents",
+  model: "models",
+  provider: "models",
+  runtime: "models",
+  tool: "models",
+  project: "projects",
+  task: "projects",
+  memory: "memory",
+  integration: "integrations",
+};
+
+function graphNodesFromState() {
+  const nodes = state.relationships?.nodes || {};
+  const out = [];
+  const add = (category, list, labelFn) => {
+    for (const item of list || []) {
+      if (!item || item.id === undefined || item.id === null) continue;
+      out.push({
+        key: `${category}:${item.id}`,
+        category,
+        id: String(item.id),
+        label: String(labelFn(item)),
+        raw: item,
+      });
+    }
+  };
+  add("agent", nodes.agents, (x) => x.name || x.id);
+  add("model", nodes.models, (x) => x.label || x.id);
+  add("provider", nodes.providers, (x) => x.label || x.id);
+  add("runtime", nodes.runtimes, (x) => x.name || x.id);
+  add("tool", nodes.tools, (x) => x.name || x.id);
+  add("project", nodes.projects, (x) => x.name || x.id);
+  add("task", nodes.tasks, (x) => `${String(x.title || x.id).slice(0, 30)} [${x.status || ""}]`);
+  add("memory", nodes.memories, (x) => x.title || x.id);
+  add("integration", nodes.integrations, (x) => x.name || x.id);
+  return out;
+}
+
+function relationshipGraphCardHtml() {
+  const filter = state.graphFilter || "all";
+  return `
+    <div class="card section" id="relationshipGraphCard">
+      <div class="card-head">
+        <h3 class="card-title">Relationship map (real stored configuration)</h3>
+        <div class="row">
+          <label class="small" for="graphFilter">Focus</label>
+          <select id="graphFilter">
+            <option value="all" ${filter === "all" ? "selected" : ""}>All types</option>
+            ${GRAPH_CATEGORY_ORDER.map(
+              (cat) =>
+                `<option value="${cat}" ${filter === cat ? "selected" : ""}>${esc(GRAPH_CATEGORY_LABELS[cat] || cat)}</option>`,
+            ).join("")}
+          </select>
+        </div>
+      </div>
+      <p class="hint">Click a node to inspect its real stored connections and open the relevant configuration screen. Lightweight SVG, no external graph library.</p>
+      <div id="relationshipGraph" class="graph-wrap"></div>
+    </div>`;
+}
+
+function renderRelationshipGraph() {
+  const container = document.getElementById("relationshipGraph");
+  const filterEl = document.getElementById("graphFilter");
+  if (filterEl) {
+    filterEl.onchange = () => {
+      state.graphFilter = filterEl.value;
+      renderRelationshipGraph();
+    };
+  }
+  if (!container) return;
+  const allNodes = graphNodesFromState();
+  const allLinks = (state.relationships?.links || []).filter(
+    (l) => typeof l.from === "string" && typeof l.to === "string",
+  );
+  if (allNodes.length === 0) {
+    container.innerHTML = `<div class="empty-state"><strong>No relationships yet</strong>Create agents, models, projects, tasks or integrations to populate the map.</div>`;
+    return;
+  }
+  const nodeByKey = new Map(allNodes.map((n) => [n.key, n]));
+  const filter = state.graphFilter || "all";
+  let allowedKeys = null;
+  if (filter !== "all") {
+    allowedKeys = new Set(allNodes.filter((n) => n.category === filter).map((n) => n.key));
+    for (const l of allLinks) {
+      if (allowedKeys.has(l.from) && nodeByKey.has(l.to)) allowedKeys.add(l.to);
+      if (allowedKeys.has(l.to) && nodeByKey.has(l.from)) allowedKeys.add(l.from);
+    }
+  }
+  const limitPerCategory = filter === "all" ? 6 : 16;
+  const visibleByCategory = new Map();
+  for (const n of allNodes) {
+    if (allowedKeys && !allowedKeys.has(n.key)) continue;
+    if (!visibleByCategory.has(n.category)) visibleByCategory.set(n.category, []);
+    visibleByCategory.get(n.category).push(n);
+  }
+  const shownByCategory = new Map();
+  const shownNodes = [];
+  for (const cat of GRAPH_CATEGORY_ORDER) {
+    const list = visibleByCategory.get(cat) || [];
+    if (list.length === 0) continue;
+    const shown = list.slice(0, limitPerCategory);
+    shownByCategory.set(cat, shown);
+    shownNodes.push(...shown);
+  }
+  const shownKeys = new Set(shownNodes.map((n) => n.key));
+  const shownLinks = allLinks.filter((l) => shownKeys.has(l.from) && shownKeys.has(l.to));
+  const columns = GRAPH_CATEGORY_ORDER.filter((cat) => (shownByCategory.get(cat) || []).length > 0);
+  const colW = 132;
+  const rowH = 34;
+  const padX = 16;
+  const padY = 46;
+  const maxCount = Math.max(1, ...columns.map((cat) => shownByCategory.get(cat).length));
+  const width = Math.max(680, padX * 2 + columns.length * colW);
+  const height = Math.max(220, padY + maxCount * rowH + 28);
+  const positions = new Map();
+  columns.forEach((cat, ci) => {
+    const list = shownByCategory.get(cat) || [];
+    list.forEach((n, ni) => {
+      positions.set(n.key, { x: padX + ci * colW, y: padY + ni * rowH, node: n });
+    });
+  });
+  const selected = state.graphSelected && positions.has(state.graphSelected) ? state.graphSelected : null;
+  const edgeSvg = shownLinks
+    .map((l) => {
+      const a = positions.get(l.from);
+      const b = positions.get(l.to);
+      if (!a || !b) return "";
+      const highlight = selected && (l.from === selected || l.to === selected);
+      return `<line class="graph-edge${highlight ? " highlight" : ""}" x1="${a.x + 58}" y1="${a.y + 12}" x2="${b.x + 58}" y2="${b.y + 12}"><title>${esc(l.type)}: ${esc(nodeByKey.get(l.from)?.label || l.from)} → ${esc(nodeByKey.get(l.to)?.label || l.to)}</title></line>`;
+    })
+    .join("");
+  const nodeSvg = shownNodes
+    .map((n) => {
+      const pos = positions.get(n.key);
+      const short = n.label.length > 16 ? `${n.label.slice(0, 15)}…` : n.label;
+      const isSelected = selected === n.key;
+      return `<g class="graph-node graph-${esc(n.category)}${isSelected ? " selected" : ""}" data-graph-node="${esc(n.key)}" tabindex="0" role="button" aria-label="${esc(n.category)}: ${esc(n.label)}">
+        <rect x="${pos.x}" y="${pos.y}" width="116" height="24" rx="7"></rect>
+        <text x="${pos.x + 6}" y="${pos.y + 16}">${esc(short)}</text>
+        <title>${esc(n.category)}: ${esc(n.label)}</title>
+      </g>`;
+    })
+    .join("");
+  const headers = columns
+    .map((cat, ci) => {
+      const count = (visibleByCategory.get(cat) || []).length;
+      const shownCount = (shownByCategory.get(cat) || []).length;
+      const label = `${GRAPH_CATEGORY_LABELS[cat] || cat} (${shownCount}${count > shownCount ? "/" + count : ""})`;
+      return `<text class="graph-col-label" x="${padX + ci * colW + 6}" y="24">${esc(label)}</text>`;
+    })
+    .join("");
+  let details = "";
+  if (selected) {
+    const node = nodeByKey.get(selected);
+    const connections = allLinks.filter((l) => l.from === selected || l.to === selected);
+    details = `
+      <div class="graph-details">
+        <div class="row spread">
+          <strong>${esc(node?.category)}: ${esc(node?.label)}</strong>
+          <button type="button" class="btn sm primary" data-graph-open="${esc(node?.category || "")}">Open ${esc(GRAPH_CATEGORY_LABELS[node?.category] || node?.category || "view")}</button>
+        </div>
+        <div class="small muted mono">${esc(selected)}</div>
+        ${
+          connections.length === 0
+            ? `<div class="empty-state" style="margin-top:0.4rem">No stored relationships for this node.</div>`
+            : `<div class="stack" style="margin-top:0.4rem">${connections
+                .map((l) => {
+                  const other = l.from === selected ? nodeByKey.get(l.to) : nodeByKey.get(l.from);
+                  const dir = l.from === selected ? "→" : "←";
+                  return `<div class="list-item"><span class="small">${esc(l.type)} ${dir} ${esc(other?.category || "unknown")}: ${esc(other?.label || (l.from === selected ? l.to : l.from))}${l.effect ? ` [effect: ${esc(l.effect)}]` : ""}${l.visibility ? ` [${esc(l.visibility)}]` : ""}${l.status ? ` [${esc(l.status)}]` : ""}</span></div>`;
+                })
+                .join("")}</div>`
+        }
+      </div>`;
+  }
+  container.innerHTML = `
+    <svg class="relationship-svg" viewBox="0 0 ${width} ${height}" style="width:100%;min-width:${Math.min(width, 680)}px;height:auto" role="img" aria-label="Relationship map of stored ZenAgentic configuration">
+      ${headers}
+      ${edgeSvg}
+      ${nodeSvg}
+    </svg>
+    <div class="item-meta" style="margin-top:0.35rem">
+      <span>Showing ${shownNodes.length} of ${allNodes.length} node(s)${allowedKeys ? " (focused)" : " (max 6 per type; use Focus to inspect)"} · ${shownLinks.length} link(s)</span>
+    </div>
+    ${details}`;
+  container.querySelectorAll("[data-graph-node]").forEach((el) => {
+    const select = () => {
+      const key = el.getAttribute("data-graph-node");
+      state.graphSelected = state.graphSelected === key ? null : key;
+      renderRelationshipGraph();
+    };
+    el.addEventListener("click", select);
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        select();
+      }
+    });
+  });
+  container.querySelectorAll("[data-graph-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const category = btn.getAttribute("data-graph-open");
+      const view = GRAPH_CATEGORY_VIEWS[category];
+      if (view) void navigate(view);
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -197,6 +197,10 @@ Registry table `tools` (`/api/registry/tools`):
 - `runtimes` (`/api/registry/runtimes`): `local`, `lan`, `cloud-api`, `self-hosted-gpu`, `opencode`. Seeded with local, OpenCode and cloud. Custom runtimes are configuration only; no deployment is performed.
 - `routing_rules` (`/api/registry/routing-rules`) + `GET /api/routing/resolve?taskType=...`: resolves a task type to agent/model/provider and reports usability. Automatic dispatch is planned.
 
+## Mission Control integration
+
+The browser UI exposes these registries through dedicated views: **Models** (providers, models, runtimes), **Integrations** (unified registry + relationship map), **Agents** (profiles), **Projects** (task trees, delegated execution, approvals via Coding Agent, retry/cancel), **Memory**, **Inbox**, **Calendar** (real task activity dates only; external calendar integrations not yet implemented), **Dashboard** (operational overview), and **Settings** (orchestration limits, routing controls, backup/restore, raw registry controls). All views call the same JSON APIs documented above; no frontend-only simulated data is used. Unavailable features (e.g. verification execution, MCP/plugin runtime) are labelled unavailable.
+
 ## Agent profiles and controlled multi-agent orchestration
 
 Agent profiles (`/api/agents`) persist: name, role, purpose, description, instructions, provider/model/registered model, runtime (`runtimeId`), tool permissions (`{ "edit": "ask", "shell": "deny", ... }`), project allowlist (`projectIds`), memory access (`none`/`project`/`all`), context budget, spending limit, verification policy and max concurrency.
