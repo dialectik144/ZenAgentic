@@ -12,6 +12,12 @@ export interface AppConfig {
   dataDir: string;
   /** Optional per-model token pricing (USD per 1M tokens) from MODEL_PRICING. */
   pricing: PricingTable;
+  /**
+   * Optional allowlist of directories the coding agent may operate in
+   * (WORKSPACE_ROOTS, comma or semicolon separated). Empty means any
+   * existing directory can be selected (server binds to 127.0.0.1 by default).
+   */
+  workspaceRoots: string[];
   providers: ProviderConfig[];
 }
 
@@ -129,6 +135,11 @@ export function loadConfig(env: Env = process.env): AppConfig {
     defaultProvider,
     dataDir: value(merged, "DATA_DIR", resolve(process.cwd(), "data")),
     pricing: parsePricing(merged.MODEL_PRICING),
+    workspaceRoots: value(merged, "WORKSPACE_ROOTS", "")
+      .split(/[;,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .map((s) => resolve(s)),
     providers,
   };
 }

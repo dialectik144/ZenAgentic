@@ -71,9 +71,19 @@ test("end-to-end: static UI, providers, status, chat, inference test, history", 
     assert.match(indexHtml, /<title>ZenAgentic<\/title>/);
     assert.match(indexHtml, /<strong>ZenAgentic<\/strong>/);
     assert.match(indexHtml, /Mission Control/);
-    for (const view of ["dashboard", "chat", "projects", "agents", "memory", "inbox", "settings"]) {
+    for (const view of [
+      "dashboard",
+      "chat",
+      "coding",
+      "projects",
+      "agents",
+      "memory",
+      "inbox",
+      "settings",
+    ]) {
       assert.match(indexHtml, new RegExp(`data-view="${view}"`));
     }
+    assert.match(indexHtml, /Coding Agent/);
     assert.equal(/prompt studio/i.test(indexHtml), false);
     assert.equal(/agentfoundry/i.test(indexHtml), false);
     const appJs = await (await fetch(`${baseUrl}/app.js`)).text();
@@ -81,6 +91,10 @@ test("end-to-end: static UI, providers, status, chat, inference test, history", 
     assert.match(appJs, /Test Connection/);
     assert.match(appJs, /Test Prompt/);
     assert.match(appJs, /ZenAgentic/);
+    assert.match(appJs, /Coding Agent/);
+    assert.match(appJs, /Test Prompt/);
+    assert.match(appJs, /Approve once/);
+    assert.match(appJs, /Reject/);
     const stylesCss = await (await fetch(`${baseUrl}/styles.css`)).text();
     assert.match(stylesCss, /@media \(max-width: 820px\)/);
     assert.match(stylesCss, /--bg: #07080d/);

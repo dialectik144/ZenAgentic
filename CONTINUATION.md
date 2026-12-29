@@ -2,114 +2,103 @@
 
 Last updated: 2026-12-29
 
-## Current state — Phase 3: Mission Control UI + Persistent Workspace (complete)
+## Current state — Phase 4: Agent Harness Integration (OpenCode-backed Coding Agent) complete + verified
 
-ZenAgentic is now a multi-view Mission Control dashboard with a zero-runtime-dependency Node server and durable SQLite workspace storage.
+ZenAgentic now runs real coding-agent sessions through the **existing authenticated OpenCode v2.7.0 service** using its documented HTTP API. No fake execution, no copied secrets, no new npm dependencies.
 
-### What works (verified)
-- **Branding**: ZenAgentic everywhere (title, sidebar brand, welcome screen, health endpoint, console log, package name, docs). No Prompt Studio. No AgentFoundry branding in visible UI.
-- **Mission Control UI** (`public/index.html`, `public/styles.css`, `public/app.js`): dark near-black theme with purple/blue gradients, glass surfaces, compact sidebar, mobile slide-out menu, responsive breakpoints (820px / 480px). Navigation:
-  1. Dashboard
-  2. Chat
-  3. Projects
-  4. Agents
-  5. Memory
-  6. Inbox
-  7. Settings
-- **Dashboard** (`GET /api/dashboard` + `POST /api/providers/status`): real counts and cards for:
-  - providers with live status (Connected / Authenticated / Inference ready / Disconnected / Error / Not configured)
-  - configured model names and server addresses
-  - recent conversations, recent tasks, active projects, recent errors
-  - request count, error count, tokens (prompt/completion/total), estimated API spend only when pricing is configured (otherwise "Pricing not configured")
-  - Local/Cloud segmented switch changes the selected provider category and lists that category's providers with live status; selecting a provider never implies availability
-  - helpful empty states; no invented stats
-  - Usage by model table
-- **Chat** view: existing chat functionality preserved (provider select, Test Connection, Test Prompt, checklist, conversation select/new/delete, messages, Enter-to-send). On failure the failed turn is not saved; after success status becomes inference-ready.
-- **Projects & Tasks** view (`/api/projects`, `/api/tasks`):
-  - create/rename/delete projects with descriptions
-  - create tasks with project + agent assignment
-  - enforced lifecycle: PENDING → ACTIVE → REVIEW → COMPLETED or FAILED (with allowed reopen/retry transitions); invalid transitions return 400
-  - task history events (`created`, `status_changed`, `status_review`, `status_completed`, `status_failed`, `updated`) viewable per task
-  - filters by project/status
-  - deleting a project cascades its tasks; deleting an agent unassigns tasks
-- **Agents** view (`/api/agents`): four seeded roles (Planner, Builder, Researcher, Reviewer) plus create/view/edit/delete. Stores name, role, description, providerId, optional model override, permissions (string array). Enriched with `providerLabel` and `effectiveModel`. Clear UI notice: **agent execution is not yet implemented**; no browser terminal or delegation.
-- **Memory** view (`/api/memories`): create/edit/delete notes, tags, source metadata, optional project; server-side search by text (`q`), tag, and project.
-- **Inbox** view (`/api/inbox`): entries only from real events:
-  - task moved to REVIEW → `approval`
-  - task COMPLETED → `task_completed`
-  - task FAILED → `task_failed`
-  - provider error on chat/inference → `error`
-  - backup downloaded → `system`
-  - mark read, mark all read, delete; unread badge in sidebar
-- **Settings** view: read-only provider summary (never API keys), storage/backup info, usage & estimated cost, recent errors, Export JSON button, Download SQLite backup button.
-- **Persistent storage** (`src/store.ts`, `ConversationStore`, `node:sqlite`):
-  - Database: `data/zenagentic.db` by default (`DATA_DIR` env var), WAL mode, foreign keys, busy timeout.
-  - Tables: `conversations`, `messages`, `projects`, `agents`, `tasks`, `task_events`, `memories`, `inbox`, `provider_configs`, `usage_events`, `error_records`, `meta`.
-  - Provider configs are synced non-secret fields only (`apiKey` never stored; `publicProviders()` exposes `hasApiKey` boolean only).
-  - Export: `GET /api/export` → JSON snapshot (no secrets). Backup: `GET /api/backup` → consistent `VACUUM INTO` SQLite snapshot (temp file cleaned up).
-  - `appendTurn()` persists only successful chat turns atomically; failed turns are not saved.
-- **Usage/cost data structures** (`src/pricing.ts`): `MODEL_PRICING` optional JSON `{"model":{"inputPer1M":n,"outputPer1M":n}}` (USD per 1M tokens). Provider token usage is read from OpenAI-compatible `usage.prompt_tokens/completion_tokens/total_tokens` and Anthropic `usage.input_tokens/output_tokens`. Cost is `null` unless pricing exists. No paid calls were made.
-- **Error records**: provider chat/inference failures are stored with provider id, HTTP status and sanitized message (`Bearer ...` and `sk-...` redacted), and also create an inbox error entry.
+### Environment inspected (this milestone)
+- OS: Ubuntu 26.04.1 proot inside Android Termux (`/data/data/com.termux` exists, `$PREFIX` empty, `uname` shows `PRoot-Distro`, `/etc/os-release` Ubuntu). Detected by `detectEnvironment()` as `termux-proot`.
+- Node v26.15.1, npm 11.21.3, aarch64.
+- OpenCode CLI: `/root/.opencode/bin/opencode`, version **v2.7.0**.
+- Running OpenCode service: `opencode serve --service`, PID 23189, HTTP at `http://127.0.0.1:49374` (loopback only).
+- Existing service registration: `/root/.local/state/opencode/service.json` (contains `url`, `password`, `pid`, `version`). **Not modified.** OpenCode's own CLI/current session was not touched, restarted, or reconfigured.
+- OpenCode API auth: HTTP Basic, username `opencode`, password from the service registration file. OpenAPI spec fetched via `opencode api GET /openapi.json` (v2.7.0, OpenAPI 3.1).
+- DeepSeek/OpenAI/Anthropic API keys in ZenAgentic's `.env`: none found; OpenCode credentials are not reused by ZenAgentic's own Chat provider layer.
 
-### Testing (24/24 passing)
-- `npm run typecheck` → clean
-- `npm test` → 24/24 pass
-  - Existing 21 tests preserved (config, providers, inference checks, server e2e, conversations, store)
-  - New `test/workspace.test.ts`:
-    - store: seeded agent roles, projects/tasks/agents/memory/inbox CRUD, invalid transitions, persistence across reopen on disk, provider config secret exclusion
-    - store: usage summary with/without pricing, errors, export, SQLite backup header
-    - API integration with fake upstream: dashboard initial state, project CRUD, agent CRUD/validation/enrichment, task lifecycle + history + inbox events, inbox read/read-all, memory search/CRUD, chat usage + cost estimate, failing chat records error + inbox, export JSON has no secrets, SQLite backup download + system inbox entry, deletes/cascades, dashboard aggregates
-    - static UI test asserts ZenAgentic branding, all 7 nav views, no Prompt Studio, Test Connection/Test Prompt in app.js, responsive CSS breakpoints
+### Implemented
+- **`src/opencode.ts`** (new, zero dependencies):
+  - `discoverOpenCodeService()`: checks `OPENCODE_SERVER_URL` (+ `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`), `OPENCODE_SERVICE_FILE`, then OpenCode state dirs (`$XDG_STATE_HOME/opencode`, `~/.local/state/opencode`, Windows `%LOCALAPPDATA%\opencode\state`, `%LOCALAPPDATA%\opencode`, `%APPDATA%\opencode`, legacy `~/.config/opencode`) for `service.json` / `service-*.json`. Validates with `GET /api/info` (2.5 s timeout). Rejects non-loopback URLs. Never starts or restarts OpenCode.
+  - `OpenCodeClient`: Basic auth `opencode:<password>` read at runtime; never logged/exposed. Methods for `info`, `project.list`, `agent.list`, `model.list`, `model.default`, `session.create`, `session.get`, `session.active`, `session.prompt`, `session.message.list`, `session.permission.list`, `session.permission.reply`, `session.interrupt`, `session.diff`, `vcs.status`, `vcs.diff`, `provider.list`.
+  - `CODING_PERMISSIONS` session ruleset (applied on top of OpenCode agent rules; last match wins): allow `read`/`glob`/`grep`, allow `git status|diff|log|show`, **ask** for `edit`, `shell`, `.env` reads, `webfetch`/`websearch`; **deny** everything else (including `external_directory`, `subagent`, `question`, `skill`, `browser`, `execute`, `generate_image`).
+  - `assessPermission()`: advisory risk classification for approval UI (high risk for sensitive paths, external directory, destructive/external shell commands, image generation; normal for edits/shell/tests/read/web).
+  - `detectEnvironment()`: reports `windows | termux | termux-proot | linux | macos`.
+- **`src/store.ts`**:
+  - New table `coding_sessions` (id = OpenCode session id, title, directory, agent, provider_id, model_id, status, latest_prompt, timestamps, recorded input/output/cost totals).
+  - New table `coding_permission_notices` (dedupe inbox approval entries per permission request).
+  - Methods: `createCodingSession`, `getCodingSession`, `listCodingSessions`, `updateCodingSession`, `hasPermissionNotice`, `markPermissionNotice`.
+  - Included in `exportData()` as `codingSessions`; no secrets stored.
+- **`src/server.ts`**:
+  - New `/api/system` (environment detection).
+  - Coding endpoints: `GET /api/coding/status`, `GET /api/coding/workspaces`, `GET /api/coding/options?directory=...`, `GET/POST /api/coding/sessions`, `GET /api/coding/sessions/:id`, `POST /api/coding/sessions/:id/prompt`, `POST /api/coding/sessions/:id/permissions/:requestId`, `POST /api/coding/sessions/:id/interrupt`, `GET .../diff`, `GET .../git/status`, `GET .../git/diff?mode=working|branch|committed`.
+  - Workspace validation: directory must exist; optional `WORKSPACE_ROOTS` allowlist (403 outside). Only loopback OpenCode service.
+  - Session creation sends `permissions: CODING_PERMISSIONS`, `location.directory`, `agent`, `model {providerID, id}`, `metadata {zenagentic:true}`. Validates chosen model/agent against live OpenCode lists for that directory.
+  - Status derivation from OpenCode active map + last idle message outcome / session outcome: `starting | running | waiting_approval | completed | failed | interrupted | idle`.
+  - Sync integration: new pending permissions create `approval` inbox entries; terminal status transitions create `task_completed` / `task_failed` / `system` inbox entries and error records for failures; token/cost deltas from OpenCode session info are recorded as usage events (`source: "opencode-coding-agent"`).
+  - OpenCode errors mapped without leaking credentials; permission decisions limited to `once` | `reject` (never `always`); interrupt also rejects any leftover pending permissions as a fallback.
+  - Model list lazy-init retry (500 ms) for brand-new directories (OpenCode can return an empty model snapshot on the first call for a new location).
+- **`public/` UI**:
+  - New sidebar nav item **Coding Agent** (8 views total).
+  - New coding task form: known project directory select + editable workspace path + Load button, model select grouped by provider (free models marked `· free` and preferred by default), agent select, prompt textarea.
+  - Saved coding sessions list (resume by clicking).
+  - Live session panel: status chip, workspace, agent, model, cost/tokens, Refresh / Cancel run, outcome banner.
+  - Approval cards with action, resources, risk badge, reason, proposed edit patches (`metadata.files`), **Approve once** / **Reject** buttons.
+  - Transcript showing user messages, assistant text, tool calls with status/input/output, shell output, idle outcomes.
+  - File changes section with per-file diff patches + on-demand Git status / Git diff.
+  - Follow-up composer to resume the same OpenCode session.
+  - Polls every 1.5 s only while status is `running`, `waiting_approval` or `starting`; stops when leaving the view or reaching a terminal state.
+  - Styles added for tool cards, code blocks, permission cards, diff entries, policy list; responsive existing layout preserved.
+- **Tests** (`npm test` → **31/31 pass**; `npm run typecheck` clean):
+  - New `test/coding.test.ts`: 7 tests (permission risk assessment, coding ruleset, environment detection, OpenCode discovery + loopback rejection, coding session store persistence across reopen, full Coding Agent API workflow with a fake authenticated OpenCode v2 server, unavailable-OpenCode behavior).
+  - Full workflow test verifies: auth header, model/agent filtering, free flag, default model, workspace restriction 403/400, session create body (permissions/location/model/agent/metadata), proposed patch in pending permission, invalid `always` decision rejected 400, approve once, tool output + assistant reply + diff + cost, usage + inbox notifications, git status/diff proxy, follow-up resume with cumulative usage delta, rejection path (tool error, empty diff), cancellation path (interrupt + reject pending permission), saved sessions, export without OpenCode password, 404 unknown session.
+  - Existing 24 tests still pass.
 
-### Live verification in this environment (Termux, Node v26.15.1)
-- Main server running on `http://127.0.0.1:3000` with new build.
-- `GET /api/health` → `{"ok":true,"name":"ZenAgentic","version":"0.1.0"}`
-- `/`, `/styles.css`, `/app.js` → HTTP 200 with correct content types.
-- `/api/dashboard` → counts `{conversations:0, projects:0, tasks:0, agents:4, memories:0, inbox:0, unreadInbox:0}`, providers `local-qwen:local, deepseek:cloud, openai:cloud, claude:cloud`.
-- `/api/agents` → 4 seeded roles with effective model `qwen2.5-7b-instruct`.
-- `POST /api/providers/status` → `local-qwen=disconnected, deepseek=unconfigured, openai=unconfigured, claude=unconfigured`.
-- Persistence across real process restart verified on a temporary port/data dir: created project, renamed it, created task → ACTIVE, memory, agent; killed and restarted server; all data, task history, project link and dashboard counts survived.
-- `node --check public/app.js` → OK; static check confirmed all 63 `getElementById` ids exist in `index.html` or generated HTML.
-- No `.env` exists; no API keys in env or repo; `data/` and `.env` are gitignored.
+### Live verification on Android Termux (real OpenCode + free model, no paid calls)
+- Started the real ZenAgentic server on `http://127.0.0.1:3000`; coding status: `available: true, version: "2.7.0", source: "service registration", environment: "termux-proot"`.
+- Created disposable git repo `/tmp/opencode/zenagentic-demo` with `greet()` missing a trailing `!` and a failing test.
+- Ran task through ZenAgentic API on port 3000 with:
+  - model `opencode/deepseek-v4.1-flash-free` (cost 0 per OpenCode model list)
+  - agent `build`
+  - session id `ses_d3eab581cffe7r1j0wrvEpMY99`
+- Observed:
+  - Read tool read `src/greet.js` and `test/greet.test.js`.
+  - Status `waiting_approval` with `edit ["src/greet.js"]` (risk normal, save `["*"]`) → approved once via ZenAgentic.
+  - Edit applied: `` `Hello, ${name}` `` → `` `Hello, ${name}!` ``.
+  - Status `waiting_approval` with `shell ["npm test"]` → approved once via ZenAgentic.
+  - `npm test` output captured: `tests 1 / pass 1 / fail 0`.
+  - Final status `completed`, outcome `succeeded`, cost `0`, tokens `{input: 3143, output: 388, reasoning: 30}`.
+  - Session diff: `src/greet.js` (+1 −1, modified); Git status showed `M src/greet.js`.
+  - Inbox received `approval` entries and `task_completed`; usage recorded 1 request / 3531 tokens / $0.
+  - Restarted ZenAgentic; session list and full detail (messages, diff, outcome) still loaded from SQLite + OpenCode.
+- Permission rejection verified live on temp server 3212: rejecting an `edit` request returned tool error "Rejected by user in test", left `README.md` unchanged, and diff stayed empty.
+- Cancellation verified live on temp server 3212: approving `sleep 25`, calling interrupt returned `{"interrupted":true,...}`, and the run ended `interrupted` without waiting 25 s.
+- Additional real OpenCode probe confirmed interrupt while a permission is pending clears the pending permission and ends the session as `idle: interrupted`.
+- Secret check: OpenCode password was not found in `data/zenagentic.db`, server logs, or frontend code; export JSON test asserts it is excluded. No `.env` was created in the repo.
 
-### Real model status
-- Still **no real model connected**. No DeepSeek/OpenAI/Anthropic credentials were found in the environment or home directories; OpenCode's own runtime credentials are not reused.
-- `https://api.deepseek.com/models` returns HTTP 401 without a key (network reachable; credential missing).
-- Code paths for `inference-ready` are tested with a local fake OpenAI-compatible upstream and via `/api/providers/:id/infer`, but no live cloud/local model reply has been obtained yet.
-- To connect DeepSeek: add `DEEPSEEK_API_KEY=...` to `~/projects/ZenAgentic/.env`, restart `npm start`, select DeepSeek, click Test Connection then Test Prompt.
-- To connect local Qwen: run an OpenAI-compatible server on `http://127.0.0.1:8080/v1` and use provider `local-qwen`.
-
-### Not implemented / explicit limitations
-- Real model connection & live inference (blocked on credentials/local server).
-- Agent execution, tool calling, terminal command execution from browser, automatic delegation, multi-agent orchestration.
-- Streaming responses (SSE).
-- Browser UI for editing provider settings (currently `.env` + restart).
-- Visual memory graph (intentionally skipped; only real stored relationships are shown).
-- Restore/import UI for exports/backups (backup files can be copied over `data/zenagentic.db` while stopped).
-- Authentication on server.
-- Visual browser testing of responsive layout (no headless browser installed; CSS breakpoints and DOM ids verified statically and via tests).
-
-## Environment / repo facts
-- Working dir: `/data/data/com.termux/files/home/projects/ZenAgentic`
-- Git branch: `master`
-- Commits:
+### Git
+- Branch `master`. Commit history:
   1. `9db8e8b` Initial AgentFoundry v0.1 foundation
   2. `d17701c` Rebrand to ZenAgentic and add provider connection status
   3. `306eb6e` Add model availability/inference checks and persistent conversation history
-  4. Phase 3 commit: Mission Control UI + persistent workspace (this milestone)
-- Git user: Matthew Wellings (email placeholder `YOUR_GITHUB_EMAIL`)
-- Platform: Termux on Android (aarch64), Node v26.15.1, npm 11.21.3
-- No remote push performed (per instructions).
+  4. `704be02` Build Mission Control UI and persistent workspace
+  5. (this milestone) `Add OpenCode-backed coding agent harness` — commit locally, not pushed.
+
+### Remaining limitations / next steps
+1. No multi-agent delegation yet (single OpenCode session workflow implemented first, as instructed).
+2. Coding Agent requires an already-running OpenCode v2 service; ZenAgentic does not start one. Other OpenCode versions may need adapter adjustments.
+3. No streaming events from OpenCode; UI polls every 1.5 s while running.
+4. No UI to delete/archive saved coding sessions.
+5. Agents page definitions are still separate from OpenCode sessions; wiring ZenAgentic Agents into delegation is future work.
+6. No restore/import UI for backups.
+7. No server authentication on ZenAgentic itself (bind 127.0.0.1; never expose publicly).
+8. Visual browser testing still not automated (no headless browser available); DOM IDs (80), JS syntax and HTTP endpoints verified statically/live.
 
 ## Suggested next steps
-1. Connect a real model (DeepSeek key in `.env` or local llama.cpp/Ollama server) and verify `inference-ready`.
-2. Optional: browser settings editor for provider base URL / model / key (store server-side, never return secrets).
-3. Streaming chat responses (SSE) and cancel button.
-4. Agent execution layer: tools, tool-call loop per provider, approval gates, audit log.
-5. Multi-agent orchestration and cost-aware routing using `usage_events`.
-6. Memory graph if real relations (e.g. memory ↔ project ↔ tags) are added.
-7. Import/restore from exported JSON or SQLite backup.
-8. Windows 11 smoke test in PowerShell.
+1. Use Coding Agent UI on phone browser (`http://127.0.0.1:3000` → Coding Agent) and confirm visual layout.
+2. Implement agent delegation: map ZenAgentic agent roles to OpenCode sessions/subagents under user approval.
+3. Add streaming progress via OpenCode `GET /api/event` proxy (optional).
+4. Add session archive/delete controls.
+5. Windows 11 smoke test (PowerShell `npm install`, `npm run build`, `npm start`; OpenCode state discovery covers `%LOCALAPPDATA%` and `%USERPROFILE%\.local\state`).
+6. Connect a real Chat model (DeepSeek key in `.env` or local Qwen server).
 
 ## How to resume
 ```sh
@@ -118,4 +107,4 @@ npm run typecheck
 npm test
 npm start     # http://127.0.0.1:3000, data in ./data/zenagentic.db
 ```
-Key backend files: `src/store.ts`, `src/providers.ts`, `src/server.ts`, `src/pricing.ts`. UI: `public/index.html`, `public/styles.css`, `public/app.js`.
+Key backend files: `src/opencode.ts`, `src/store.ts`, `src/server.ts`, `src/providers.ts`, `src/pricing.ts`. UI: `public/index.html`, `public/styles.css`, `public/app.js`.

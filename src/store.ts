@@ -202,6 +202,22 @@ export interface DashboardCounts {
   inbox: number;
 }
 
+export interface CodingSessionRecord {
+  id: string;
+  title: string;
+  directory: string;
+  agent: string;
+  providerId: string;
+  modelId: string;
+  status: string;
+  latestPrompt: string;
+  createdAt: string;
+  updatedAt: string;
+  recordedInputTokens: number;
+  recordedOutputTokens: number;
+  recordedCostUsd: number;
+}
+
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
 
@@ -370,6 +386,29 @@ export class ConversationStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_errors_created ON error_records (created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS coding_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        latest_prompt TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        recorded_input_tokens INTEGER NOT NULL DEFAULT 0,
+        recorded_output_tokens INTEGER NOT NULL DEFAULT 0,
+        recorded_cost_usd REAL NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_coding_sessions_updated ON coding_sessions (updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS coding_permission_notices (
+        request_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -1393,6 +1432,151 @@ export class ConversationStore {
     };
   }
 
+  // -------------------------------------------------------------------------
+  // Coding agent sessions (OpenCode-backed)
+  // -------------------------------------------------------------------------
+
+  private mapCodingSession(row: {
+    id: string;
+    title: string;
+    directory: string;
+    agent: string;
+    provider_id: string;
+    model_id: string;
+    status: string;
+    latest_prompt: string;
+    created_at: string;
+    updated_at: string;
+    recorded_input_tokens: number;
+    recorded_output_tokens: number;
+    recorded_cost_usd: number;
+  }): CodingSessionRecord {
+    return {
+      id: row.id,
+      title: row.title,
+      directory: row.directory,
+      agent: row.agent,
+      providerId: row.provider_id,
+      modelId: row.model_id,
+      status: row.status,
+      latestPrompt: row.latest_prompt,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      recordedInputTokens: Number(row.recorded_input_tokens),
+      recordedOutputTokens: Number(row.recorded_output_tokens),
+      recordedCostUsd: Number(row.recorded_cost_usd),
+    };
+  }
+
+  createCodingSession(input: {
+    id: string;
+    title: string;
+    directory: string;
+    agent: string;
+    providerId: string;
+    modelId: string;
+    status?: string;
+    latestPrompt?: string;
+  }): CodingSessionRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO coding_sessions (id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.title,
+        input.directory,
+        input.agent,
+        input.providerId,
+        input.modelId,
+        input.status ?? "idle",
+        input.latestPrompt ?? "",
+        now,
+        now,
+      );
+    return this.getCodingSession(input.id)!;
+  }
+
+  getCodingSession(id: string): CodingSessionRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd
+         FROM coding_sessions WHERE id = ?`,
+      )
+      .get(id) as Parameters<ConversationStore["mapCodingSession"]>[0] | undefined;
+    return row ? this.mapCodingSession(row) : null;
+  }
+
+  listCodingSessions(): CodingSessionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd
+         FROM coding_sessions ORDER BY updated_at DESC, created_at DESC`,
+      )
+      .all() as Array<Parameters<ConversationStore["mapCodingSession"]>[0]>;
+    return rows.map((row) => this.mapCodingSession(row));
+  }
+
+  updateCodingSession(
+    id: string,
+    changes: {
+      title?: string;
+      status?: string;
+      latestPrompt?: string;
+      agent?: string;
+      providerId?: string;
+      modelId?: string;
+      recordedInputTokens?: number;
+      recordedOutputTokens?: number;
+      recordedCostUsd?: number;
+    },
+  ): CodingSessionRecord | null {
+    const existing = this.getCodingSession(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE coding_sessions
+         SET title = ?, status = ?, latest_prompt = ?, agent = ?, provider_id = ?, model_id = ?,
+             recorded_input_tokens = ?, recorded_output_tokens = ?, recorded_cost_usd = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.title ?? existing.title,
+        changes.status ?? existing.status,
+        changes.latestPrompt ?? existing.latestPrompt,
+        changes.agent ?? existing.agent,
+        changes.providerId ?? existing.providerId,
+        changes.modelId ?? existing.modelId,
+        changes.recordedInputTokens ?? existing.recordedInputTokens,
+        changes.recordedOutputTokens ?? existing.recordedOutputTokens,
+        changes.recordedCostUsd ?? existing.recordedCostUsd,
+        now,
+        id,
+      );
+    return this.getCodingSession(id);
+  }
+
+  hasPermissionNotice(requestId: string): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM coding_permission_notices WHERE request_id = ?").get(requestId),
+    );
+  }
+
+  markPermissionNotice(requestId: string, sessionId: string): boolean {
+    if (this.hasPermissionNotice(requestId)) return false;
+    this.db
+      .prepare(
+        "INSERT INTO coding_permission_notices (request_id, session_id, created_at) VALUES (?, ?, ?)",
+      )
+      .run(requestId, sessionId, new Date().toISOString());
+    return true;
+  }
+
   exportData(): Record<string, unknown> {
     return {
       conversations: this.listConversations().map((c) => this.getConversation(c.id)),
@@ -1404,6 +1588,7 @@ export class ConversationStore {
       providerConfigs: this.listProviderConfigs(),
       usageEvents: this.listUsageEvents(1_000_000),
       errors: this.listErrors(1_000_000),
+      codingSessions: this.listCodingSessions(),
     };
   }
 

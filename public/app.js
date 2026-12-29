@@ -25,6 +25,7 @@ const STATUS_LABELS = {
 const VIEW_META = {
   dashboard: { title: "Dashboard", subtitle: "Mission Control overview" },
   chat: { title: "Chat", subtitle: "Talk to your configured model provider" },
+  coding: { title: "Coding Agent", subtitle: "Run real coding tasks through OpenCode" },
   projects: { title: "Projects", subtitle: "Projects, tasks and task history" },
   agents: { title: "Agents", subtitle: "Role definitions for future orchestration" },
   memory: { title: "Memory", subtitle: "Saved notes and project knowledge" },
@@ -94,6 +95,25 @@ const state = {
     busy: false,
     testing: false,
     checkToken: 0,
+  },
+  coding: {
+    status: null,
+    workspaces: [],
+    defaultDirectory: "",
+    workspaceDirectory: "",
+    options: { directory: "", models: [], agents: [], defaultModel: null },
+    sessions: [],
+    activeSessionId: null,
+    detail: null,
+    detailError: null,
+    modelKey: "",
+    agent: "build",
+    busy: false,
+    loadingDetail: false,
+    pollTimer: null,
+    gitStatus: null,
+    gitDiff: null,
+    gitDiffMode: "working",
   },
 };
 
@@ -514,6 +534,7 @@ function showLoading(label = "Loading…") {
 
 async function navigate(view) {
   if (!VIEW_META[view]) view = "dashboard";
+  stopCodingPolling();
   state.view = view;
   closeSidebar();
   updateNav();
@@ -552,6 +573,8 @@ async function loadViewData(view) {
         await fetchConversation(state.chat.conversations[0].id);
       }
     }
+  } else if (view === "coding") {
+    await loadCodingViewData();
   } else if (view === "projects") {
     await loadProviders();
     const [p, t, a] = await Promise.all([
@@ -595,6 +618,7 @@ async function loadViewData(view) {
 function renderView(view) {
   if (view === "dashboard") renderDashboard();
   else if (view === "chat") renderChat();
+  else if (view === "coding") renderCoding();
   else if (view === "projects") renderProjects();
   else if (view === "agents") renderAgents();
   else if (view === "memory") renderMemory();
@@ -2112,6 +2136,825 @@ function renderSettings() {
       toast(`Backup failed: ${err.message}`, "error");
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Coding Agent (OpenCode integration)
+// ---------------------------------------------------------------------------
+
+const CODING_STATUS_LABELS = {
+  starting: "Starting",
+  running: "Running",
+  waiting_approval: "Waiting for approval",
+  completed: "Completed",
+  failed: "Failed",
+  interrupted: "Interrupted",
+  idle: "Idle",
+};
+
+function codingStatusClass(status) {
+  if (status === "completed") return "COMPLETED";
+  if (status === "failed") return "FAILED";
+  if (status === "waiting_approval" || status === "interrupted") return "REVIEW";
+  if (status === "running" || status === "starting") return "ACTIVE";
+  return "PENDING";
+}
+
+function codingModelKey(m) {
+  return `${m.providerID}::${m.id}`;
+}
+
+function stopCodingPolling() {
+  if (state.coding.pollTimer !== null) {
+    window.clearTimeout(state.coding.pollTimer);
+    state.coding.pollTimer = null;
+  }
+}
+
+function codingWorkspaceOptionsHtml() {
+  const dirs = state.coding.workspaces.map((w) => w.directory);
+  if (state.coding.workspaceDirectory && !dirs.includes(state.coding.workspaceDirectory)) {
+    dirs.unshift(state.coding.workspaceDirectory);
+  }
+  if (dirs.length === 0) return `<option value="">No project directories detected</option>`;
+  return dirs
+    .map(
+      (d) =>
+        `<option value="${esc(d)}" ${d === state.coding.workspaceDirectory ? "selected" : ""}>${esc(d)}</option>`,
+    )
+    .join("");
+}
+
+function codingModelOptionsHtml() {
+  const models = state.coding.options.models || [];
+  if (models.length === 0) return `<option value="">No models available</option>`;
+  const groups = new Map();
+  models.forEach((m, index) => {
+    const label = m.providerName || m.providerID;
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push({ m, index });
+  });
+  let html = "";
+  for (const [providerName, items] of groups) {
+    html += `<optgroup label="${esc(providerName)}">`;
+    for (const { m, index } of items) {
+      const selected = codingModelKey(m) === state.coding.modelKey ? "selected" : "";
+      html += `<option value="${index}" ${selected}>${esc(m.name)} (${esc(m.id)})${m.free ? " · free" : ""}</option>`;
+    }
+    html += `</optgroup>`;
+  }
+  return html;
+}
+
+function codingAgentOptionsHtml() {
+  const agents = state.coding.options.agents || [];
+  if (agents.length === 0) return `<option value="">No agents available</option>`;
+  return agents
+    .map(
+      (a) =>
+        `<option value="${esc(a.id)}" ${a.id === state.coding.agent ? "selected" : ""}>${esc(a.name)} (${esc(a.id)})</option>`,
+    )
+    .join("");
+}
+
+async function loadCodingOptions(directory) {
+  if (!directory || !state.coding.status?.available) {
+    state.coding.options = { directory: "", models: [], agents: [], defaultModel: null };
+    return;
+  }
+  const data = await api(`/api/coding/options?directory=${encodeURIComponent(directory)}`);
+  state.coding.options = data;
+  const models = data.models || [];
+  let chosen = models.find((m) => codingModelKey(m) === state.coding.modelKey);
+  if (!chosen) {
+    const def = data.defaultModel
+      ? models.find(
+          (m) => m.providerID === data.defaultModel.providerID && m.id === data.defaultModel.id,
+        )
+      : null;
+    chosen = models.find((m) => m.free) || def || models[0] || null;
+    state.coding.modelKey = chosen ? codingModelKey(chosen) : "";
+  }
+  if (!(data.agents || []).some((a) => a.id === state.coding.agent)) {
+    const build = (data.agents || []).find((a) => a.id === "build");
+    state.coding.agent = build?.id || data.agents?.[0]?.id || "build";
+  }
+}
+
+async function loadCodingViewData() {
+  stopCodingPolling();
+  const [status, workspaces, sessionsResp] = await Promise.all([
+    api("/api/coding/status"),
+    api("/api/coding/workspaces"),
+    api("/api/coding/sessions"),
+  ]);
+  state.coding.status = status;
+  state.coding.workspaces = workspaces.workspaces || [];
+  state.coding.defaultDirectory = workspaces.defaultDirectory || "";
+  state.coding.sessions = sessionsResp.sessions || [];
+  if (!state.coding.workspaceDirectory) {
+    state.coding.workspaceDirectory =
+      state.coding.defaultDirectory || state.coding.workspaces[0]?.directory || "";
+  }
+  if (!state.coding.activeSessionId && state.coding.sessions.length > 0) {
+    state.coding.activeSessionId = state.coding.sessions[0].id;
+  }
+  if (status.available && state.coding.workspaceDirectory) {
+    try {
+      await loadCodingOptions(state.coding.workspaceDirectory);
+    } catch (err) {
+      state.coding.options = { directory: "", models: [], agents: [], defaultModel: null };
+      toast(`Could not load models: ${err.message}`, "error");
+    }
+  }
+  if (state.coding.activeSessionId) {
+    try {
+      await fetchCodingDetail(state.coding.activeSessionId, { silent: true });
+    } catch (err) {
+      state.coding.detailError = err.message;
+      state.coding.detail = null;
+    }
+  }
+}
+
+async function fetchCodingDetail(id, opts = {}) {
+  if (!opts.silent) state.coding.loadingDetail = true;
+  try {
+    const prevId = state.coding.activeSessionId;
+    const data = await api(`/api/coding/sessions/${encodeURIComponent(id)}`);
+    state.coding.detail = data;
+    state.coding.detailError = null;
+    state.coding.activeSessionId = id;
+    if (prevId !== id) {
+      state.coding.gitStatus = null;
+      state.coding.gitDiff = null;
+    }
+    if (data.session) {
+      const idx = state.coding.sessions.findIndex((s) => s.id === data.session.id);
+      if (idx >= 0) state.coding.sessions[idx] = { ...state.coding.sessions[idx], ...data.session };
+      else state.coding.sessions.unshift(data.session);
+    }
+  } catch (err) {
+    state.coding.detailError = err.message;
+    throw err;
+  } finally {
+    state.coding.loadingDetail = false;
+  }
+}
+
+function renderCoding() {
+  const status = state.coding.status || { available: false };
+  const env = status.environment;
+  const statusNotice = status.available
+    ? `<div class="notice info section">
+        <strong>OpenCode is connected.</strong> Version ${esc(status.version || "unknown")} · found via ${esc(status.source || "service registration")}${env ? ` · ${esc(env.description)}` : ""}. Sessions are created on your existing OpenCode service and are not exposed publicly.
+      </div>`
+    : `<div class="notice section">
+        <strong>OpenCode service not found.</strong> ${esc(status.message || "Start OpenCode to enable the Coding Agent.")}
+        ZenAgentic does not start or restart OpenCode and never copies its credentials.
+      </div>`;
+  viewRoot.innerHTML = `
+    ${statusNotice}
+
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">New coding task</h3>
+        <span class="pill"><span class="dot ${status.available ? "ok" : "warn"}"></span>${status.available ? "OpenCode available" : "OpenCode unavailable"}</span>
+      </div>
+      <form id="codingNewForm" class="stack">
+        <div class="form-grid">
+          <div class="field">
+            <label for="codingWorkspace">Known project directory</label>
+            <select id="codingWorkspace" ${status.available ? "" : "disabled"}>${codingWorkspaceOptionsHtml()}</select>
+          </div>
+          <div class="field">
+            <label for="codingWorkspacePath">Workspace path (existing directory)</label>
+            <div class="row">
+              <input id="codingWorkspacePath" type="text" value="${esc(state.coding.workspaceDirectory)}" placeholder="/path/to/project" ${status.available ? "" : "disabled"} />
+              <button type="button" id="codingLoadOptions" class="btn sm" ${status.available ? "" : "disabled"}>Load</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="codingModel">Model</label>
+            <select id="codingModel" ${status.available ? "" : "disabled"}>${codingModelOptionsHtml()}</select>
+          </div>
+          <div class="field">
+            <label for="codingAgent">Agent</label>
+            <select id="codingAgent" ${status.available ? "" : "disabled"}>${codingAgentOptionsHtml()}</select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="codingPrompt">Task prompt</label>
+          <textarea id="codingPrompt" rows="3" placeholder="e.g. Read src/math.js and test/math.test.js, find the bug, fix it, and run npm test." ${status.available ? "" : "disabled"}></textarea>
+        </div>
+        <div class="form-actions">
+          <button id="codingStartBtn" type="submit" class="btn primary" ${status.available ? "" : "disabled"}>Start coding session</button>
+          <span class="hint">File edits and shell commands pause for your approval. Read/search and git status/diff are allowed inside the selected workspace only.</span>
+        </div>
+      </form>
+    </div>
+
+    <div class="grid two-col section">
+      <div class="card">
+        <h3 class="card-title">Saved coding sessions</h3>
+        <div id="codingSessionsList"></div>
+      </div>
+      <div class="card">
+        <h3 class="card-title">Tool permission policy</h3>
+        <ul class="policy-list">
+          <li><strong>Allowed:</strong> read, search (glob/grep), <code>git status</code>, <code>git diff</code>, <code>git log</code>, <code>git show</code> inside the selected workspace.</li>
+          <li><strong>Approval required:</strong> file edits, shell commands (including tests), <code>.env</code> or other sensitive file reads, web fetches/searches.</li>
+          <li><strong>Blocked by default:</strong> access outside the workspace, subagents, browser, skill execution, image generation (may cost money), Code Mode execution.</li>
+          <li><strong>Never offered:</strong> “Allow always” — approvals apply once. Destructive commands are flagged in the approval card. For stronger isolation, run in a VM/container; shell directory detection is best effort.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div id="codingSessionArea"></div>
+  `;
+
+  bindCodingPageEvents();
+  renderCodingSessionsList();
+  bindCodingSessionListEvents();
+  renderCodingSessionArea();
+}
+
+function bindCodingPageEvents() {
+  const workspaceSelect = document.getElementById("codingWorkspace");
+  const workspacePath = document.getElementById("codingWorkspacePath");
+  const modelSelect = document.getElementById("codingModel");
+  const agentSelect = document.getElementById("codingAgent");
+  const loadBtn = document.getElementById("codingLoadOptions");
+  const form = document.getElementById("codingNewForm");
+
+  const reloadOptionsForPath = async () => {
+    const dir = workspacePath.value.trim();
+    if (!dir) return;
+    state.coding.workspaceDirectory = dir;
+    try {
+      await loadCodingOptions(dir);
+      modelSelect.innerHTML = codingModelOptionsHtml();
+      agentSelect.innerHTML = codingAgentOptionsHtml();
+    } catch (err) {
+      toast(`Could not load models: ${err.message}`, "error");
+    }
+  };
+
+  if (workspaceSelect) {
+    workspaceSelect.addEventListener("change", async () => {
+      if (!workspaceSelect.value) return;
+      workspacePath.value = workspaceSelect.value;
+      await reloadOptionsForPath();
+    });
+  }
+  if (loadBtn) {
+    loadBtn.addEventListener("click", () => void reloadOptionsForPath());
+  }
+  if (modelSelect) {
+    modelSelect.addEventListener("change", () => {
+      const model = state.coding.options.models[Number(modelSelect.value)];
+      if (model) state.coding.modelKey = codingModelKey(model);
+    });
+  }
+  if (agentSelect) {
+    agentSelect.addEventListener("change", () => {
+      state.coding.agent = agentSelect.value;
+    });
+  }
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.coding.busy) return;
+      const directory = workspacePath.value.trim();
+      const promptText = document.getElementById("codingPrompt").value.trim();
+      const model =
+        state.coding.options.models[Number(document.getElementById("codingModel").value)];
+      if (!directory) {
+        toast("Choose a project directory first.", "error");
+        return;
+      }
+      if (!model) {
+        toast("No model available for this workspace.", "error");
+        return;
+      }
+      if (!promptText) {
+        toast("Enter a coding task prompt.", "error");
+        return;
+      }
+      const btn = document.getElementById("codingStartBtn");
+      state.coding.busy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Starting…";
+      }
+      try {
+        const created = await api("/api/coding/sessions", {
+          method: "POST",
+          body: {
+            directory,
+            providerID: model.providerID,
+            modelId: model.id,
+            agent: document.getElementById("codingAgent").value || state.coding.agent,
+            prompt: promptText,
+          },
+        });
+        state.coding.activeSessionId = created.id;
+        state.coding.detail = null;
+        document.getElementById("codingPrompt").value = "";
+        const list = await api("/api/coding/sessions");
+        state.coding.sessions = list.sessions || [];
+        await fetchCodingDetail(created.id);
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+        toast("Coding session started", "ok");
+        const area = document.getElementById("codingSessionArea");
+        if (area && typeof area.scrollIntoView === "function") {
+          area.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      } catch (err) {
+        toast(`Could not start coding session: ${err.message}`, "error");
+      } finally {
+        state.coding.busy = false;
+        const b = document.getElementById("codingStartBtn");
+        if (b) {
+          b.disabled = false;
+          b.textContent = "Start coding session";
+        }
+      }
+    });
+  }
+}
+
+function renderCodingSessionsList() {
+  const el = document.getElementById("codingSessionsList");
+  if (!el) return;
+  const sessions = state.coding.sessions || [];
+  if (sessions.length === 0) {
+    el.innerHTML = `<div class="empty-state"><strong>No coding sessions yet</strong>Start a task above and it will be saved here so you can resume it later.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="list">${sessions
+    .map(
+      (s) => `
+      <div class="list-item clickable ${s.id === state.coding.activeSessionId ? "selected" : ""}" data-coding-session="${esc(s.id)}" role="button" tabindex="0">
+        <div class="row spread">
+          <span class="item-title">${esc(s.title)}</span>
+          <span class="chip ${codingStatusClass(s.status)}">${esc(CODING_STATUS_LABELS[s.status] || s.status)}</span>
+        </div>
+        <span class="item-meta"><span class="mono">${esc(s.directory)}</span></span>
+        <span class="item-meta"><span>${esc(s.agent)}</span><span>${esc(s.providerId)}/${esc(s.modelId)}</span><span>${esc(formatDate(s.updatedAt))}</span></span>
+      </div>`,
+    )
+    .join("")}</div>`;
+}
+
+function bindCodingSessionListEvents() {
+  document.querySelectorAll("[data-coding-session]").forEach((el) => {
+    const open = async () => {
+      const id = el.getAttribute("data-coding-session");
+      try {
+        await fetchCodingDetail(id);
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+      } catch (err) {
+        toast(`Could not load coding session: ${err.message}`, "error");
+      }
+    };
+    el.addEventListener("click", () => void open());
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        void open();
+      }
+    });
+  });
+}
+
+function summarizeToolInput(tool) {
+  const input = tool.input;
+  if (typeof input === "string") return input;
+  if (input && typeof input === "object") {
+    if (typeof input.command === "string") return `$ ${input.command}`;
+    if (typeof input.path === "string") return input.path;
+    if (typeof input.pattern === "string") return input.pattern;
+    if (typeof input.query === "string") return input.query;
+  }
+  const text = JSON.stringify(input ?? {});
+  return text.length > 140 ? `${text.slice(0, 140)}…` : text;
+}
+
+function codingMessageHtml(m) {
+  if (m.role === "user") {
+    return `<div class="msg user"><span class="meta">You</span><span>${esc(m.text)}</span></div>`;
+  }
+  if (m.role === "assistant") {
+    const tools = (m.tools || []).map((t) => {
+      const cls = t.status === "error" ? "FAILED" : t.status === "completed" ? "COMPLETED" : "ACTIVE";
+      return `
+        <div class="tool-card ${t.status === "error" ? "tool-error" : ""}">
+          <div class="row spread">
+            <span><strong>${esc(t.name)}</strong> <span class="chip ${cls}">${esc(t.status)}</span></span>
+            <span class="mono small muted">${esc(summarizeToolInput(t))}</span>
+          </div>
+          ${t.output ? `<details ${t.status === "error" ? "open" : ""}><summary>Output</summary><pre class="code-block">${esc(t.output)}</pre></details>` : ""}
+          ${t.error ? `<pre class="code-block error-block">${esc(t.error)}</pre>` : ""}
+        </div>`;
+    }).join("");
+    const text = m.text
+      ? `<div class="msg assistant"><span class="meta">Assistant${m.cost ? ` · $${Number(m.cost).toFixed(4)}` : ""}</span><span>${esc(m.text)}</span></div>`
+      : "";
+    return `<div class="coding-turn">${tools}${text}</div>`;
+  }
+  if (m.role === "shell") {
+    return `
+      <div class="tool-card">
+        <div class="row spread">
+          <span><strong>shell</strong> <span class="chip ${m.status === "exited" ? "COMPLETED" : m.status === "running" ? "ACTIVE" : "FAILED"}">${esc(m.status)}${m.exit !== null && m.exit !== undefined ? ` · exit ${esc(m.exit)}` : ""}</span></span>
+          <span class="mono small muted">$ ${esc(m.command)}</span>
+        </div>
+        ${m.output ? `<pre class="code-block">${esc(m.output)}</pre>` : ""}
+      </div>`;
+  }
+  if (m.role === "idle") {
+    const cls = m.outcome === "succeeded" ? "COMPLETED" : m.outcome === "failed" ? "FAILED" : "REVIEW";
+    return `<div class="coding-idle">Session turn outcome: <span class="chip ${cls}">${esc(m.outcome)}</span>${m.error ? ` <span class="small muted">${esc(JSON.stringify(m.error).slice(0, 240))}</span>` : ""}</div>`;
+  }
+  if (m.role === "system" || m.role === "synthetic") {
+    return `<div class="small muted coding-note">${esc(m.description || m.text || m.role)}</div>`;
+  }
+  return "";
+}
+
+function permissionFilesHtml(permission) {
+  const files = permission.metadata && Array.isArray(permission.metadata.files) ? permission.metadata.files : [];
+  if (files.length === 0) return "";
+  return files
+    .map((f) => {
+      const file = f.file || f.path || "file";
+      const patch = f.patch || "";
+      return `
+        <details open>
+          <summary>Proposed change to <code>${esc(file)}</code>${f.additions !== undefined ? ` (+${esc(f.additions)} −${esc(f.deletions)})` : ""}</summary>
+          <pre class="code-block">${esc(patch)}</pre>
+        </details>`;
+    })
+    .join("");
+}
+
+function codingPermissionsHtml(permissions) {
+  if (!permissions || permissions.length === 0) return "";
+  return `
+    <div class="card section permission-card">
+      <div class="card-head">
+        <h3 class="card-title">Approval required (${permissions.length})</h3>
+        <span class="pill"><span class="dot warn"></span>Waiting for you</span>
+      </div>
+      <div class="stack">
+        ${permissions
+          .map(
+            (p) => `
+          <div class="permission-item ${p.risk === "high" ? "high-risk" : ""}">
+            <div class="row spread">
+              <span class="item-title">${esc(p.action)}</span>
+              <span class="chip ${p.risk === "high" ? "FAILED" : "REVIEW"}">${p.risk === "high" ? "High risk" : "Needs approval"}</span>
+            </div>
+            <div class="mono small">${esc((p.resources || []).join(", ") || "(no resource)")}</div>
+            ${p.riskReason ? `<div class="small ${p.risk === "high" ? "danger-text" : "muted"}">${esc(p.riskReason)}</div>` : ""}
+            ${p.message ? `<div class="small muted">${esc(p.message)}</div>` : ""}
+            ${permissionFilesHtml(p)}
+            <div class="item-actions">
+              <button type="button" class="btn sm primary" data-perm-decision="once" data-perm-id="${esc(p.id)}">Approve once</button>
+              <button type="button" class="btn sm danger" data-perm-decision="reject" data-perm-id="${esc(p.id)}">Reject</button>
+            </div>
+          </div>`,
+          )
+          .join("")}
+      </div>
+    </div>`;
+}
+
+function codingDiffHtml(detail) {
+  const diff = detail.opencode.diff || [];
+  const gitStatus = state.coding.gitStatus;
+  const gitDiff = state.coding.gitDiff;
+  return `
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">File changes (${diff.length})</h3>
+        <div class="row">
+          <button type="button" class="btn sm" id="codingGitStatusBtn">Git status</button>
+          <button type="button" class="btn sm" id="codingGitDiffBtn">Git diff</button>
+        </div>
+      </div>
+      ${
+        diff.length === 0
+          ? `<div class="empty-state">No file changes recorded by this session yet.</div>`
+          : diff
+              .map(
+                (d) => `
+          <div class="diff-entry">
+            <div class="row spread">
+              <span class="item-title mono">${esc(d.file)}</span>
+              <span class="item-meta small muted">${esc(d.status)} · +${esc(d.additions)} −${esc(d.deletions)}</span>
+            </div>
+            <pre class="code-block">${esc(d.patch || "")}</pre>
+          </div>`,
+              )
+              .join("")
+      }
+      ${
+        gitStatus
+          ? `<div class="git-result">
+              <h4 class="field-label">Git status</h4>
+              ${
+                gitStatus.length === 0
+                  ? `<div class="small muted">Working tree is clean.</div>`
+                  : `<div class="list">${gitStatus
+                      .map(
+                        (s) =>
+                          `<div class="list-item"><span class="mono small">${esc(s.status)} ${esc(s.file)} (+${esc(s.additions)} −${esc(s.deletions)})</span></div>`,
+                      )
+                      .join("")}</div>`
+              }
+            </div>`
+          : ""
+      }
+      ${
+        gitDiff
+          ? `<div class="git-result">
+              <h4 class="field-label">Git diff (${esc(state.coding.gitDiffMode)})</h4>
+              ${
+                gitDiff.length === 0
+                  ? `<div class="small muted">No git diff output.</div>`
+                  : gitDiff
+                      .map(
+                        (d) =>
+                          `<div class="diff-entry"><div class="item-title mono">${esc(d.file)}</div><pre class="code-block">${esc(d.patch || "")}</pre></div>`,
+                      )
+                      .join("")
+              }
+            </div>`
+          : ""
+      }
+    </div>`;
+}
+
+function codingSessionAreaHtml() {
+  if (!state.coding.activeSessionId) {
+    return `<div class="card"><div class="empty-state"><strong>No coding session selected</strong>Start a new coding task above or select a saved session to resume it.</div></div>`;
+  }
+  if (state.coding.detailError && !state.coding.detail) {
+    return `<div class="card"><div class="notice">Could not load coding session: ${esc(state.coding.detailError)}</div></div>`;
+  }
+  const detail = state.coding.detail;
+  if (!detail) {
+    return `<div class="card"><p class="muted">Loading coding session…</p></div>`;
+  }
+  const oc = detail.opencode;
+  const stored = detail.session;
+  const status = oc.status;
+  const label = CODING_STATUS_LABELS[status] || status;
+  const canCancel = oc.active || status === "running" || status === "waiting_approval";
+  const modelLabel = oc.model
+    ? `${oc.model.providerID || ""}/${oc.model.id || ""}`
+    : `${stored.providerId}/${stored.modelId}`;
+  const tokens = oc.tokens || {};
+  const outcomeBanner =
+    status === "completed"
+      ? `<div class="notice info">Final outcome: <strong>Completed</strong> (OpenCode outcome: ${esc(oc.outcome || "succeeded")}).</div>`
+      : status === "failed"
+        ? `<div class="notice">Final outcome: <strong>Failed</strong>. Check the transcript and error output below.</div>`
+        : status === "interrupted"
+          ? `<div class="notice">Final outcome: <strong>Interrupted</strong> (cancelled by user).</div>`
+          : "";
+  return `
+    <div class="card section">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title" style="margin-bottom: 0.2rem">Coding session</h3>
+          <div class="item-title">${esc(oc.title || stored.title)}</div>
+        </div>
+        <div class="row">
+          <span class="chip ${codingStatusClass(status)}" id="codingLiveStatus">${esc(label)}</span>
+          <button type="button" class="btn sm" id="codingRefreshBtn">Refresh</button>
+          <button type="button" class="btn sm danger" id="codingCancelBtn" ${canCancel ? "" : "disabled"}>Cancel run</button>
+        </div>
+      </div>
+      <dl class="kv">
+        <dt>Session id</dt><dd class="mono">${esc(stored.id)}</dd>
+        <dt>Workspace</dt><dd class="mono">${esc(stored.directory)}</dd>
+        <dt>Agent</dt><dd>${esc(oc.agent || stored.agent)}</dd>
+        <dt>Model</dt><dd class="mono">${esc(modelLabel)}</dd>
+        <dt>Cost / tokens</dt><dd>$${Number(oc.cost || 0).toFixed(4)} · input ${formatTokens(tokens.input)} · output ${formatTokens(tokens.output)} · reasoning ${formatTokens(tokens.reasoning)}</dd>
+        <dt>Last checked</dt><dd class="small muted">${esc(formatDate(oc.checkedAt))} · active: ${oc.active ? "yes" : "no"}</dd>
+      </dl>
+      ${outcomeBanner ? `<div style="margin-top: 0.6rem">${outcomeBanner}</div>` : ""}
+    </div>
+
+    ${codingPermissionsHtml(oc.permissions)}
+
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Progress &amp; tool execution (${oc.messages.length})</h3>
+        ${["running", "waiting_approval", "starting"].includes(status) ? `<span class="pill"><span class="dot checking"></span>Live · refreshing every 1.5s</span>` : ""}
+      </div>
+      <div class="coding-transcript">
+        ${oc.messages.length === 0 ? `<div class="empty-state">No messages yet.</div>` : oc.messages.map(codingMessageHtml).join("")}
+      </div>
+    </div>
+
+    ${codingDiffHtml(detail)}
+
+    <form id="codingFollowupForm" class="composer">
+      <textarea id="codingFollowup" rows="2" placeholder="Send a follow-up message to continue or resume this session…"></textarea>
+      <button id="codingFollowupBtn" type="submit" class="btn primary">Send</button>
+    </form>
+  `;
+}
+
+function renderCodingSessionArea() {
+  const el = document.getElementById("codingSessionArea");
+  if (!el) return;
+  const active = document.activeElement;
+  const draft = active && active.id === "codingFollowup" ? active.value : null;
+  el.innerHTML = codingSessionAreaHtml();
+  if (draft !== null) {
+    const input = document.getElementById("codingFollowup");
+    if (input) {
+      input.value = draft;
+      input.focus();
+    }
+  }
+  bindCodingSessionEvents();
+}
+
+function bindCodingSessionEvents() {
+  const sessionId = state.coding.activeSessionId;
+  if (!sessionId) return;
+
+  document.querySelectorAll("[data-perm-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const permId = btn.getAttribute("data-perm-id");
+      const decision = btn.getAttribute("data-perm-decision");
+      btn.disabled = true;
+      try {
+        await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permId)}`,
+          { method: "POST", body: { decision } },
+        );
+        toast(decision === "once" ? "Approved once" : "Rejected", "ok");
+        await fetchCodingDetail(sessionId, { silent: true });
+        await refreshInboxBadge();
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+      } catch (err) {
+        toast(`Permission reply failed: ${err.message}`, "error");
+        btn.disabled = false;
+      }
+    });
+  });
+
+  const cancelBtn = document.getElementById("codingCancelBtn");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      try {
+        const result = await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/interrupt`,
+          { method: "POST" },
+        );
+        toast(
+          result.interrupted
+            ? `Interrupted${result.rejectedPermissions ? `, rejected ${result.rejectedPermissions} pending approval(s)` : ""}`
+            : "Nothing was running",
+          "ok",
+        );
+        await fetchCodingDetail(sessionId, { silent: true });
+        await refreshInboxBadge();
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+      } catch (err) {
+        toast(`Cancel failed: ${err.message}`, "error");
+        cancelBtn.disabled = false;
+      }
+    });
+  }
+
+  const refreshBtn = document.getElementById("codingRefreshBtn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", async () => {
+      try {
+        await fetchCodingDetail(sessionId, { silent: true });
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+      } catch (err) {
+        toast(`Refresh failed: ${err.message}`, "error");
+      }
+    });
+  }
+
+  const gitStatusBtn = document.getElementById("codingGitStatusBtn");
+  if (gitStatusBtn) {
+    gitStatusBtn.addEventListener("click", async () => {
+      try {
+        const data = await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/git/status`,
+        );
+        state.coding.gitStatus = data.status || [];
+        renderCodingSessionArea();
+      } catch (err) {
+        toast(`Git status failed: ${err.message}`, "error");
+      }
+    });
+  }
+
+  const gitDiffBtn = document.getElementById("codingGitDiffBtn");
+  if (gitDiffBtn) {
+    gitDiffBtn.addEventListener("click", async () => {
+      try {
+        const data = await api(
+          `/api/coding/sessions/${encodeURIComponent(sessionId)}/git/diff?mode=working`,
+        );
+        state.coding.gitDiff = data.diff || [];
+        state.coding.gitDiffMode = data.mode || "working";
+        renderCodingSessionArea();
+      } catch (err) {
+        toast(`Git diff failed: ${err.message}`, "error");
+      }
+    });
+  }
+
+  const followForm = document.getElementById("codingFollowupForm");
+  if (followForm) {
+    followForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("codingFollowup");
+      const text = input.value.trim();
+      if (!text) return;
+      const btn = document.getElementById("codingFollowupBtn");
+      input.disabled = true;
+      if (btn) btn.disabled = true;
+      try {
+        await api(`/api/coding/sessions/${encodeURIComponent(sessionId)}/prompt`, {
+          method: "POST",
+          body: { text },
+        });
+        input.value = "";
+        await fetchCodingDetail(sessionId, { silent: true });
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+        scheduleCodingPoll();
+        toast("Message sent", "ok");
+      } catch (err) {
+        toast(`Could not send follow-up: ${err.message}`, "error");
+        input.disabled = false;
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+}
+
+function scheduleCodingPoll() {
+  stopCodingPolling();
+  if (state.view !== "coding") return;
+  const oc = state.coding.detail?.opencode;
+  if (!oc) return;
+  if (!["running", "waiting_approval", "starting"].includes(oc.status)) return;
+  state.coding.pollTimer = window.setTimeout(async () => {
+    state.coding.pollTimer = null;
+    if (state.view !== "coding" || !state.coding.activeSessionId) return;
+    const prevStatus = state.coding.detail?.opencode?.status;
+    try {
+      await fetchCodingDetail(state.coding.activeSessionId, { silent: true });
+      if (state.view === "coding") {
+        renderCodingSessionsList();
+        bindCodingSessionListEvents();
+        renderCodingSessionArea();
+      }
+      if (state.coding.detail?.opencode?.status !== prevStatus) {
+        await refreshInboxBadge();
+      }
+    } catch (err) {
+      if (state.view === "coding") {
+        renderCodingSessionArea();
+      }
+      if (state.coding.detail?.opencode?.status === prevStatus) {
+        state.coding.detailError = err.message;
+      }
+    }
+    scheduleCodingPoll();
+  }, 1500);
 }
 
 // ---------------------------------------------------------------------------

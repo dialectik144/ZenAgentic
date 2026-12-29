@@ -1,11 +1,21 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, publicProviders } from "./config.js";
 import type { AppConfig } from "./config.js";
+import {
+  assessPermission,
+  CODING_PERMISSIONS,
+  detectEnvironment,
+  discoverOpenCodeService,
+  extractErrorMessage,
+  OpenCodeClient,
+  OpenCodeError,
+} from "./opencode.js";
 import { estimateCostUsd } from "./pricing.js";
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
@@ -16,7 +26,7 @@ import {
   isTaskStatus,
   TASK_STATUSES,
 } from "./store.js";
-import type { AgentRole, TaskStatus } from "./store.js";
+import type { AgentRole, CodingSessionRecord, TaskStatus } from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage, ChatResult } from "./types.js";
 
@@ -207,6 +217,176 @@ function recordProviderFailure(
   store.createInbox("error", `Model request failed (${providerId})`, clean);
 }
 
+// ---------------------------------------------------------------------------
+// Coding Agent helpers (OpenCode-backed)
+// ---------------------------------------------------------------------------
+
+function asRecord(value: unknown): Record<string, any> {
+  return typeof value === "object" && value !== null ? (value as Record<string, any>) : {};
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveWorkspaceDirectory(input: unknown, roots: string[]): string {
+  if (typeof input !== "string" || input.trim() === "") {
+    throw new ProviderError('Field "directory" is required', 400);
+  }
+  const dir = resolve(input.trim());
+  if (!isDirectory(dir)) {
+    throw new ProviderError(`Workspace directory does not exist or is not a directory: ${dir}`, 400);
+  }
+  if (roots.length > 0) {
+    const allowed = roots.some((root) => {
+      const rel = relative(root, dir);
+      return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+    });
+    if (!allowed) {
+      throw new ProviderError(`Workspace directory is outside WORKSPACE_ROOTS: ${dir}`, 403);
+    }
+  }
+  return dir;
+}
+
+async function requireOpenCodeClient(): Promise<OpenCodeClient> {
+  const service = await discoverOpenCodeService();
+  if (!service) {
+    throw new ProviderError(
+      "OpenCode service not found. Start OpenCode, or set OPENCODE_SERVER_URL and OPENCODE_PASSWORD.",
+      503,
+    );
+  }
+  return new OpenCodeClient(service);
+}
+
+function normalizeOpenCodeSession(session: Record<string, any>) {
+  return {
+    id: session.id ?? null,
+    title: session.title ?? "",
+    projectID: session.projectID ?? null,
+    agent: session.agent ?? null,
+    model: session.model ?? null,
+    outcome: session.outcome ?? null,
+    cost: typeof session.cost === "number" ? session.cost : 0,
+    tokens: session.tokens ?? null,
+    time: session.time ?? null,
+    metadata: session.metadata ?? null,
+  };
+}
+
+function normalizeOpenCodeMessages(raw: unknown): Array<Record<string, any>> {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => {
+    const m = asRecord(entry);
+    const base = {
+      id: m.id ?? null,
+      type: m.type ?? "unknown",
+      createdAt: m.time?.created ?? null,
+    };
+    if (m.type === "user") {
+      return { ...base, role: "user", text: typeof m.text === "string" ? m.text : "" };
+    }
+    if (m.type === "assistant") {
+      const parts: Record<string, any>[] = Array.isArray(m.content)
+        ? m.content.map((p: unknown) => asRecord(p))
+        : [];
+      const text = parts
+        .filter((p) => p.type === "text")
+        .map((p) => String(p.text ?? ""))
+        .join("\n")
+        .trim();
+      const tools = parts
+        .filter((p) => p.type === "tool")
+        .map((p) => {
+          const st = asRecord(p.state);
+          let output: string | null = null;
+          let error: string | null = null;
+          if (st.status === "error") {
+            error = extractErrorMessage(st.error ?? st.content, "Tool failed");
+          } else if (Array.isArray(st.content)) {
+            output = st.content
+              .map((c: unknown) => {
+                const cc = asRecord(c);
+                if (cc.type === "text") return String(cc.text ?? "");
+                if (cc.type === "file") {
+                  return `[file attachment: ${String(cc.filename ?? cc.name ?? "file")}]`;
+                }
+                return JSON.stringify(c);
+              })
+              .join("\n")
+              .slice(0, 20_000);
+          }
+          return {
+            id: p.id ?? null,
+            name: p.name ?? "tool",
+            status: st.status ?? "unknown",
+            input: st.input ?? null,
+            output,
+            error,
+          };
+        });
+      return {
+        ...base,
+        role: "assistant",
+        text,
+        tools,
+        agent: m.agent ?? null,
+        model: m.model ?? null,
+        cost: typeof m.cost === "number" ? m.cost : null,
+        tokens: m.tokens ?? null,
+        finish: m.finish ?? null,
+      };
+    }
+    if (m.type === "shell") {
+      const out = asRecord(m.output);
+      return {
+        ...base,
+        role: "shell",
+        command: m.command ?? "",
+        status: m.status ?? "unknown",
+        exit: m.exit ?? null,
+        output: typeof out.output === "string" ? out.output.slice(0, 20_000) : "",
+      };
+    }
+    if (m.type === "idle") {
+      return { ...base, role: "idle", outcome: m.outcome ?? "unknown", error: m.error ?? null };
+    }
+    if (m.type === "system" || m.type === "synthetic") {
+      return {
+        ...base,
+        role: m.type,
+        text: m.text ?? "",
+        description: m.description ?? "",
+      };
+    }
+    return { ...base, role: String(m.type ?? "unknown") };
+  });
+}
+
+function deriveCodingStatus(
+  active: boolean,
+  sessionInfo: Record<string, any>,
+  rawMessages: unknown[],
+  pendingPermissions: number,
+): string {
+  const lastIdle = [...rawMessages]
+    .reverse()
+    .map((m) => asRecord(m))
+    .find((m) => m.type === "idle");
+  if (active) return pendingPermissions > 0 ? "waiting_approval" : "running";
+  const outcome = lastIdle?.outcome ?? sessionInfo.outcome;
+  if (outcome === "failed") return "failed";
+  if (outcome === "interrupted") return "interrupted";
+  if (outcome === "succeeded") return "completed";
+  if (pendingPermissions > 0) return "waiting_approval";
+  return "idle";
+}
+
 async function serveStatic(
   res: ServerResponse,
   publicDir: string,
@@ -250,6 +430,145 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   };
 
+  async function getCodingOptions(client: OpenCodeClient, directory: string) {
+    const [modelsResp, agentsResp, defaultResp, providersResp] = await Promise.all([
+      client.listModels(directory),
+      client.listAgents(directory),
+      client.getDefaultModel(directory).catch(() => ({ data: null })),
+      client
+        .request<{ data?: Array<Record<string, any>> }>("GET", "/api/provider", {
+          query: { "location[directory]": directory },
+        })
+        .catch(() => ({ data: [] })),
+    ]);
+    const providerNames = new Map<string, string>();
+    for (const p of providersResp.data ?? []) {
+      const pr = asRecord(p);
+      if (typeof pr.id === "string") {
+        providerNames.set(pr.id, typeof pr.name === "string" ? pr.name : pr.id);
+      }
+    }
+    let rawModels = modelsResp.data ?? [];
+    if (rawModels.length === 0) {
+      // OpenCode builds its per-location model snapshot asynchronously; the
+      // first request for a brand-new directory can be empty. Retry briefly.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const retry = await client.listModels(directory).catch(() => ({ data: [] }));
+      rawModels = retry.data ?? [];
+    }
+    const models = rawModels
+      .map((m) => asRecord(m))
+      .filter(
+        (m) =>
+          m.enabled !== false &&
+          m.type === "chat" &&
+          typeof m.providerID === "string" &&
+          typeof m.id === "string",
+      )
+      .map((m) => ({
+        providerID: String(m.providerID),
+        providerName: providerNames.get(String(m.providerID)) ?? String(m.providerID),
+        id: String(m.id),
+        modelID: String(m.modelID ?? m.id),
+        name: String(m.name ?? m.id),
+        free:
+          Array.isArray(m.cost) &&
+          m.cost.length > 0 &&
+          m.cost.every(
+            (c: unknown) =>
+              Number(asRecord(c).input ?? 0) === 0 && Number(asRecord(c).output ?? 0) === 0,
+          ),
+      }));
+    const agents = (agentsResp.data ?? [])
+      .map((a) => asRecord(a))
+      .filter(
+        (a) =>
+          a.mode === "primary" &&
+          !a.hidden &&
+          !["title", "summary", "compaction"].includes(String(a.id)),
+      )
+      .map((a) => ({
+        id: String(a.id),
+        name: String(a.name ?? a.id),
+        mode: String(a.mode),
+        description: String(a.description ?? ""),
+      }));
+    const def = defaultResp?.data ? asRecord(defaultResp.data) : null;
+    const defaultModel =
+      def && typeof def.providerID === "string" && typeof def.id === "string"
+        ? { providerID: def.providerID, id: def.id, name: String(def.name ?? def.id) }
+        : null;
+    return { models, agents, defaultModel };
+  }
+
+  function syncCodingSession(
+    stored: CodingSessionRecord,
+    status: string,
+    sessionInfo: Record<string, any>,
+    permissions: Array<Record<string, any>>,
+    errorDetail: string,
+  ): void {
+    for (const perm of permissions) {
+      const permId = String(perm.id ?? "");
+      if (!permId) continue;
+      if (store.markPermissionNotice(permId, stored.id)) {
+        const action = String(perm.action ?? "action");
+        const resources = Array.isArray(perm.resources) ? perm.resources.map(String) : [];
+        const assessment = assessPermission({ action, resources });
+        store.createInbox(
+          "approval",
+          `Approval needed: ${action}`,
+          `${stored.title}\n${resources.join(", ") || "(no resource)"}${
+            assessment.risk === "high" ? `\nHIGH RISK: ${assessment.reason}` : ""
+          }`,
+        );
+      }
+    }
+    if (status === stored.status) return;
+    if (status === "completed" || status === "failed" || status === "interrupted") {
+      const totalIn = Number(sessionInfo?.tokens?.input ?? 0);
+      const totalOut = Number(sessionInfo?.tokens?.output ?? 0);
+      const totalCost = Number(sessionInfo?.cost ?? 0);
+      const dIn = Math.max(0, totalIn - stored.recordedInputTokens);
+      const dOut = Math.max(0, totalOut - stored.recordedOutputTokens);
+      const dCost = Math.max(0, totalCost - stored.recordedCostUsd);
+      if (dIn > 0 || dOut > 0 || dCost > 0) {
+        store.recordUsage({
+          provider: stored.providerId,
+          model: stored.modelId,
+          source: "opencode-coding-agent",
+          promptTokens: dIn,
+          completionTokens: dOut,
+          totalTokens: dIn + dOut,
+          estimatedCostUsd: dCost,
+        });
+        store.updateCodingSession(stored.id, {
+          recordedInputTokens: totalIn,
+          recordedOutputTokens: totalOut,
+          recordedCostUsd: totalCost,
+        });
+      }
+      if (status === "completed") {
+        store.createInbox(
+          "task_completed",
+          `Coding agent finished: ${stored.title}`,
+          `Model: ${stored.providerId}/${stored.modelId}`,
+        );
+      } else if (status === "failed") {
+        const clean = sanitizeMessage(errorDetail);
+        store.createInbox("task_failed", `Coding agent failed: ${stored.title}`, clean);
+        store.recordError(stored.providerId, 502, clean);
+      } else {
+        store.createInbox(
+          "system",
+          `Coding agent stopped: ${stored.title}`,
+          "The session was interrupted.",
+        );
+      }
+    }
+    store.updateCodingSession(stored.id, { status });
+  }
+
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
       if (res.headersSent) {
@@ -258,6 +577,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       if (err instanceof ProviderError) {
         sendJson(res, err.status, { error: err.message });
+      } else if (err instanceof OpenCodeError) {
+        const status = err.status >= 400 && err.status < 500 ? err.status : 502;
+        sendJson(res, status, { error: sanitizeMessage(err.message) });
       } else {
         const message = err instanceof Error ? err.message : String(err);
         sendJson(res, 500, { error: message });
@@ -1001,6 +1323,359 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           recordProviderFailure(store, provider.id, 502, wrapped);
         }
         throw new ProviderError(wrapped, 502);
+      }
+      return;
+    }
+
+    // --- System info ----------------------------------------------------
+    if (path === "/api/system" && method === "GET") {
+      sendJson(res, 200, detectEnvironment());
+      return;
+    }
+
+    // --- Coding Agent (OpenCode integration) ----------------------------
+    if (path === "/api/coding/status" && method === "GET") {
+      const environment = detectEnvironment();
+      const service = await discoverOpenCodeService();
+      if (service) {
+        sendJson(res, 200, {
+          available: true,
+          version: service.version ?? null,
+          pid: service.pid ?? null,
+          source: service.source === "environment" ? "environment" : "service registration",
+          environment,
+        });
+      } else {
+        sendJson(res, 200, {
+          available: false,
+          version: null,
+          pid: null,
+          source: null,
+          message:
+            "OpenCode service not found. Start OpenCode (for example: opencode serve) or set OPENCODE_SERVER_URL and OPENCODE_PASSWORD.",
+          environment,
+        });
+      }
+      return;
+    }
+
+    if (path === "/api/coding/workspaces" && method === "GET") {
+      const environment = detectEnvironment();
+      const service = await discoverOpenCodeService();
+      const isAllowed = (dir: string): boolean =>
+        config.workspaceRoots.length === 0 ||
+        config.workspaceRoots.some((root) => {
+          const rel = relative(root, dir);
+          return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+        });
+      const workspaces: Array<{ directory: string; vcs: string | null }> = [];
+      if (service) {
+        try {
+          const projects = await new OpenCodeClient(service).listProjects();
+          for (const p of Array.isArray(projects) ? projects : []) {
+            const pr = asRecord(p);
+            if (
+              typeof pr.canonical === "string" &&
+              isDirectory(pr.canonical) &&
+              isAllowed(pr.canonical)
+            ) {
+              workspaces.push({
+                directory: pr.canonical,
+                vcs: typeof pr.vcs === "string" ? pr.vcs : null,
+              });
+            }
+          }
+        } catch {
+          /* project list failure is non-fatal; default directory is still shown */
+        }
+      }
+      const cwd = resolve(process.cwd());
+      const defaultDirectory =
+        isAllowed(cwd) && isDirectory(cwd) ? cwd : (config.workspaceRoots[0] ?? cwd);
+      if (
+        isDirectory(defaultDirectory) &&
+        !workspaces.some((w) => w.directory === defaultDirectory)
+      ) {
+        workspaces.unshift({ directory: defaultDirectory, vcs: null });
+      }
+      sendJson(res, 200, {
+        opencodeAvailable: Boolean(service),
+        workspaces,
+        defaultDirectory,
+        workspaceRoots: config.workspaceRoots,
+        environment,
+      });
+      return;
+    }
+
+    if (path === "/api/coding/options" && method === "GET") {
+      const directory = resolveWorkspaceDirectory(
+        url.searchParams.get("directory"),
+        config.workspaceRoots,
+      );
+      const client = await requireOpenCodeClient();
+      const optionsData = await getCodingOptions(client, directory);
+      sendJson(res, 200, { directory, ...optionsData });
+      return;
+    }
+
+    if (path === "/api/coding/sessions" && method === "GET") {
+      sendJson(res, 200, { sessions: store.listCodingSessions() });
+      return;
+    }
+
+    if (path === "/api/coding/sessions" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const directory = resolveWorkspaceDirectory(body.directory, config.workspaceRoots);
+      const promptText = getString(body, "prompt", { required: true, max: 20000 })!;
+      const providerID = getString(body, "providerID", { required: true, max: 120 })!;
+      const modelId = getString(body, "modelId", { required: true, max: 200 })!;
+      const agent = getString(body, "agent", { max: 80 }) || "build";
+      const client = await requireOpenCodeClient();
+      const optionsData = await getCodingOptions(client, directory);
+      const model = optionsData.models.find(
+        (m) => m.providerID === providerID && m.id === modelId,
+      );
+      if (!model) {
+        throw new ProviderError(
+          `Model not available for this workspace: ${providerID}/${modelId}`,
+          400,
+        );
+      }
+      if (!optionsData.agents.some((a) => a.id === agent)) {
+        throw new ProviderError(`Agent not available: ${agent}`, 400);
+      }
+      const title = promptText.replace(/\s+/g, " ").trim().slice(0, 80);
+      const created = await client.createSession({
+        title,
+        agent,
+        model: { providerID: model.providerID, id: model.id },
+        directory,
+        permissions: CODING_PERMISSIONS,
+        metadata: { zenagentic: true },
+      });
+      const ocSession = asRecord(created.data);
+      const sessionId = String(ocSession.id ?? "");
+      if (!sessionId) throw new ProviderError("OpenCode did not return a session id", 502);
+      const stored = store.createCodingSession({
+        id: sessionId,
+        title: typeof ocSession.title === "string" && ocSession.title ? ocSession.title : title,
+        directory,
+        agent,
+        providerId: model.providerID,
+        modelId: model.id,
+        status: "starting",
+        latestPrompt: promptText,
+      });
+      try {
+        await client.prompt(sessionId, promptText);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        store.updateCodingSession(sessionId, { status: "failed" });
+        store.recordError(model.providerID, 502, sanitizeMessage(message));
+        store.createInbox(
+          "task_failed",
+          `Coding agent failed to start: ${stored.title}`,
+          sanitizeMessage(message),
+        );
+        throw err;
+      }
+      store.updateCodingSession(sessionId, { status: "running" });
+      sendJson(res, 201, { id: sessionId, session: store.getCodingSession(sessionId) });
+      return;
+    }
+
+    const codingSessionMatch = /^\/api\/coding\/sessions\/([^/]+)$/.exec(path);
+    if (codingSessionMatch && method === "GET") {
+      const id = decodeParam(codingSessionMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const client = await requireOpenCodeClient();
+      const [sessionResp, activeResp, msgResp, permResp, diffResp] = await Promise.all([
+        client.getSession(id),
+        client.listActiveSessions().catch(() => ({ data: {} })),
+        client.listMessages(id),
+        client.listPermissions(id).catch(() => ({ data: [] })),
+        client.getSessionDiff(id).catch(() => ({ data: [] })),
+      ]);
+      const sessionInfo = asRecord(sessionResp.data);
+      const activeMap = asRecord(activeResp.data);
+      const active = Object.prototype.hasOwnProperty.call(activeMap, id);
+      const rawMessages: unknown[] = Array.isArray(msgResp.data) ? msgResp.data : [];
+      const rawPermissions: Array<Record<string, any>> = Array.isArray(permResp.data)
+        ? permResp.data.map((p) => asRecord(p))
+        : [];
+      const status = deriveCodingStatus(
+        active,
+        sessionInfo,
+        rawMessages,
+        rawPermissions.length,
+      );
+      const lastIdle = [...rawMessages]
+        .reverse()
+        .map((m) => asRecord(m))
+        .find((m) => m.type === "idle");
+      const errorDetail = lastIdle?.error
+        ? extractErrorMessage(lastIdle.error, "OpenCode session failed")
+        : "OpenCode session failed";
+      syncCodingSession(stored, status, sessionInfo, rawPermissions, errorDetail);
+      const updated = store.getCodingSession(id) ?? stored;
+      const permissions = rawPermissions.map((perm) => {
+        const action = typeof perm.action === "string" ? perm.action : "";
+        const resources = Array.isArray(perm.resources) ? perm.resources.map(String) : [];
+        const assessment = assessPermission({ action, resources });
+        return {
+          id: perm.id,
+          sessionID: perm.sessionID,
+          action: perm.action,
+          resources: perm.resources ?? [],
+          save: perm.save ?? [],
+          metadata: perm.metadata ?? null,
+          message: perm.message ?? "",
+          risk: assessment.risk,
+          riskReason: assessment.reason,
+        };
+      });
+      sendJson(res, 200, {
+        session: updated,
+        opencode: {
+          id,
+          title: sessionInfo.title ?? updated.title,
+          agent: sessionInfo.agent ?? updated.agent,
+          model: sessionInfo.model ?? { providerID: updated.providerId, id: updated.modelId },
+          outcome: sessionInfo.outcome ?? null,
+          cost: typeof sessionInfo.cost === "number" ? sessionInfo.cost : 0,
+          tokens: sessionInfo.tokens ?? null,
+          active,
+          status,
+          messages: normalizeOpenCodeMessages(rawMessages),
+          permissions,
+          diff: Array.isArray(diffResp.data) ? diffResp.data : [],
+          checkedAt: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
+    const codingPromptMatch = /^\/api\/coding\/sessions\/([^/]+)\/prompt$/.exec(path);
+    if (codingPromptMatch && method === "POST") {
+      const id = decodeParam(codingPromptMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const text = getString(body, "text", { required: true, max: 20000 })!;
+      const client = await requireOpenCodeClient();
+      await client.prompt(id, text);
+      store.updateCodingSession(id, { status: "running", latestPrompt: text });
+      sendJson(res, 200, { ok: true, id, session: store.getCodingSession(id) });
+      return;
+    }
+
+    const codingPermissionMatch =
+      /^\/api\/coding\/sessions\/([^/]+)\/permissions\/([^/]+)$/.exec(path);
+    if (codingPermissionMatch && method === "POST") {
+      const id = decodeParam(codingPermissionMatch[1]!);
+      const requestId = decodeParam(codingPermissionMatch[2]!);
+      if (id === null || requestId === null) {
+        throw new ProviderError("Invalid permission request id", 400);
+      }
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const decision = body.decision;
+      if (decision !== "once" && decision !== "reject") {
+        throw new ProviderError('Field "decision" must be "once" or "reject"', 400);
+      }
+      let message: string | undefined;
+      if (body.message !== undefined && body.message !== null) {
+        if (typeof body.message !== "string") {
+          throw new ProviderError('Field "message" must be a string', 400);
+        }
+        message = body.message.slice(0, 1000);
+      }
+      const client = await requireOpenCodeClient();
+      await client.replyPermission(id, requestId, decision, message);
+      sendJson(res, 200, { ok: true, decision, requestId });
+      return;
+    }
+
+    const codingInterruptMatch = /^\/api\/coding\/sessions\/([^/]+)\/interrupt$/.exec(path);
+    if (codingInterruptMatch && method === "POST") {
+      const id = decodeParam(codingInterruptMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const client = await requireOpenCodeClient();
+      const result = await client.interrupt(id);
+      let rejectedPermissions = 0;
+      if (result.interrupted) {
+        const pending = await client.listPermissions(id).catch(() => ({ data: [] }));
+        for (const perm of pending.data ?? []) {
+          const permId = String(asRecord(perm).id ?? "");
+          if (!permId) continue;
+          try {
+            await client.replyPermission(id, permId, "reject", "Interrupted by user");
+            rejectedPermissions += 1;
+          } catch {
+            /* permission may already be resolved */
+          }
+        }
+      }
+      sendJson(res, 200, { interrupted: Boolean(result.interrupted), rejectedPermissions });
+      return;
+    }
+
+    const codingDiffMatch = /^\/api\/coding\/sessions\/([^/]+)\/diff$/.exec(path);
+    if (codingDiffMatch && method === "GET") {
+      const id = decodeParam(codingDiffMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      if (!store.getCodingSession(id)) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const client = await requireOpenCodeClient();
+      const diff = await client.getSessionDiff(id);
+      sendJson(res, 200, { diff: Array.isArray(diff.data) ? diff.data : [] });
+      return;
+    }
+
+    const codingGitMatch = /^\/api\/coding\/sessions\/([^/]+)\/git\/(status|diff)$/.exec(path);
+    if (codingGitMatch && method === "GET") {
+      const id = decodeParam(codingGitMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid coding session id", 400);
+      const stored = store.getCodingSession(id);
+      if (!stored) {
+        sendJson(res, 404, { error: `Unknown coding session: ${id}` });
+        return;
+      }
+      const client = await requireOpenCodeClient();
+      if (codingGitMatch[2] === "status") {
+        const data = await client.vcsStatus(stored.directory);
+        sendJson(res, 200, { status: Array.isArray(data.data) ? data.data : [] });
+      } else {
+        const mode = url.searchParams.get("mode") ?? "working";
+        if (!["working", "branch", "committed"].includes(mode)) {
+          throw new ProviderError('Query "mode" must be working, branch or committed', 400);
+        }
+        const data = await client.vcsDiff(stored.directory, mode);
+        sendJson(res, 200, { mode, diff: Array.isArray(data.data) ? data.data : [] });
       }
       return;
     }
