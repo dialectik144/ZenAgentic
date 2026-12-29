@@ -1,447 +1,322 @@
-# ZenAgentic — Master Product, UX and Systems Audit
+# ZenAgentic — Master Product, UX, Architecture and Integration Audit
 
-**Audit date:** 2026-12-29  
-**Repository state:** branch `master`, commit `48d126a` (`Verify model selection end to end across Chat, agents and task review`), clean working tree, synced with `origin/master`.  
-**Audit scope:** Codebase inspection (`public/`, `src/`, `test/`, docs), automated test execution on Node `v22.23.5` (Ubuntu 24.04), and live browser inspection of a disposable instance (`http://127.0.0.1:3456`, fresh SQLite DB, no `.env` secrets, no OpenCode daemon running) at **desktop (`1440×900`)** and **mobile (`390×844`)** viewports.  
-**Constraints respected:** No application code modified; no paid models called; no credentials changed; no consequential actions approved; no arbitrary overall scores used.
+**Audit date:** 2026-12-29 (reconciled master edition)  
+**Target audited:** `origin/master` commit `6ecfb1e` (`Add playbook library, evidence routing, MCP, image input and trustworthy memory`) — inspected via a temporary read-only clone under `/tmp/zenagentic-audit-head` (removed after audit) so the local workspace Git state was not modified.  
+**Local workspace Git state (untouched):** branch `master` at `4e07d8c` (`Add master product, UX and systems audit (UX_MASTER_AUDIT.md)`), 6 commits behind `origin/master` (`b2f664b`, `a5b0cc3`, `0220691`, `84e2b4a`, `62bbfdf`, `6ecfb1e`). Working tree had no application/code/config edits; only this file (`UX_MASTER_AUDIT.md`) was updated.  
+**Verification environment:** Ubuntu 24.04 Linux, Node `v22.23.5`, headless Chromium browser inspection at **desktop (`1440×900`)** and **phone (`390×844`)** viewports against a disposable `6ecfb1e` instance (`http://127.0.0.1:3457`, fresh SQLite DB, no `.env` secrets, no OpenCode daemon running, cleaned up afterward).  
+**Automated checks run:**
+- `origin/master` (`6ecfb1e`): `npm run typecheck` exit 0; `npm test` **146/146 pass** (0 fail, 0 skipped).
+- Local checkout (`4e07d8c`): `npm run typecheck` exit 0; `npm test` **92/92 pass** (0 fail, 0 skipped).
 
-**Confidence labels used throughout:**
-- **VERIFIED** — directly observed in current source code, automated test execution, or live browser rendering/DOM measurements.
-- **INFERRED** — deduced from code structure, API contracts, or architectural docs without live end-to-end execution of the external service.
-- **UNTESTED** — could not be executed or visually verified in this environment (listed explicitly in Section 10).
+**Constraints respected:** No application code, tests, config, `CONTINUATION.md`, capability matrix, or Git state modified; no paid model calls; no credentials altered; no consequential actions approved; private developer tooling/playbooks not inspected or treated as product features; no arbitrary overall scores.
+
+**Confidence labels:**
+- **VERIFIED** — directly observed in `6ecfb1e` source code, automated test runs, or live browser rendering/DOM measurements.
+- **INFERRED** — deduced from code structure, API contracts, or documentation without live external execution.
+- **UNTESTED** — could not be executed or visually verified in this environment (explicitly listed in Section 10).
 
 ---
 
-## 1. Baseline Verification (Earlier Observations vs Current State)
+## 1. Concise Product Assessment & Verified Strengths to Preserve
 
-| Earlier observation | Current status | Evidence |
+Between the prior audit baseline (`48d126a`) and current `origin/master` (`6ecfb1e`), ZenAgentic made **substantial, disciplined progress** on everyday clarity, safety, and workflow closure:
+- The **Overview** screen (`#dashboard`) now opens cleanly (`528px` desktop, `926px` mobile) with readiness cards and contextual actions instead of dumping 11 stat tiles and 11 diagnostic cards up front.
+- **Chat** (`#chat`) moved diagnostics into a collapsed `<details>` bar, added explicit destination badges (`Stays local` / `Cloud provider`), privacy toggles (`Local only`, `Privacy restricted`), explicit opt-in Memory attachment, and capability-gated image input.
+- **Projects** (`#projects`) closed the task loop with a success contract (`successCondition`, allowlisted `successChecks`), a verified-completion gate (blocking completion when stated checks fail or test files were altered), a real `Retry (reset + run)` wired to `POST /api/tasks/:id/retry`, local Markdown playbook selection/proposals, and pre-run model/tool scope hints.
+- **Trustworthy memory**, **MCP stdio** (`src/mcp.ts`), and **evidence-based routing** (`GET /api/routing/evidence`, `recommendations`) landed with thorough deterministic fixture tests (**146/146 pass**).
+
+**Core remaining gap:** While individual subsystems are well-tested and honest, **several key features stop one step short of real end-to-end integration** (MCP stdio is manual-call-only rather than agent-dispatched; evidence routing is preview/advisory-only in the UI; direct Coding Agent still bypasses ZenAgentic's agent profiles, model enable/disable flags, and memory), **Settings → Advanced** still duplicates 4 full registries (`22,025px` on mobile), and **first-ever live browser inspection of `6ecfb1e`** caught one **major truthfulness defect on Overview** (`CODING RUNTIME (OPENCODE)` displays **`Ready`** when OpenCode is not running) plus mobile layout regressions in the Chat composer and topbar pill.
+
+### Verified Strengths to Preserve
+1. **Honest, zero-fabrication posture (`VERIFIED`):** Unknown prices, latencies, throughputs, context limits, tool/image capabilities, and unverified outcomes remain explicitly `unknown` / `unverified` — never guessed from model names or filled with synthetic numbers (`src/providers.ts`, `src/routing.ts`, `public/app.js`).
+2. **Strong safety & least-privilege boundaries (`VERIFIED`):** Loopback-only default bind, Host/Origin/Sec-Fetch-Site guards, symlink-escape rejection on workspaces and approvals (`f15ae2d`), one-time-only coding approvals (`"always"` refused), credential-pattern refusal on memory writes (`test/memory-trust.test.ts`), untrusted-data framing in delegated prompts/memory/review, and concurrent in-flight budget reservations (`src/budget.ts`).
+3. **Closed-loop task verification (`VERIFIED` in code & fixtures):** Allowlisted deterministic checks (`npm run test/typecheck/lint`, `shell: false`), altered-test-file detection (`findAlteredTestFiles`), explicit-only evidence-validated model review, and `REVIEW` parking prevent unverified work from appearing complete (`test/closed-loop.test.ts`, `test/review.test.ts`).
+4. **Zero-runtime-dependency, cross-platform core (`VERIFIED` on Linux Node 22):** Built-in `node:http`, `node:sqlite`, `fetch`, `node:test`; schema v6 migrations; WAL backup + transactional JSON export/restore; `0` page-level horizontal scroll across all tested views at `390×844`.
+5. **Grouped navigation with hash history (`VERIFIED` live):** `Workspace` / `System` sidebar grouping and `#view` hash routing with working browser Back/Forward (`a5b0cc3`).
+
+---
+
+## 2. Reconciliation of Prior Audit Findings & Recent Handoff Claims
+
+### 2A. Prior Audit Findings (`48d126a` → `6ecfb1e`)
+
+| Prior ID / Area | Status at `6ecfb1e` | Current Evidence (Verified Live / Code / Tests) |
 | --- | --- | --- |
-| Real OpenCode coding workflow & saved sessions | **VERIFIED** (in code & tests) / **UNTESTED** (live OpenCode absent in this VM) | `src/opencode.ts`, `src/server.ts:6003-6140`, `test/coding.test.ts` and `test/review.test.ts` pass (85/85). `CONTINUATION.md` documents live runs on Android/Termux with OpenCode v2.7.0; no OpenCode process exists in this audit VM, so live OpenCode UI states (active transcript, approval cards, diffs) were not visually rendered here. |
-| Dense mobile forms | **VERIFIED (still true, though horizontal overflow is fixed)** | `public/styles.css:1728-1744` stacks `.form-grid`, `.two-col`, and `.provider-list` to 1 column at `≤820px` and wraps tables in `.table-wrap`. Live `390×844` inspection confirmed **zero horizontal page overflow** across all tested views. However, vertical density remains extreme: Settings (Advanced open) = `19,470px` (~23 screens, 65 fields), Models = `7,431px`, Dashboard = `6,112px`, Agents = `4,887px` (17 fields in one flat form). |
-| Configured yet disconnected local model | **VERIFIED** | Built-in `Local Qwen` (`http://127.0.0.1:8080/v1`) and `Ollama (local)` (`http://127.0.0.1:11434/v1`) are seeded and enabled by default, and honestly report `Disconnected` (`ECONNREFUSED`) when no local server is running. |
-| Confusing claims about agent execution | **VERIFIED (partially improved, residual confusion remains)** | The old false notice claiming "Agent execution is not yet implemented" was removed (`public/app.js:2260-2262`), and non-OpenCode runtimes / stored-only verification policies / descriptive permission labels are now labelled. However, Dashboard (`public/app.js:952`) still incorrectly tells users that "live OpenCode connection is shown in the Model source card", and two parallel concepts of "Agent" (OpenCode's `build`/`plan` in Coding Agent vs ZenAgentic's persistent profiles in Agents/Projects) remain confusing. |
+| **A1** Settings `<details>` collapses on re-render / Preview route | **Fixed (`VERIFIED` live)** | Live desktop test: clicking `Preview route` kept `Advanced registries & routing` open (`open` persisted) and rendered results in place. (`test/ux-audit-phase1.test.ts`) |
+| **A2** Relationship map mis-navigates Tools & drops workers/remote tasks/policies | **Fixed (`VERIFIED` live)** | Live desktop test: clicking `browser` tool node → `Open Tools` navigated to `#settings` with Advanced expanded (`details[open]=1`). Focus dropdown includes `Workers`, `Remote tasks`, `Verification policies`. |
+| **A3** Raw JSON in primary Dashboard, Devices, Models, Settings UI | **Fixed (`VERIFIED` live)** | Live desktop test: Overview expanded `Remote workers` shows `"No remote tasks yet"`, Models/Settings no longer show `declared: {}` / `verified: {}`. (Truncated JSON remains only in detail/error cells.) |
+| **A4** Devices inputs unstyled & status pills uncolored | **Fixed (`VERIFIED` live)** | Live desktop test: `dwName`, `dwNetworkAddress`, `rtIdem` match dark theme with `.field` wrappers; `.pill.ok/.bad/.warn` defined in `styles.css`. |
+| **A5** Retry unwired; privacy/routing missing from Chat & Projects | **Partially fixed (`VERIFIED` live)** | **Fixed:** Projects `Retry (reset + run)` wired to `POST /api/tasks/:id/retry` + `/execute`; `Local only` / `Privacy restricted` checkboxes wired in both Chat (`Message options`) and Projects (`New task`). **Still open:** `routing_rules` / evidence routing remain unused in Chat, Coding, and Projects UI execution. |
+| **A6** Misleading Dashboard Agents hint; duplicated OpenCode banner; favicon 404 | **Fixed (`VERIFIED` live)** — *but replaced by a new Overview OpenCode defect (see M1)* | Live desktop test: 0 console errors on load (inline SVG favicon); Coding banner deduplicated; Overview Agents card shows `configured (idle)` with accurate hint. However, the new Overview `CODING RUNTIME (OPENCODE)` card falsely shows `Ready` when OpenCode is not running (**M1**). |
+| **A7** Desktop form alignment, clipping & Cost stat wrapping | **Partially fixed (`VERIFIED` live)** | **Fixed:** Overview `Cost` renders `"—"` single-line; Models 4-col forms align cleanly; Agents 4-col grid reduces clipping. **Still present:** Coding `WORKSPACE PATH` wraps `Load` below input (`113px` vs `57px` neighbors); Agents & Devices 2-line labels shift inputs down `~17px`. |
+| **B1** IA sprawl & duplicated registries | **Partially fixed (`VERIFIED` live)** | Sidebar grouped into `Workspace` / `System`, Overview rebuilt with collapsed diagnostics. **Still present:** 12 views remain; Settings → Advanced still duplicates Providers, Models, Runtimes, and Integrations (`22,025px` on mobile). |
+| **B2** Vertical sprawl & permanently expanded forms | **Partially fixed (`VERIFIED` live)** | Overview collapsed (`926px` mobile) and Projects `Advanced options` collapsed. **Still present:** Agents (`4,887px`), Models (`7,498px`), Projects (`3,017px`), and Settings expanded (`22,025px`) remain permanently expanded inline forms. |
+| **B3** Chat diagnostics bury conversation | **Fixed (`VERIFIED` live)** | Live desktop test: `Connection details` collapsed by default (`41.6px`), compact status bar + destination pill at top. **New mobile regression:** `Attach image` button squeezes the mobile composer textarea to `~125px` (**M2**). |
+| **B4** Technical jargon & internal IDs | **Partially fixed (`VERIFIED` live)** | Plain-language next steps added to Overview, Chat, and Projects task cards. Technical labels (`ECONNREFUSED`, `Linked providerId`, `Depends on task ids`, `opencode-http`, raw UUID fields) remain across system forms. |
+| **B5** Mobile topbar status & accessibility | **Partially fixed (`VERIFIED` live)** | Provider pill is now visible at `390px`, **but hard-clips without ellipsis (`"Local Qwen · Disc"`)** (**M5**). 12 `window.confirm()`/`window.prompt()` calls remain while `#modalRoot` is unused; no drawer focus trap. |
+
+### 2B. Recent Handoff Claims Re-Checked at `6ecfb1e`
+
+| Claimed Feature | Verdict | Evidence & Real Integration Boundary |
+| --- | --- | --- |
+| **Local typecheck & test suite** | **VERIFIED** | `npm run typecheck` exit 0; `npm test` **146/146 pass** on Linux Node `v22.23.5` (all fixture/local tests; no live cloud/OpenCode/Windows run). |
+| **Playbook library & proposals (`src/playbooks.ts`)** | **VERIFIED (fixtures & UI)** | Discovery (metadata only), deterministic keyword suggestion, workspace toolbox loading, and diff-based human-approved proposals are implemented and tested (`test/playbooks.test.ts`, `test/playbook-proposals.test.ts`). **Limits:** `PLAYBOOK_DIR` requires restart to change; proposals excluded from export/import; `resolvePlaybookPath` does not call `realpathSync` on symlinks; live UI with populated playbooks was not exercised (no `PLAYBOOK_DIR` set). |
+| **Evidence-based model routing (`src/routing.ts`)** | **VERIFIED (API/preview only)** | `GET /api/routing/evidence` and `GET /api/routing/recommendations` aggregate real check outcomes and reported costs honestly (`test/routing-evidence.test.ts`). **Gap:** Opt-in checkbox exists only in `Settings → Advanced → Preview route` — no real UI workflow executes via evidence routing (**M4**). |
+| **Real MCP stdio (`src/mcp.ts`)** | **VERIFIED (manual tool call only)** | Shell-free stdio spawn (`initialize`, `tools/list`, `tools/call`, bounded timeout, minimal env) works against fixture MCP server (`test/mcp-integration.test.ts`). **Gap:** Owner-initiated manual calls only (`POST /api/integrations/:id/call`); **not wired into Chat, Coding Agent, or Projects agent execution**; MCP-over-HTTP is unsupported (**M3**). |
+| **Capability-aware image input** | **VERIFIED (fixtures & UI control)** | Chat composer attaches 1 image (`≤6 MB`, allowlisted MIME), gated by `supportsImageInput: true`, never stored as bytes, OpenAI + Anthropic payload shapes fixture-tested (`test/image-input.test.ts`). **Gap:** Live vision inference `UNTESTED`; mobile composer button causes severe textarea squeeze (**M2**). |
+| **Trustworthy shared project memory** | **VERIFIED (fixtures & UI)** | Deterministic keyword relevance ranking in `selectMemoriesForAgent`, explicit Chat opt-in with destination labels, credential-pattern rejection, stale (`>90d`) & conflict flags, and human-approved task proposals (`test/memory-trust.test.ts`). **Gap:** Direct Coding Agent still receives no memory; keyword overlap (not semantic) ranking. |
+| **Unified task flow (`Projects`)** | **VERIFIED (live UI & fixtures)** | Goal + success condition + checks + Playbook + collapsed Advanced options + inline proposed coding model & tool scope verified live in browser (`test/task-flow.test.ts`). **Gap:** Approvals still require switching to Coding Agent; `Workspace directory` in Advanced is still free-text instead of a workspace picker. |
+| **Windows portability** | **INFERRED / UNTESTED on Windows** | `mcpSpawnPlan` (`.cmd`/`.bat` via `cmd.exe`), `src/platform.ts`, `scripts/run-tests.mjs`, and `docs/WINDOWS.md` are in place and unit-tested on Linux, **but zero physical Windows 11 execution or new Windows CI run has occurred**. |
 
 ---
 
-## 2. Current Product Assessment & Verified Strengths to Preserve
+## 3. Prioritised Findings (Grouped by Severity)
 
-ZenAgentic has a **remarkably disciplined engineering core** for a zero-runtime-dependency, local-first application. Its backend already enforces invariants that many commercial AI tools neglect, while its frontend currently reads as an **engineering registry workbench** rather than an approachable operator console.
+Findings are explicitly tagged as **[DEFECT]** (verified bug, broken link, or false state) or **[DESIGN OPINION]** (IA, hierarchy, progressive disclosure, or polish recommendation).
 
-### Verified strengths to preserve
-1. **Truthful state separation in backend contracts (`VERIFIED`):** Providers and models distinguish `configured` (`hasApiKey`/local endpoint), `enabled`, `connected` (network reachable), `authenticated`, `modelAvailable` (listed by endpoint), and `inferenceReady` (verified by a real reply). Connection checks (`POST /api/providers/:id/test`, `POST /api/models/:id/check`, `GET /api/providers/:id/discovered-models`) never spend tokens (`src/providers.ts`, `test/providers.test.ts`, `test/model-selection.test.ts`).
-2. **Honest zero-fabrication posture (`VERIFIED`):** Unknown prices, latencies, throughputs, context limits, and tool-calling capabilities stay explicitly `null` / `"unknown"`. Empty states are honest rather than populated with synthetic demo metrics.
-3. **Strong safety, privacy and permission boundaries (`VERIFIED`):**
-   - Loopback-only default bind, Host/Origin/Sec-Fetch-Site guards, optional bearer auth, symlink-safe workspace containment (`src/security.ts`, `test/security.test.ts`).
-   - One-time-only approvals in Coding Agent (`"always"` refused), destructive-command risk flagging, and untrusted-data framing in delegated prompts and code review (`src/orchestrator.ts`, `src/review.ts`).
-   - Secrets are never stored in SQLite, returned to the browser, or written to JSON exports; only environment variable names (`apiKeyEnv`, `authEnv`) are persisted.
-   - Concurrent budget reservations (`src/budget.ts`), unknown-cost blocking when limits are active, and `localOnly`/`privacyRestricted` gates prevent silent cloud leakage (`test/model-management.test.ts`, `test/audit-fixes.test.ts`).
-4. **Solid coding-session & deterministic task-review workflow (`VERIFIED` in code/tests):** Deterministic workspace checks (`npm run test/typecheck/lint`, `shell: false`, bounded timeout) run before any optional independent model review, with diff-snapshot staleness detection and strict evidence validation (`src/review.ts`, `test/review.test.ts`).
-5. **Cross-platform, zero-dependency, tested foundation (`VERIFIED`):** 85/85 automated tests pass on Node `v22.23.5` (Ubuntu 24.04) via `scripts/run-tests.mjs`; no runtime npm dependencies; SQLite WAL backup + transactional merge restore; zero horizontal page overflow at `390×844` mobile width.
+### Blocker
+*None found in core safety or startup paths on Linux.* (Loopback security, secret handling, one-time approvals, workspace symlink blocking, and 146/146 tests all pass.)
 
 ---
 
-## 3. Prioritised Findings
+### Major
 
-Findings are separated into **Part A: Verified Defects** (concrete functional, wiring, styling, or factual bugs) and **Part B: Design & UX Opinions** (information architecture, visual hierarchy, progressive disclosure, and plain-language recommendations).
-
-### Part A — Verified Defects (Bugs, Broken Wiring & Visual Defects)
-
-#### A1. Settings `<details class="advanced">` collapses on every interaction, hiding results
-- **Page / Journey:** Settings → Advanced registries & routing (Provider/Model/Tool/Policy/Route toggles, form submits, and **Preview route**).
-- **Evidence:** `public/app.js:3141-3144` renders `<details class="advanced">` without tracking open state; `public/app.js:4210` (`routingPreviewForm`) calls `renderSettings()`, and all toggle/form handlers in `bindRegistryEvents()` call `reloadCurrentView()` → `renderSettings()`. **Verified live in desktop browser:** clicking `Preview route` immediately collapsed `<details>` (`open` changed from `""` to `null`) and jumped scroll position, hiding the rendered routing preview until manually re-opened.
-- **User impact:** High friction and confusion — users click "Preview route" or toggle a setting and the entire section vanishes, making it look like the action failed.
+#### M1. [DEFECT] Overview `CODING RUNTIME (OPENCODE)` card falsely reports `Ready` when OpenCode is not running
+- **Page / Journey:** Overview (`#dashboard`) → Journey 1 (First visit) & Journey 3 (Start a coding task).
+- **What was observed:** On a clean machine with **no OpenCode process running**, the Overview `CODING RUNTIME (OPENCODE)` card displays a green **`Ready`** chip, text `"Ready for coding tasks. OpenCode runtime is enabled; run Test to refresh readiness."`, and a primary **`Start a coding task`** button. Clicking `Start a coding task` opens `#coding`, which immediately shows `"OpenCode service not found..."` with all 7 controls disabled.
+- **Evidence:** Verified live at `http://127.0.0.1:3457/` (desktop `1440×900` and mobile `390×844`) where `opencode` is absent. Root cause in `public/app.js` / `src/server.ts`: Overview derives readiness from the integration registry's `executionStatus === "available"` (which means the OpenCode *adapter is supported and enabled*, even when `lastState` is `"unchecked"` and no live `/api/info` probe succeeded), rather than live reachability from `/api/coding/status`.
+- **User impact:** Directly breaks first-visit trust and ZenAgentic's core state-truthfulness rule (`enabled ≠ connected/ready`): users click a green `Ready` CTA and immediately hit a dead-end error screen.
 - **Confidence:** `VERIFIED`
-- **Severity:** High
-- **Recommendation:** Persist the `<details>` open state in `state` (or update only the `#routingPreviewResult` / registry container DOM without collapsing `<details>`). Longer-term, remove duplicated registries from Settings entirely (see Section 7).
+- **Severity:** `major`
+- **Recommendation:** Distinguish **`Enabled (not checked)`** / **`Not reachable`** from **`Ready (connected)`** on Overview by either checking live OpenCode reachability in `/api/dashboard` (fast loopback probe with short timeout) or showing `"Enabled — connection not checked"` with a `Check connection` / `Open Coding` action whenever `lastState !== "available"`.
 
-#### A2. Relationship Map "Open Tools" navigates to the wrong view, and drops Workers / Remote Tasks / Verification Policies
-- **Page / Journey:** Dashboard / Integrations → Relationship map.
-- **Evidence:**
-  1. `public/app.js:5733` maps `GRAPH_CATEGORY_VIEWS.tool = "models"`. **Verified live in desktop browser:** clicking the `browser` tool node and clicking `Open Tools` navigated to **Models**, which has no Tools section (Tools live inside Settings → Advanced).
-  2. `src/server.ts:2171-2219` returns `nodes.workers`, `nodes.remoteTasks`, and `verification_policy` links from `GET /api/relationships`, but `public/app.js:5706-5765` (`GRAPH_CATEGORY_ORDER`, `graphNodesFromState`) only processes 9 categories and silently drops `workers`, `remoteTasks`, and `verification_policy` nodes (contradicting `CONTINUATION.md:119`).
-- **User impact:** Dead-end navigation when inspecting tools, and an incomplete system map that omits distributed workers, remote tasks, and verification links.
+#### M2. [DEFECT] Mobile Chat composer squeezed to ~125px wide by inline `Attach image` button
+- **Page / Journey:** Chat (`#chat`) at phone width (`390×844`) → Journey 2 (Chat & Image input).
+- **What was observed:** In the `.composer` flex row on a `390px` phone screen, the full-text `Attach image` button, the message `textarea`, and the `Send` button all sit on one horizontal row. This squeezes the `textarea` to `~125px` wide, forcing its placeholder onto 4+ wrapped lines with an internal vertical scrollbar.
+- **Evidence:** Verified live at `390×844` on `http://127.0.0.1:3457/#chat`. (`public/app.js` composer markup + `public/styles.css` `.composer` flex layout).
+- **User impact:** Makes typing a normal message on a phone cramped and frustrating on the primary workspace screen.
 - **Confidence:** `VERIFIED`
-- **Severity:** High
-- **Recommendation:** Fix `GRAPH_CATEGORY_VIEWS.tool` to navigate to the surface that actually manages tools/plugins, and either render `workers`/`remoteTasks`/`verification_policy` nodes in the graph or keep the graph focused on user-relevant connections and update docs accordingly.
+- **Severity:** `major`
+- **Recommendation:** On mobile (`≤640px`, or everywhere), place `Attach image` as a compact icon button (`aria-label="Attach image"`) or move attachment + `Send` into a clean bottom action bar beneath a full-width `textarea`.
 
-#### A3. Raw JSON objects exposed in primary Dashboard, Devices, Models, and Settings UI
-- **Page / Journey:** Dashboard (first visit), Devices, Models, Settings.
-- **Evidence:**
-  - Dashboard `Remote workers` stat card (`public/app.js:856`): renders `Remote tasks: {"queued":0,"leased":0,"running":0,"completed":0,"failed":0,"cancelled":0,"timed_out":0,"uncertain":0} — Devices`. **Verified live on desktop & mobile:** wraps across multiple lines and stretches the entire 7-tile top stat row on desktop.
-  - Devices worker table (`public/app.js:2833`): renders raw `JSON.stringify(w.resources || {})` (`{}`).
-  - Models & Settings cards (`public/app.js:3392-3393, 3444, 3598, 5499-5500`): render raw `declared: {}`, `verified: {}`, `config: {}`, `requirements: {}`.
-- **User impact:** Immediately signals "unfinished debug console" to nontechnical users, adds visual noise, and distorts card heights on the Dashboard.
+#### M3. [DEFECT / INTEGRATION GAP] Direct Coding Agent and MCP stdio are disconnected from ZenAgentic's agent, model, memory, and execution loops
+- **Page / Journey:** Coding (`#coding`), Integrations (`#integrations`), Agents (`#agents`), Models (`#models`) → Journeys 3, 5, 6.
+- **What was observed:**
+  1. **Coding Agent (`POST /api/coding/sessions`)** reads OpenCode's live model list and OpenCode's own `build`/`plan` agents only. It ignores ZenAgentic's `models.enabled` switches, cannot select a ZenAgentic Agent Profile, and injects zero project Memory.
+  2. **MCP stdio (`src/mcp.ts`)** works only via manual owner-initiated calls (`POST /api/integrations/:id/call` in Integrations/Settings). Neither Chat, Coding Agent, nor Projects task execution can invoke discovered MCP tools, and `tools`-table `mcp` entries are not synced from MCP discovery.
+- **Evidence:** `src/server.ts` (`/api/coding/sessions` POST), `src/mcp.ts`, `CONTINUATION.md:67`, `test/mcp-integration.test.ts`.
+- **User impact:** Users who configure a custom agent in Agents, disable a model in Models, save notes in Memory, or connect an MCP server in Integrations see no effect in Coding Agent or everyday agent workflows.
 - **Confidence:** `VERIFIED`
-- **Severity:** High
-- **Recommendation:** Format counts as plain summaries (e.g., `"0 active · 0 uncertain"` or `"None yet"`), and omit empty capability/config/requirement objects or render them as readable chips only when populated.
+- **Severity:** `major`
+- **Recommendation:** Clearly badge MCP stdio as `"Manual tool test/call (agent tool-loop planned)"` until wired into an execution loop; in Coding Agent, either surface a plain one-line note explaining that OpenCode's own live models/agents are used directly (while ZenAgentic profiles & memory run via Projects) or allow selecting a ZenAgentic Agent Profile + respecting `models.enabled` on session creation.
 
-#### A4. Devices view inputs lack dark-theme CSS and status pills lack color classes
-- **Page / Journey:** Devices & Remote Execution.
-- **Evidence:**
-  - `public/app.js:2886, 2888, 2905` render `<input id="dwName">`, `<input id="dwNetworkAddress">`, and `<input id="rtIdem">` **without `type="text"`**, so `public/styles.css:678` (`input[type="text"]`) does not match them. **Verified live in desktop and mobile browsers:** those inputs render with bright light-grey browser-default borders, and inline `<label>Name<input ...></label>` breaks label alignment compared to `.field` wrappers used on every other page.
-  - `public/app.js:2804-2808, 2827-2828` apply `.pill.ok`, `.pill.bad`, and `.pill.warn`, none of which exist in `public/styles.css`.
-- **User impact:** Broken visual polish in Devices; active, revoked, failed, and uncertain states lose color differentiation.
+#### M4. [DEFECT / INTEGRATION GAP] Routing rules & evidence-based routing are preview/API-only — unused by any everyday UI workflow
+- **Page / Journey:** Settings → Task routing rules & Preview route; Chat; Projects → Journeys 2, 3, 7.
+- **What was observed:** ZenAgentic has 4 seeded routing rules (`planning`, `coding`, `research`, `review`), a full deterministic routing engine (`src/routing.ts`), and new evidence-based recommendations (`GET /api/routing/evidence`, `recommendations`, opt-in `useEvidence`). However, **zero UI workflows** (Chat, Coding, or Projects) actually execute using `routing_rules` or evidence routing (`POST /api/chat` supports `routeTaskType`, but Chat UI deliberately omits it when a model picker is shown; Projects ignores routing rules completely).
+- **Evidence:** `public/app.js` (`routeTaskType` appears only in Settings rule creation/preview), `CONTINUATION.md:73, 136`, `src/server.ts:5685-5720`.
+- **User impact:** Users spend time configuring routing rules and inspecting evidence recommendations without realising they have zero effect on any button they click in Chat, Coding, or Projects.
 - **Confidence:** `VERIFIED`
-- **Severity:** Medium
-- **Recommendation:** Wrap Devices form controls in standard `.field` containers, add explicit `type="text"` attributes, and replace `.pill.ok/.bad/.warn` with existing `.chip` / `.status` classes (or define semantic `.pill` modifiers).
+- **Severity:** `major`
+- **Recommendation:** Label Task routing rules explicitly as `"Preview & API policy (automatic UI dispatch planned)"`, or add a clean opt-in `"Auto-select by task type"` mode in Chat and Projects so configured rules and evidence recommendations actually govern work.
 
-#### A5. Backend features implemented and tested but completely unwired in the UI
-- **Page / Journey:** Chat, Projects, Task Recovery, Routing.
-- **Evidence:**
-  1. **Task-tree retry (`POST /api/tasks/:id/retry`, `src/server.ts:4813`):** Never called in `public/app.js`. Clicking `Retry` on a `FAILED` task in Projects (`public/app.js:57, 2127-2144`) only sends `PATCH /api/tasks/:id` `{ status: "ACTIVE" }` — flipping the DB status without resetting descendants or re-running the tree.
-  2. **Routing rules in Chat (`routeTaskType` / `routeRequirements`, `src/server.ts:5668-5720`):** Chat UI (`public/app.js:1513-1521`) never sends `routeTaskType`, `localOnly`, or `privacyRestricted`. No UI surface anywhere in the app actually executes a task or chat via `routing_rules`.
-  3. **Privacy / local-only task flags (`localOnly`, `privacyRestricted`, `src/server.ts:2008-2012`):** Projects `New task` and `Delegate a child task` forms have no checkboxes for `localOnly` or `privacyRestricted`, even though backend enforcement is tested and active.
-- **User impact:** Users configure routing rules in Settings expecting them to govern Chat/Tasks, and click "Retry" on failed tasks expecting a real retry — neither happens. Privacy-restricted task protection cannot be enabled from the UI.
-- **Confidence:** `VERIFIED`
-- **Severity:** High
-- **Recommendation:** Wire `Retry` on failed tasks to `POST /api/tasks/:id/retry` (clearly separated from manual status overrides); add an optional privacy/local-only toggle in Chat and Projects; either wire routing rules into Chat/Task creation or clearly mark routing rules as "Preview / API-only" until wired.
-
-#### A6. Factual copy defects & console 404
-- **Page / Journey:** Dashboard, Coding Agent, global shell.
-- **Evidence:**
-  1. **Misleading Dashboard hint (`public/app.js:952`):** Under `Agents & execution status`, reads `"Available" means configured; live OpenCode connection is shown in the Model source card.` — **False.** The Model source card only shows ZenAgentic's Chat providers (`Local Qwen`, `Ollama`, `Claude`, `DeepSeek`, `OpenAI`), not OpenCode.
-  2. **Duplicated Coding Agent error sentence (`public/app.js:4391` + `src/server.ts:5930`):** Renders `"OpenCode service not found. OpenCode service not found. Start OpenCode..."` (verified live in browser).
-  3. **Missing favicon (`VERIFIED` live in browser):** Every page load logs `404 (Not Found)` for `/favicon.ico`.
-- **User impact:** Erodes trust in status explanations; minor polish/noise in browser console.
-- **Confidence:** `VERIFIED`
-- **Severity:** Low–Medium
-- **Recommendation:** Point the Dashboard Agents hint to `Integrations` / `Coding Agent` (or show an explicit OpenCode status pill on Dashboard); deduplicate the OpenCode banner prefix; add an inline SVG `<link rel="icon">` in `public/index.html`.
-
-#### A7. Desktop form grid alignment & text clipping defects
-- **Page / Journey:** Agents, Projects, Coding Agent, Integrations, Devices, Chat (mobile).
-- **Evidence (verified live in browser):**
-  - **Agents (`1440×900`):** The 5-column `.form-grid` mixes 1-line labels, 2-line labels, and 3–5-line helper texts with `align-items: end` (`public/styles.css:722`), causing ragged vertical alignment and clipping select values (`Default (runtime-openco`, `Local Qwen (qwen2.5-7b`, `None (use provider + ov`).
-  - **Coding Agent (`1440×900`):** `WORKSPACE PATH` wraps its `Load` button onto a second line, pushing adjacent selects down and clipping the path input.
-  - **Projects & Integrations (`1440×900`):** Multi-line labels (`DEPENDS ON TASK IDS (COMMA SEPARATED, OPTIONAL)`, `LINKED PROVIDERID (OPTIONAL)`) misalign form rows and clip placeholders.
-  - **Dashboard (`1440×900`):** `Cost (reported / estimated)` renders `"No usage yet"` in `1.5rem` `.stat-value` font, wrapping across 3 lines (`No` / `usage` / `yet`); `Integration health` and `Verification outcomes` cards stretch vertically with large empty voids to match `Model readiness`.
-  - **Chat (`390×844`):** `Registry model` (`196px`) and `Conversation` (`234px`) selects clip their option text.
-- **User impact:** Makes forms harder to scan and hides what model or workspace is actually selected.
-- **Confidence:** `VERIFIED`
-- **Severity:** Medium
-- **Recommendation:** Use `align-items: start` on `.form-grid`, cap form grids to 2–3 columns max (`minmax(240px, 1fr)`), move long helper text into concise tooltips/sub-panels or collapsed advanced sections, use `align-items: start` on `.two-col` card grids where card heights vary greatly, and use compact `"—"` or `"$0.00"` with muted subtext instead of wrapping 3-word phrases in `.stat-value`.
+#### M5. [DESIGN OPINION] Settings → Advanced duplicates 4 full registries, creating a 22,025px mobile sprawl and no single source of truth
+- **Page / Journey:** Settings (`#settings`), Models (`#models`), Integrations (`#integrations`).
+- **What was observed:** Expanding `Advanced registries & routing` in Settings renders full duplicate lists and creation forms for `Provider registry`, `Model registry`, `Runtimes`, and `Unified integration registry` (already on Models and Integrations), plus `Execution and budget limits`, `Tools`, `Verification policies`, `Routing rules`, and `Relationship view`. Total Settings height on mobile (`390×844`): **`22,025px`** (~26 screens; desktop `10,813px`).
+- **Evidence:** Verified live at `390×844` and `1440×900` on `http://127.0.0.1:3457/#settings`.
+- **User impact:** Severe cognitive load and confusion over where to edit providers, models, or integrations; buries essential everyday controls like **Spending limits** and **Verification policies** inside an enormous monolithic `<details>` block.
+- **Confidence:** `VERIFIED` (measurements) / Design opinion (reorganization)
+- **Severity:** `major`
+- **Recommendation:** Remove the 4 duplicated registries from Settings and replace them with concise cross-links to **Models** and **Integrations**. Promote **Execution & budget limits** directly beside **Usage & estimated cost** at the top level of Settings, and move **Tools, plugins & MCP** onto **Integrations** so every concept has exactly one home.
 
 ---
 
-### Part B — Design & UX Opinions (Architecture, Clarity, Progressive Disclosure, Accessibility)
+### Moderate
 
-#### B1. Information Architecture sprawl: 12 top-level views with heavy duplication
-- **Page / Journey:** Global navigation (`public/index.html:20-70`), Models, Integrations, Settings, Dashboard.
-- **Evidence (`VERIFIED`):** 12 flat sidebar items (`Dashboard`, `Chat`, `Coding Agent`, `Projects`, `Agents`, `Models`, `Memory`, `Devices`, `Integrations`, `Inbox`, `Calendar`, `Settings`) with no grouping. Providers appear in **4 places** (Dashboard Model source, Models, Settings read-only summary, Settings Advanced). Models, Runtimes, and Integrations each appear in **2 full CRUD forms** (dedicated views AND Settings → Advanced). The Relationship Map appears in **3 places** (Dashboard SVG, Integrations SVG, Settings Advanced raw link list).
-- **User impact:** High cognitive load; users do not know the "single source of truth" for configuring a provider, model, or integration.
-- **Confidence:** `VERIFIED` (duplication) / Design opinion (reorganization)
-- **Severity:** High
-- **Recommendation:** Consolidate to **6–7 primary navigation items** grouped into Everyday Work vs System & Configuration, with one authoritative home per entity (detailed in Section 7).
-
-#### B2. Severe vertical sprawl and missing progressive disclosure on forms
-- **Page / Journey:** Agents (17 fields), Projects (19 fields across 3 forms), Models (26 fields), Devices (17 fields), Settings Advanced (65 fields).
-- **Evidence (`VERIFIED` live at `390×844`):** Settings = `19,470px`, Models = `7,431px`, Dashboard = `6,112px`, Agents = `4,887px`. Every "Add / Create" form is permanently expanded inline above or below lists, exposing rare technical fields (`contextBudget`, `maxDelegationDepth`, `idempotencyKey`, `authEnv`, `supportsStructuredOutput`, raw `projectIds` UUIDs, raw `dependsOn` UUIDs) alongside basic fields.
-- **User impact:** Overwhelms nontechnical users on first visit and forces excessive scrolling on phones.
-- **Confidence:** `VERIFIED` (measurements) / Design opinion (redesign pattern)
-- **Severity:** High
-- **Recommendation:** Move creation/editing forms into slide-over drawers or collapsible cards triggered by a primary `+ New ...` button; split every form into **Basics (3–5 fields)** + collapsed **Advanced options**; replace raw UUID text inputs (`Allowed project ids`, `Depends on task ids`, `Workspace directory` in Projects) with real dropdowns/multi-select checkboxes populated from existing projects, tasks, and workspaces.
-
-#### B3. Chat UI buries the conversation beneath ~440px of diagnostics
-- **Page / Journey:** Chat (`public/app.js:1295-1349`).
-- **Evidence (`VERIFIED` live at `1440×900` & `390×844`):** The Connection card (metadata grid, 4-line checklist, status banner, and 3-line `.env` hint) + Model/Registry bar + Conversation bar consume ~`440px` vertically before the message list, leaving only ~`260px` for messages on desktop and pushing the composer to `y: 744px` on mobile. `Disconnected` is displayed 3 times simultaneously (topbar, sidebar footer, Chat toolbar).
-- **User impact:** Chat feels like a diagnostic form rather than a place to talk to an AI.
-- **Confidence:** `VERIFIED` (measurements) / Design opinion
-- **Severity:** High
-- **Recommendation:** Collapse the Connection diagnostics into a compact 1-line status bar (`Local Qwen · qwen2.5-7b-instruct · Disconnected [Test] [Details ▾]`), expanding the full 4-point checklist only when clicked or when a connection fails; move `.env` setup instructions into a contextual help popover/link to Models.
-
-#### B4. Technical jargon & internal IDs leak into everyday labels
-- **Page / Journey:** All views.
-- **Evidence (`VERIFIED`):** Users see `runtime-opencode (default)`, `providerId`, `opencode-http`, `cloud-api`, `ECONNREFUSED`, `idempotencyKey`, `on_code_change`, `edit=ask, shell=ask`, `maxParallelSessions`, and `MODEL_PRICING` JSON snippets.
-- **User impact:** Violates the product goal of plain labels and clear next steps for nontechnical users.
+#### O1. [DEFECT] Mobile topbar provider pill hard-clips text without ellipsis at `≤480px`
+- **Page / Journey:** Global shell at phone width (`390×844`).
+- **What was observed:** The `#globalProviderBadge` pill is visible at `390px` (`x=230.4, w=132.6px`), which improves on the earlier hidden state, but its text is cut off mid-word without an ellipsis (`"Local Qwen · Disc"`).
+- **Evidence:** Verified live at `390×844` on `http://127.0.0.1:3457/`. `.pill` uses `display: inline-flex`, so `text-overflow: ellipsis` on `.pill` does not truncate its text node unless wrapped in an `overflow: hidden; text-overflow: ellipsis` child `<span>`.
+- **User impact:** Looks broken/unfinished on every phone screen.
 - **Confidence:** `VERIFIED`
-- **Severity:** Medium
-- **Recommendation:** Translate system concepts into plain operator language (e.g., `"Connection refused — start your local model server or switch to a connected provider"`, `"File edits: Ask before applying"`, `"Provider"` instead of `Linked providerId`), while keeping exact technical IDs available in expandable details.
+- **Severity:** `moderate`
+- **Recommendation:** Wrap the pill label text in `<span class="pill-text">` with `overflow: hidden; text-overflow: ellipsis; min-width: 0;` and keep the status dot fixed (`flex-shrink: 0`).
 
-#### B5. Mobile status visibility & accessibility gaps
-- **Page / Journey:** Global shell (`390×844`), keyboard/screen-reader navigation.
-- **Evidence (`VERIFIED`):**
-  - At `≤480px`, `public/styles.css:1764-1766` sets `.topbar-actions { display: none; }`, hiding the provider status pill completely on phones unless the user opens the sidebar drawer.
-  - Several views use `window.confirm()` / `window.prompt()` (`public/app.js:210, 1623, 1998, 2103, 2935`), which are jarring on mobile webviews and cannot be styled or focused predictably.
-  - Status badges and icons rely heavily on color/small dots (`8px`), and the mobile drawer does not trap keyboard focus or move focus into the sidebar when opened.
-- **User impact:** Phone users lose at-a-glance system status; keyboard and mobile-webview ergonomics are uneven.
+#### O2. [DEFECT] Desktop form alignment regressions on Coding, Agents, and Devices
+- **Page / Journey:** Coding (`#coding`), Agents (`#agents`), Devices (`#devices`) at desktop (`1440×900`).
+- **What was observed:**
+  - **Coding:** `WORKSPACE PATH (EXISTING DIRECTORY)` wraps to 2 lines and pushes the `Load` button underneath the input, making that grid cell `113.1px` tall vs `56.6px` for its three neighbors (`Known project directory`, `Model`, `Agent`).
+  - **Agents & Devices:** 2-line uppercase labels (`MODEL PROVIDER / OPENCODE PROVIDER`, `CONTEXT BUDGET (TOKENS, OPTIONAL)`, `NETWORK ADDRESS (MAGICDNS/IP, INFORMATIONAL)`) shift their inputs down by `~17px` relative to single-line neighbors.
+- **Evidence:** Verified live at `1440×900` on `http://127.0.0.1:3457/#coding`, `#agents`, `#devices`.
+- **User impact:** Uneven, ragged form rows make scanning and editing harder on desktop.
 - **Confidence:** `VERIFIED`
-- **Severity:** Medium
-- **Recommendation:** Keep a compact status dot + short label (or tappable status pill) visible in the mobile topbar; add focus management when opening/closing the mobile drawer; eventually replace `window.confirm`/`prompt` with lightweight accessible modals using `#modalRoot` (which already exists in `public/index.html:98` but is currently unused!).
+- **Severity:** `moderate`
+- **Recommendation:** Shorten verbose uppercase labels to 1 line (moving parenthetical notes into subtle helper hints), place `Load` inline inside a `display: flex; flex-wrap: nowrap` input group on Coding, and cap dense forms to 2–3 columns (`minmax(280px, 1fr)`).
+
+#### O3. [DESIGN OPINION] Permanently expanded creation forms & raw ID text inputs inflate mobile scrolling and add friction
+- **Page / Journey:** Agents (`4,887px` mobile), Models (`7,498px` mobile), Projects (`3,017px` mobile), Devices (`2,287px` mobile).
+- **What was observed:** Every "New / Add" form (10–17 fields) is permanently expanded inline, and several fields still require typing raw paths or IDs (`Workspace directory` in Projects Advanced, `Depends on task ids`, `Allowed project ids`, `Linked providerId`) instead of picking from existing workspaces, tasks, projects, or providers.
+- **Evidence:** Verified live at `390×844` and `1440×900` on `http://127.0.0.1:3457/`.
+- **User impact:** Forces long scrolling on phones to reach existing items and requires manual copy-pasting of internal UUIDs.
+- **Confidence:** `VERIFIED` (observations) / Design opinion
+- **Severity:** `moderate`
+- **Recommendation:** Collapse creation forms behind a primary `+ New ...` toggle/drawer (using the existing unused `#modalRoot`), and populate workspace, project, task-dependency, and provider fields from real dropdowns/checkboxes.
+
+#### O4. [DEFECT / WORKFLOW FRICTION] Projects approvals require context-switching to Coding; `agent.verificationPolicyId` & auto-triggers remain unused
+- **Page / Journey:** Projects (`#projects`) → Coding (`#coding`) → Settings → Journey 4.
+- **What was observed:** When a delegated task tree in Projects pauses for a file-edit or shell approval, the user must leave Projects (`Open session` → `#coding`) to approve/reject, then return to Projects to follow the tree. Separately, `agent.verificationPolicyId` is still stored-only (manual Coding review always uses the *first enabled* global verification policy), and `trigger` (`on_code_change`/`always`) never triggers automatically.
+- **Evidence:** `src/server.ts`, `public/app.js`, `CONTINUATION.md:38, 90`.
+- **User impact:** Multi-step context switching during supervised runs; minor confusion over why per-agent verification policies exist in the Agents form.
+- **Confidence:** `VERIFIED`
+- **Severity:** `moderate`
+- **Recommendation:** Keep the honest stored-only labels (or hide `Verification policy` inside an Advanced section of Agents until `POST /api/verify` exists), and consider surfacing pending approval cards inline on active Projects task details (or via a shared Inbox/Approval drawer).
+
+#### O5. [DEFECT / ACCESSIBILITY] Browser-native `window.confirm()`/`window.prompt()`, unstyled `<input type="file">`, and missing drawer focus management
+- **Page / Journey:** Global shell, Chat, Projects, Agents, Memory, Devices, Integrations, Settings.
+- **What was observed:** `public/app.js` calls `window.confirm()` / `window.prompt()` in **12 places** (auth token, delete chat/project/task/agent/memory/integration/model, retry task, cancel task, revoke worker, requeue uncertain task, JSON restore), while `<div id="modalRoot"></div>` in `public/index.html:101` is completely unused. Settings `Storage, export & backup` renders an unstyled light-mode browser `Choose File` button. Opening the mobile sidebar drawer does not move or trap keyboard focus.
+- **Evidence:** `rg` on `public/app.js` + live desktop/mobile browser inspection at `http://127.0.0.1:3457/`.
+- **User impact:** Jarring native popups in mobile webviews/PWAs, visual mismatch in Settings, and uneven keyboard navigation on mobile.
+- **Confidence:** `VERIFIED`
+- **Severity:** `moderate`
+- **Recommendation:** Replace `window.confirm`/`prompt` with a single small reusable accessible modal helper mounted in `#modalRoot`, style the Restore file picker button, and move focus into the mobile drawer when opened (returning focus to `#menuBtn` on close/Escape).
 
 ---
 
-## 4. Main Journey Walkthroughs & Friction
+### Minor
 
-### Journey 1: First visit — understand the product and what is ready
-- **What happens (`VERIFIED` live):** User lands on **Dashboard**. Hero shows `Mission Control` + 3 buttons (`New task`, `Configure agent`, `Manage models`). Below it: `Model source` (`Local Qwen` disconnected, `Ollama` disconnected), **11 stat tiles** (nearly all `0`, with raw JSON in `Remote workers` and 3-line wrapped `"No usage yet"` in `Cost`), followed by **11 more cards** including a 24-node SVG relationship map.
-- **Where it succeeds:** Honestly reports disconnected local models and missing cloud keys rather than faking readiness.
-- **Friction:**
-  1. No plain-language "Getting started / What's ready" summary at the top answering: *Can I chat right now? Can I run a coding task right now? What is my fastest next step?*
-  2. OpenCode readiness (the primary working coding engine) is **not** surfaced prominently at the top of Dashboard — it is buried halfway down in `Integration health` as `"unchecked"` until manually tested in Integrations or opened in Coding Agent.
-  3. 11 stat tiles + 11 cards = `6,112px` on mobile, overwhelming a first-time user with empty counters.
+#### N1. [DEFECT] Devices empty-state text clipped in `604px` table wrapper on mobile; 3 stat cards wrap unevenly
+- **Page / Journey:** Devices (`#devices`) at `390×844`.
+- **What was observed:** Because `.table` has `min-width: 560px`, the empty-state sentence inside `Remote workers` (`604px` wide) is clipped past the right edge of the `313.8px` mobile container unless scrolled horizontally. The 3 stat cards render 2-up on row 1 and 1 orphan card on row 2.
+- **Evidence:** Verified live at `390×844` on `http://127.0.0.1:3457/#devices`.
+- **User impact:** Minor readability inconvenience on phones when no workers are registered.
+- **Confidence:** `VERIFIED`
+- **Severity:** `minor`
+- **Recommendation:** Render the empty state as a normal `.empty-state` block outside `<table>` when `workers.length === 0` or `tasks.length === 0`.
 
-### Journey 2: Find / configure a model and use it in Chat
-- **What happens (`VERIFIED` in code & live UI):**
-  1. User goes to **Models** (or Settings → Advanced) to see providers, click `Check connection` or `Discover models`, and `Add to registry` (or add a custom provider/model manually).
-  2. Built-in providers (`Local Qwen`, `Ollama`, `Claude`, `DeepSeek`, `OpenAI`) cannot be edited in the UI (`.env` only + server restart).
-  3. User navigates to **Chat**, selects `Model provider` and optionally `Registry model`.
-  4. Backend (`src/server.ts:5746-5780`) truthfully validates that the provider and model are enabled, runs a free preflight check for registry models, and sends the exact selected model (verified by `test/model-selection.test.ts`).
-- **Friction:**
-  1. **Confusing two-dropdown model selection in Chat:** `Model provider` and `Registry model` sit side by side; `Registry model` lists *all* enabled models across *all* providers, and picking one silently switches `Model provider` (`public/app.js:1588-1595`), whereas changing `Model provider` resets `Registry model` to `"Provider default model"`. Users would expect a single unified model picker grouped by provider with live readiness badges.
-  2. **No path from Models → "Use in Chat":** Discovering or adding a model in Models offers no one-click `"Open in Chat"` action.
-  3. **No in-app guidance for cloud API keys:** Users are told to edit `.env` and restart `npm start` without a clear status checklist showing which step is done.
-  4. **Chat cannot use routing rules or local-only/privacy toggles from the UI** despite backend support.
+#### N2. [DEFECT / HARDENING] `src/playbooks.ts` path checks do not resolve symlinks via `realpathSync`; `PLAYBOOK_DIR` requires restart
+- **Page / Journey:** Projects → Playbook library (`src/playbooks.ts:110-127`).
+- **What was observed:** `resolveInside()` uses `path.resolve()` without `fs.realpathSync()`. While task workspaces are separately protected by `resolveWorkspaceDirectory`'s symlink scan, a symlink inside `PLAYBOOK_DIR` pointing outside would not be caught by `resolvePlaybookPath()`. Also, changing `PLAYBOOK_DIR` requires restarting the server, and `playbook_proposals` are not included in JSON export/import.
+- **Evidence:** `src/playbooks.ts:110-127`, `CONTINUATION.md:83, 101`.
+- **User impact:** Low immediate impact (local owner-configured folder), but inconsistent with ZenAgentic's strict `realpathSync` symlink hardening elsewhere.
+- **Confidence:** `VERIFIED`
+- **Severity:** `minor`
+- **Recommendation:** Apply `realpathSync` canonicalisation in `resolveInside()` (consistent with `src/security.ts` / workspace checks) and document proposal non-export clearly in Settings backup notes.
 
-### Journey 3: Select an agent and run a coding task through OpenCode
-- **What happens (`VERIFIED` in code/tests; live OpenCode `UNTESTED` in this VM):**
-  - There are **two completely separate paths** to run coding tasks, which creates major mental-model friction:
-    1. **Direct path (`Coding Agent` view):** Uses OpenCode's own live models (`/api/coding/options`) and OpenCode's own agents (`build` / `plan`). **Does NOT use ZenAgentic's `Agents` profiles or `Models` registry.** Disabling a model in ZenAgentic's `Models` view does not disable it here.
-    2. **Managed path (`Projects` → create task → assign ZenAgentic Agent Profile → `Run tree`):** Uses ZenAgentic's `Agents` profile (purpose, instructions, model override/registry pin, tool permission intersection, memory scope, budgets, per-agent `maxConcurrency`), creates an OpenCode session using OpenCode's `build` agent, and links to Coding Agent via `Open session`.
-- **Friction:**
-  1. A user who configures a custom agent in **Agents** and then clicks **Coding Agent** will **not** see their agent in the `Agent` dropdown — they will only see OpenCode's `build` and `plan`.
-  2. In **Projects**, creating a runnable task requires manually typing a filesystem path in `Workspace directory` (instead of picking from detected workspaces) and understanding the difference between `Start` (manual status flip to `ACTIVE`) and `Run tree` (actual OpenCode execution!).
-  3. When OpenCode is unavailable (`VERIFIED` live), Coding Agent disables all controls cleanly, but shows the duplicated `"OpenCode service not found. OpenCode service not found."` notice.
-
-### Journey 4: Follow progress, approvals, file changes, tests, cancellation & session recovery
-- **What happens (`VERIFIED` in code/tests; live session UI `UNTESTED` in this VM):**
-  - **Progress & approvals:** Coding Agent polls every 1.5s while active (`public/app.js:5258-5288`), renders tool cards, transcript messages, and high-risk/normal approval cards with `Approve once` / `Reject` (never `"Allow always"`).
-  - **File changes & tests:** `Task review` card combines changed-files diff, `Run deterministic checks` (`npm run test/typecheck/lint`), stale-snapshot detection, and explicit `Request independent model review` with a free `Check reviewer connection` preflight.
-  - **Cancellation:** `Cancel run` interrupts the OpenCode session and rejects pending approvals. In Projects, `Cancel` cancels a task and propagates cancellation to descendants.
-  - **Session recovery:** Coding sessions survive ZenAgentic restart and can be resumed via follow-up prompt (`test/coding.test.ts`, `test/security.test.ts`). However, for **interrupted Project tasks**, backend reconciliation marks stale `ACTIVE` tasks as `FAILED`, and **there is no dedicated recovery UI** (and `POST /api/tasks/:id/retry` is not wired to any button).
-- **Friction:**
-  1. **Cross-view context switching for approvals:** Running a task tree from **Projects** requires switching to **Coding Agent** (`Open session`) to approve file edits or shell commands, then switching back to Projects to inspect the tree.
-  2. **Broken "Retry" expectation in Projects:** Clicking `Retry` on a failed task only flips status to `ACTIVE` (`PATCH /api/tasks/:id`) instead of calling `POST /api/tasks/:id/retry`.
-  3. **Reviewer setup disconnect:** When no reviewer is configured, Coding Agent says `"enable a verification policy with a reviewer model in Settings"` — which is actually buried inside `Settings → Advanced registries & routing` (collapsed by default), with no deep-link button.
-
-### Journey 5: Enable / disable an existing plugin or integration and see the real effect
-- **What happens (`VERIFIED` in code & live UI):**
-  - **Two separate registries exist** for overlapping concepts: `Tools, plugins & MCP registry` (`/api/registry/tools`, only in Settings → Advanced) and `Unified integration registry` (`/api/integrations`, in Integrations AND duplicated in Settings → Advanced).
-  - **What actually has a real effect when toggled:**
-    1. **OpenCode (`integrations` id `opencode`):** Disabling it genuinely blocks Coding Agent and task-tree execution (`400 OpenCode integration is disabled`, verified in `test/multi-agent.test.ts`).
-    2. **Built-in tools (`tools` kind `builtin`: `read`, `glob`, `grep`, `edit`, `shell`, `webfetch`, `websearch`, etc.):** Disabling a built-in tool genuinely appends a `deny` rule to new OpenCode coding sessions (`buildEffectiveCodingPermissions()`, `computeEffectiveToolPolicy()`).
-  - **What has ZERO execution effect when toggled:**
-    1. Any `plugin` or `mcp` entry in `tools` (`/api/registry/tools`).
-    2. Any non-OpenCode entry (`mcp`, `plugin`, `local-executable`, `service`, `remote-api`, `custom`) in `integrations` (`/api/integrations`) — toggling only changes whether the passive `Test` button runs an HTTP/PATH probe.
-- **Friction:**
-  1. Users cannot tell at a glance why there is both a **Tools, plugins & MCP** list (buried in Settings) and an **Integrations** page, nor which toggles actually affect running agents vs which are stored-only metadata.
-  2. No visual indicator separates "Active runtime control (enforced)" from "Registry & health check only (execution planned)".
-
-### Journey 6: Use project memory or knowledge in a task
-- **What happens (`VERIFIED` in code):**
-  - Users create notes in **Memory** with `title`, `content`, `tags`, `source`, `project`, and `visibility` (`private` / `project` / `global`).
-  - **Where memory flows:** ONLY into **Projects → Run tree** (`executeTaskNode` → `selectMemoriesForAgent()` in `src/orchestrator.ts:70-122`), which filters by agent `memoryAccess`, `projectIds`, and approximate char budget (`contextBudget * 4`), and injects selected notes as untrusted data into the delegated prompt.
-  - **Where memory does NOT flow:** **Chat** ignores Memory completely. **Coding Agent** ignores Memory completely.
-- **Friction:**
-  1. A user who saves project notes in **Memory** and opens **Chat** or **Coding Agent** gets **zero** effect — and the UI never tells them that Memory only applies to Projects task-tree execution.
-  2. Even in Projects, there is **no relevance ranking** (notes are taken in DB order until the char budget fills) and **no pre-run preview or post-run audit UI** showing which notes were included vs skipped for budget/privacy (only a terse `context_selected` string inside the collapsed `History` list).
-
-### Journey 7: Understand provider status, data destination and costs
-- **What happens (`VERIFIED` in code & live UI):**
-  - **Provider status:** Clearly distinguishes `Not configured`, `Disconnected`, `Connected`, `Authenticated`, `Inference ready`, and `Error`. However, status is scattered across topbar pill, sidebar footer, Dashboard `Model source`, Dashboard `Model readiness`, Chat Connection card, Models view, and Settings.
-  - **Data destination:** Backend tracks `locationClass` (`local` / `private-remote` / `public-cloud`) and `visibility` (`private` / `project` / `global`), and enforces `localOnly` / `privacyRestricted` / `allowRemoteReview` / `allowRemoteData`. However, **Chat** and **Coding Agent** do not prominently show a plain-language data destination indicator (e.g., `"Stays on this device"` vs `"Sent to cloud API: api.anthropic.com"`) next to the send/start button!
-  - **Costs:** Honest recorded usage (tokens, reported vs estimated USD, unknown-cost request count) appears in Dashboard, Models, Coding Agent session header, and Settings. Budget limits (`spendingLimitUsd`, `perTaskSpendingLimitUsd`) are enforced server-side (`402`), but live only inside `Settings → Advanced registries & routing` (collapsed), not on the Usage & Cost card.
-- **Friction:**
-  1. Users configuring a spending limit have to know to expand `Settings → Advanced registries & routing → Execution and budget limits`, even though `Usage & estimated cost` is already top-level in Settings.
-  2. Pricing configuration still requires editing `MODEL_PRICING` JSON in `.env` (or entering $/1M per model in the 11-field Add Model form, with no UI edit button for existing models!).
+#### N3. [DESIGN OPINION] Calendar is a sparse standalone top-level view; `PLAYBOOK_DIR` & `.env` setup have no guided checklist
+- **Page / Journey:** Calendar (`#calendar`), Models, Settings.
+- **What was observed:** Calendar (`224px` tall on desktop when empty) shows only persisted task timestamps because external calendar integrations are planned. Built-in providers and `PLAYBOOK_DIR` still require editing `.env` and restarting without a compact in-app setup checklist.
+- **Evidence:** Verified live at `1440×900` on `http://127.0.0.1:3457/#calendar`.
+- **User impact:** Adds an extra top-level navigation item with minimal standalone utility until external calendar integrations exist.
+- **Confidence:** `VERIFIED` (observation) / Design opinion
+- **Severity:** `minor`
+- **Recommendation:** Fold Calendar into Projects as a `Timeline` tab (or keep under System as secondary until real calendar adapters exist).
 
 ---
 
-## 5. System Connection Map (What Actually Flows vs Broken / Missing Links)
+## 4. Main Journey Walkthroughs & Current Friction (`6ecfb1e`)
 
-| Source / Setting | Target Operation | Actually flows? | Evidence & Gap |
+1. **First visit (Overview → understand what is ready and next step):**
+   - *Progress:* Dramatically cleaner than before (`528px` desktop / `926px` mobile collapsed). Chat readiness, contextual actions, and non-zero at-a-glance facts are clear and honest.
+   - *Friction:* **`CODING RUNTIME (OPENCODE)` falsely claims `Ready` when OpenCode is not running (M1)**, immediately leading first-time users into a disabled Coding screen. Mobile topbar badge hard-clips (`"Local Qwen · Disc"`, **O1**).
+2. **Choose a model and use it in Chat:**
+   - *Progress:* Compact status bar, collapsed `Connection details`, destination pill (`Stays local` / `Cloud provider`), upfront local-only conflict warning (verified live!), exact registry-model preflight, and capability-gated image attachment all work cleanly.
+   - *Friction:* Two separate dropdowns (`Model provider` + `Registry model` across all providers) still feel awkward compared to one grouped picker; no one-click `"Use in Chat"` button from Models; **mobile composer `textarea` is squeezed to `~125px` by `Attach image` (M2)**; no UI access to `routeTaskType` (**M4**).
+3. **Select an agent and run a coding task through OpenCode:**
+   - *Progress:* Projects unified task flow (`Goal` → `Success condition` → `Success checks` → `Playbook` → `Project/Agent` → collapsed `Advanced options`) with live inline `Coding model` and `Tools` scope lines (verified live!) is a huge improvement.
+   - *Friction:* Two mental models of "Agent" remain — direct **Coding** (`#coding`) only offers OpenCode's `build`/`plan` and ignores ZenAgentic's Agents, Models enable/disable, and Memory (**M3**). Projects `Workspace directory` is still a free-text path inside Advanced rather than a workspace picker.
+4. **Follow progress, approvals, file changes, tests, cancellation, recovery, and resumption:**
+   - *Progress:* Coding session restart recovery (`unknown`/`interrupted`/`completed`), missing-session inspection, blocked outside-workspace approvals, deterministic checks, altered-test-file detection, and Projects `Retry (reset + run)` are all solid and well-tested.
+   - *Friction:* Approvals for Projects task trees still require switching to Coding (`Open session`) (**O4**); dedicated task-tree recovery actions (beyond `Retry (reset + run)` and manual status transitions) remain planned; reviewer setup still lives inside Settings → Advanced.
+5. **Configure/enable a provider, plugin, integration, or connector and see real effect:**
+   - *Progress:* Disabled OpenCode now truly blocks all coding routes with zero OpenCode calls; non-OpenCode integrations show honest `execution unavailable` chips; MCP stdio (`src/mcp.ts`) executes real `initialize`/`tools/list`/`tools/call` with explicit `allow` permission gating.
+   - *Friction:* **Two separate registries** (`Tools, plugins & MCP` in Settings vs `Integrations` page) still split related concepts; MCP stdio is manual-call-only and not wired into Chat/Coding/Projects agents (**M3**); Settings → Advanced duplicates 4 full registries (**M5**).
+6. **Use project-scoped memory or knowledge in a task and understand source/scope:**
+   - *Progress:* Huge leap — Chat now has explicit opt-in Memory selection with destination disclosure; Projects tasks rank relevant memories deterministically, log titles/skips/destination in `context_selected`, refuse credential-like text, flag stale/conflicting notes, and propose new memories for human approval after verified completion.
+   - *Friction:* Direct **Coding Agent** still injects zero memory (**M3**); no pre-run preview of which memories a Projects task will select before clicking `Run tree`.
+7. **Understand cost, model identity, permissions, data destination, and outcome:**
+   - *Progress:* Chat destination pill + upfront privacy conflict warning + retry visibility in reply meta + Projects plain-language state (`Completed — verified` vs `Review — unverified`) + recorded tokens/cost/changed files on task details are genuinely trustworthy.
+   - *Friction:* **Spending limits** are still buried inside `Settings → Advanced registries & routing` instead of beside `Usage & estimated cost` (**M5**); coding-session latency is not recorded (honestly marked missing in routing evidence); no UI edit button for existing model pricing.
+
+---
+
+## 5. System Connection Map (`6ecfb1e`)
+
+| Source / Configuration | Target Operation | Status | Evidence & Notes |
 | --- | --- | --- | --- |
-| **Provider `enabled` & credentials** (`provider_configs`) | Chat (`/api/chat`) | **YES (`VERIFIED`)** | Blocked with 400 if disabled/unconfigured (`src/server.ts:5746`). |
-| **Model `enabled` & selection** (`models`) | Chat (`/api/chat`, `Test`, `Test Prompt`) | **YES (`VERIFIED`)** | Exact `modelRegistryId` preflighted and sent; disabled/unlisted rejected (`test/model-selection.test.ts`). |
-| **Model `enabled`** (`models`) | Coding Agent (`/api/coding/sessions`) | **NO — BROKEN LINK (`VERIFIED`)** | Coding Agent reads OpenCode's live list only (`src/server.ts:6012-6024`), ignoring ZenAgentic's `models.enabled` flag. |
-| **Agent Profile** (`agents`: purpose, instructions, model override/registry, toolPermissions, memoryAccess, budgets, `maxConcurrency`) | Projects Task Tree (`/api/tasks/:id/execute`) | **YES (`VERIFIED`)** | All verified in `test/agent-profile-execution.test.ts` (for OpenCode runtime only; non-OpenCode runtimes rejected cleanly). |
-| **Agent Profile** (`agents`) | Coding Agent (`/api/coding/sessions`) | **NO — MISSING LINK (`VERIFIED`)** | Coding Agent only accepts OpenCode's `build`/`plan` agents (`src/server.ts:6022`), not ZenAgentic agent profiles. |
-| **Agent Profile** (`agents`) | Chat (`/api/chat`) | **NO — MISSING LINK (`VERIFIED`)** | Chat has no agent selector and never applies agent instructions/model/memory. |
-| **Agent `verificationPolicyId`** | Manual Coding Review / Auto Verification | **NO — STORED ONLY (`VERIFIED`)** | Manual review picks the *first enabled* verification policy globally, ignoring `agent.verificationPolicyId`; auto verification is planned (`ARCHITECTURE.md` §1b). |
-| **Agent `permissions` labels** | Execution | **NO — DESCRIPTIVE ONLY (`VERIFIED`)** | Labelled descriptive-only in UI; real enforcement is `toolPermissions` (`public/app.js:2342`). |
-| **Built-in Tools `enabled` / `effect`** (`tools` kind `builtin`) | Coding Agent & Projects Execution | **YES (`VERIFIED`)** | Appended to OpenCode session ruleset via `buildEffectiveCodingPermissions()` and `computeEffectiveToolPolicy()`. |
-| **Plugins & MCP** (`tools` kind `plugin`/`mcp`, non-OpenCode `integrations`) | Chat / Coding Agent / Projects | **NO — PLANNED (`VERIFIED`)** | Config + passive health-check only; no runtime execution loop yet. |
-| **OpenCode Integration `enabled`** (`integrations` id `opencode`) | Coding Agent & Projects Execution | **YES (`VERIFIED`)** | Disabling blocks new coding sessions and task runs (`400`, `test/multi-agent.test.ts`). |
-| **Memory** (`memories`) | Projects Task Tree (`/api/tasks/:id/execute`) | **PARTIAL (`VERIFIED`)** | Filtered by project/visibility/char-budget via `selectMemoriesForAgent()` (`src/orchestrator.ts:70`), but **no relevance ranking** and **no audit UI**. |
-| **Memory** (`memories`) | Chat & Coding Agent | **NO — MISSING LINK (`VERIFIED`)** | Neither `/api/chat` nor `/api/coding/sessions` reads or injects memories. |
-| **Routing Rules** (`routing_rules`) | Chat UI / Coding Agent / Projects | **NO — UNWIRED IN UI (`VERIFIED`)** | Backend supports `/api/routing/select` and `/api/chat` `routeTaskType`, but **zero UI workflows** invoke routing for real execution (preview only). |
-| **Verification Policies** (`verification_policies`) | Coding Agent Manual Review | **PARTIAL (`VERIFIED`)** | First enabled policy with a reviewer model/agent is used on explicit click (`POST /api/coding/sessions/:id/model-review`). `trigger` (`on_code_change`/`always`) is unused. |
-| **Orchestration Limits** (`maxParallelSessions`, `defaultTimeoutMs`, `spendingLimitUsd`, `perTaskSpendingLimitUsd`, `maxDelegationDepth`) | Chat, Coding Agent, Projects, Remote Tasks | **YES (`VERIFIED`)** | Enforced server-side with 429 / 402 / interrupt (`src/budget.ts`, `src/server.ts`). |
-| **Task Privacy Flags** (`localOnly`, `privacyRestricted`) | Chat & Projects Task Execution | **PARTIAL (`VERIFIED`)** | Enforced on backend (`src/server.ts:2405, 5740`), but **not exposed in Chat or Projects UI forms**. |
-| **Task Retry** (`POST /api/tasks/:id/retry`) | Projects UI | **NO — BROKEN LINK (`VERIFIED`)** | Backend exists & tested, but Projects UI `Retry` button only sends `PATCH` `{ status: "ACTIVE" }`. |
-| **Workers & Remote Tasks** (`workers`, `remote_tasks`) | Relationship Map SVG | **NO — BROKEN LINK (`VERIFIED`)** | Returned by `GET /api/relationships`, silently dropped by `graphNodesFromState()` in `public/app.js:5740`. |
-
-### Truthful State Vocabulary Check
-ZenAgentic's backend already distinguishes the 8 required states, but the UI mixes them inconsistently:
-- **Configured:** Credentials present or local endpoint set (`hasApiKey` / `available`).
-- **Enabled:** Registry toggle on (`enabled: true`).
-- **Connected:** Network reachable (`connected: true`).
-- **Authenticated:** Credentials accepted by endpoint (`authenticated: true`).
-- **Available:** Model listed by endpoint (`modelAvailable: true`) or OpenCode service reachable.
-- **Inference-ready:** Confirmed by a real reply (`inferenceReady: true` / `verifiedCapabilities.chat`).
-- **Running:** Active OpenCode session or leased/running remote task (distinct from stored `ACTIVE` task status).
-- **Verified:** Deterministic checks passed and/or evidence-backed independent model review completed.
-
-**Key UI gap:** Dashboard `Model readiness` (`public/app.js:1005-1010`) collapses provider connection status into the model's primary chip while burying `verified chat: yes/no` in small text; and Dashboard `Agents` labels configured agents `"available (idle)"` even when OpenCode is disconnected.
+| **Provider `enabled` & creds** (`provider_configs`) | Chat (`/api/chat`) & Model Review | **VERIFIED LINK** | Enforced server-side (`400`); free preflight before inference (`test/model-selection.test.ts`). |
+| **Model `enabled`, `modelRegistryId`, `supportsImageInput`** (`models`) | Chat (`/api/chat`, `Test`, `Test Prompt`, image upload) | **VERIFIED LINK** | Exact model preflighted/sent; image rejected `400` unless `supportsImageInput === true` (`test/image-input.test.ts`). |
+| **Model `enabled`** (`models`) | Direct Coding Agent (`/api/coding/sessions`) | **BROKEN / SEPARATE** | Coding Agent validates only against OpenCode's live list, ignoring ZenAgentic `models.enabled`. |
+| **Routing Rules & Evidence** (`routing_rules`, `/api/routing/evidence`) | Chat / Coding / Projects UI | **MISSING UI LINK** | Works in API & Settings `Preview route` (opt-in `useEvidence`); zero everyday UI workflows dispatch through it. |
+| **Agent Profile** (`agents`: purpose, instructions, model, toolPermissions, memoryAccess, budgets, `maxConcurrency`) | Projects Task Tree (`/api/tasks/:id/execute`) | **VERIFIED LINK** | Reaches OpenCode (`test/agent-profile-execution.test.ts`); non-OpenCode runtimes rejected cleanly. |
+| **Agent Profile** (`agents`) | Direct Coding Agent & Chat | **MISSING LINK** | Neither `#coding` nor `#chat` can select or apply a ZenAgentic Agent Profile. |
+| **Agent `verificationPolicyId`** | Manual Review / Auto Verify | **STORED ONLY** | Manual review uses the *first enabled* global policy; `POST /api/verify` and auto triggers are planned. |
+| **Built-in Tools** (`tools` kind `builtin`) | Coding Agent & Projects Execution | **VERIFIED LINK** | Appended to OpenCode session ruleset via narrow-only intersection (`src/orchestrator.ts`). |
+| **OpenCode Integration `enabled`** (`integrations` id `opencode`) | Coding Agent & Projects Execution | **VERIFIED LINK** | Disabling blocks all coding routes with zero OpenCode HTTP calls (`test/integrations.test.ts`). **UI bug:** Overview shows `Ready` when enabled even if OpenCode is offline (**M1**). |
+| **MCP stdio Integration** (`integrations` kind `mcp`, `src/mcp.ts`) | Owner manual call (`POST /api/integrations/:id/call`) | **VERIFIED LINK** | Real JSON-RPC `initialize` / `tools/list` / `tools/call` gated by `permissions.effect === "allow"` (`test/mcp-integration.test.ts`). |
+| **MCP / Plugins** (`integrations` / `tools`) | Chat / Coding / Projects agent loops | **MISSING LINK (PLANNED)** | Not wired into any agent tool-calling loop; MCP-over-HTTP unsupported; `tools` table not synced from MCP discovery. |
+| **Memory** (`memories`: approved notes) | Chat (explicit opt-in) & Projects (ranked relevance) | **VERIFIED LINK** | Server-enforced project/private scoping, credential refusal, untrusted framing, destination shown (`test/memory-workflow.test.ts`, `test/memory-trust.test.ts`). |
+| **Memory** (`memories`) | Direct Coding Agent (`/api/coding/sessions`) | **MISSING LINK** | Direct Coding Agent injects no memory. |
+| **Playbooks & Proposals** (`PLAYBOOK_DIR`, `src/playbooks.ts`) | Projects Task Tree (`/api/tasks/:id/execute`) | **VERIFIED LINK (FIXTURES)** | Metadata discovery, keyword suggestion, workspace toolbox loading, diff-based human-approved proposals (`test/playbooks.test.ts`, `test/playbook-proposals.test.ts`). Untested with live OpenCode. |
+| **Task Contract, Checks & Retry** (`successChecks`, `POST /retry`) | Projects Task Lifecycle | **VERIFIED LINK** | Parks in `REVIEW`, blocks `COMPLETED` on failed/unverified/altered-test checks; `Retry (reset + run)` wired (`test/closed-loop.test.ts`). |
+| **Workers & Remote Tasks** (`workers`, `remote_tasks`) | Devices UI & Relationship Map | **VERIFIED LINK (LOCAL)** | Loopback worker + lease/uncertain reconciliation tested locally (`test/distributed.test.ts`); real Tailscale/VPS/GPU **UNTESTED**. |
 
 ---
 
 ## 6. Recommended Information Architecture & Visual Principles
 
-To move ZenAgentic from an engineering registry workbench to an **approachable dark AI operator console** without sacrificing its truthfulness or zero-dependency lightness:
+Keep the existing dark operator aesthetic and grouped sidebar (`Workspace` / `System`), and apply the **smallest set of structural simplifications** that remove duplication and clutter:
 
-### Recommended Information Architecture (6–7 Top-Level Surfaces)
-Group the sidebar into **Workspace** (everyday actions) and **System** (configuration & health), eliminating duplicated CRUD across views:
-
-| Section | Surface | Purpose (Single Source of Truth) | Absorbs / Replaces |
-| --- | --- | --- | --- |
-| **Workspace** | **Overview** (Home) | "What is ready right now" status strip (Chat model, OpenCode coding engine, Active runs/approvals, Spend/Budget), 3 everyday quick actions (`Start Chat`, `Run Coding Task`, `New Project Task`), active work & pending approvals, recent activity. | Replaces sprawling 11-stat / 11-card Dashboard; moves Relationship Map to a dedicated tab or expandable "System map" drawer. |
-| **Workspace** | **Chat** | Clean conversation-first workspace: compact 1-line model & data-destination bar (`Local` / `Cloud`), optional `Project memory` & `Local-only` toggle, collapsible diagnostics drawer, full-height message stream + composer. | Streamlines current Chat; exposes existing backend privacy/routing controls cleanly. |
-| **Workspace** | **Coding** | Unified workspace for OpenCode sessions, live progress, one-time approvals, diffs, deterministic checks, and explicit model review — with optional selection of a ZenAgentic Agent Profile (once wired) or OpenCode agent. | Keeps strong Coding Agent foundation; fixes banner duplication and form alignment. |
-| **Workspace** | **Projects & Tasks** | Projects, task trees, delegation, execution, recovery (`Retry tree`), and a **Timeline** tab (instead of a separate near-empty Calendar nav item). | Absorbs **Calendar** as a Projects Timeline tab; adds workspace picker & task dependency selector. |
-| **Workspace** | **Memory** | Searchable knowledge base with plain visibility badges (`This device only`, `Project`, `Shared`), clear indicator of where memory is used, and context-selection preview. | Keeps Memory clean; prepares for ranked retrieval & audit. |
-| **System** | **Models & Agents** (or **Models** + **Agents**) | **Models tab:** Single home for Providers, Discovery, Model Profiles, and Runtimes (removed from Settings). **Agents tab:** Simplified agent cards + drawer editor (Basics vs Advanced). | Eliminates 100% of Provider/Model/Runtime duplication in Settings. |
-| **System** | **Connections & Settings** (or **Integrations** + **Settings**) | **Integrations & Tools tab:** Unified home for OpenCode, Built-in Tool Permissions, and Plugins/MCP (clearly labelling *Enforced today* vs *Config & health check only*). **Devices tab** (optional/advanced): Remote workers & tasks. **Limits, Review & Backup tab:** Spending limits, Usage/Cost, Verification policies, Routing rules, Export/Backup/Restore. **Inbox** stays a topbar/sidebar notification drawer or dedicated Alerts view. | Removes the 65-field Settings Advanced monolith; puts Budgets right next to Usage & Cost. |
-
-### Visual & Interaction Principles
-1. **Everyday actions first, diagnostics on demand:** Keep Chat, Coding, and Projects focused on the user's task. Put connection checklists, raw endpoints, and advanced budgets behind clean 1-click drawers/popovers that open automatically only when something fails.
-2. **One authoritative home per setting:** Never render the same CRUD form in two different views. Use cross-links (`"Configure reviewer in Settings → Review"`) instead of duplicating forms.
-3. **Calm, scannable dark operator cards:**
-   - Replace dense inline metadata dumps (`enabled: yes configured: no connected: no...`) with **at most 2–3 clear status chips** per card (e.g., `Disconnected` + `Local · Free`) and an expandable `Details` toggle for technical fields.
-   - Never render `JSON.stringify(...)` in user-facing UI.
-   - Align card grids with `align-items: start` so short cards do not stretch into empty voids.
-   - Cap form grids to 2–3 columns (`align-items: start`) and move multi-field Create/Edit forms into drawers or modals (`#modalRoot`) so lists stay immediately visible on mobile and desktop.
-4. **Plain language with truthful state badges:** Keep ZenAgentic's strict distinction between *configured*, *connected*, *inference-ready*, and *running*, using plain labels + clear next steps (e.g., `"Local server offline — start Ollama or switch to another model"`).
-5. **Visualisations with purpose:** Keep the dependency-free SVG Relationship Map, fix its node coverage and navigation targets, and place it behind a focused **"System map"** view/tab where users intentionally inspect how Agents, Models, Projects, Memory, Tools, and Workers connect — rather than forcing every first-time user to scroll past a truncated 24-node graph on Dashboard.
+1. **One authoritative home per entity (eliminate Settings duplication):**
+   - **Models:** sole home for Providers, Discovery, Model Profiles, and Runtimes.
+   - **Integrations & Tools:** sole home for OpenCode, Built-in Tool Permissions (moved out of Settings), and MCP/Plugin integrations (clearly distinguishing *Active runtime*, *Manual MCP tool call*, and *Config/health-check only*).
+   - **Settings:** top-level **Usage & Spending Limits** (move `Execution and budget limits` out of Advanced), **Verification & Review Policies**, **Backup / Export / Restore**, and a small collapsed **Advanced (Routing rules & preview, Recent errors, About)**.
+   - **Projects:** absorb **Calendar** as a `Timeline` tab when ready, keeping the sidebar focused.
+2. **Progressive disclosure on forms:** Keep the pattern already proven on Overview and Projects `Advanced options` — collapse creation forms behind `+ New ...` buttons/drawers (`#modalRoot`), keep 3–5 everyday fields visible, and tuck rare technical knobs under `Advanced`.
+3. **Calm, truthful status hierarchy:** Never show green `Ready` unless a live check confirmed reachability. Use single-line labels in `.form-grid`, truncate mobile topbar pills cleanly with ellipsis, and give the mobile Chat composer a full-width textarea.
+4. **Extensibility without hardcoding:** Built-in providers still rely on `.env` for URLs/default models, while custom providers/models/MCP servers/playbooks are already extensible via UI/API/env. Keep new capabilities (like `supportsImageInput`) declared-only and additive rather than hardcoded by model name.
 
 ---
 
-## 7. Scope Classification: Default vs Optional vs Future
+## 7. Scope Classification: Default vs Advanced vs Later Phase
 
-| Tier | Capabilities | Rationale |
+| Tier | Belongs Here | Rationale |
 | --- | --- | --- |
-| **Default (Core everyday experience)** | Overview ("What's ready" + active work/approvals), Chat (with unified model picker, data-destination badge, collapsible diagnostics), Coding Agent (OpenCode sessions, approvals, diffs, deterministic checks, manual model review), Projects & Tasks (with real Retry & workspace picker), Memory (notes + project scoping), Models (Providers, Discovery, Model toggle/check), Agents (simplified profile editor), Usage & Spending Limits, Backup/Export/Restore, Inbox alerts. | Covers 100% of verified, working daily workflows without overwhelming new users. |
-| **Optional (Progressive disclosure / Advanced toggle)** | Custom providers & self-hosted GPU runtimes, Manual model pricing/capability overrides, Agent advanced controls (tool permission matrix, context/spend budgets, concurrency, delegation trees), Verification policy configuration, Routing rules & route preview, Devices & Remote Workers (`npm run worker`), System Relationship Map, Task Timeline (Calendar). | Real, tested capabilities that power users need occasionally — should be 1 click away, never cluttering first-visit or mobile forms. |
-| **Future (Honest "Planned" — do not present as operational)** | MCP / Plugin / local-executable runtime tool execution loop, Automatic verification triggers (`on_code_change` / `always`) and `POST /api/verify`, External calendar integrations, Ranked/semantic memory retrieval + context selection audit UI, Automatic routing-rule dispatch for project tasks, Interrupted-task recovery workflow UI, Real Tailscale/VPS/GPU remote deployment & Windows 11 live verification. | Explicitly tracked in `ARCHITECTURE.md` §1b and `ROADMAP.md`; keep clearly marked as planned until built and tested. |
+| **Default experience** | Overview (truthful readiness for Chat + live OpenCode + waiting approvals), Chat (unified model picker, destination pill, collapsed diagnostics, mobile-friendly composer + image attach, opt-in Memory & privacy), Coding (OpenCode sessions, approvals, diffs, deterministic checks, manual model review), Projects (unified task contract, Playbook picker, real Retry, verified completion), Memory (search, notes, proposals), Models (Providers, Discovery, toggle/check), Agents (Basics editor), Settings (Usage + Spending Limits + Backup/Restore), Inbox. | Everyday workflows that work end-to-end today and serve nontechnical operators cleanly. |
+| **Advanced configuration** | Custom providers & self-hosted GPU runtimes, Manual model pricing/limits, Agent advanced constraints (tool permission overrides, context/spend caps, concurrency), Built-in tool permission matrix, MCP stdio manual tool calls, Verification policy creation, Routing rules + evidence preview, Devices & Remote Workers, System Relationship Map, Task Timeline (Calendar). | Real, tested capabilities for power users — should be 1 click away without dominating default forms. |
+| **Later phase (honestly planned)** | Agent-dispatched MCP & plugin tool loops, MCP-over-HTTP, Automatic verification triggers & `POST /api/verify`, Automatic UI routing-rule dispatch, Direct Coding Agent integration with ZenAgentic profiles/memory, Dedicated task-tree interrupted-recovery UI, External calendar integrations, Semantic memory ranking, Physical Windows 11 & Tailscale/VPS/GPU validation. | Tracked in `ARCHITECTURE.md` §1b and `ROADMAP.md`; keep clearly labelled planned until built and verified. |
 
 ---
 
 ## 8. Phased Improvement Plan (Ordered by User Value & Dependency)
 
-### Phase 1 — Quick Wins: Fix Verified Defects & Trust Bugs (Low risk, immediate value)
-1. **Fix Settings `<details class="advanced">` state loss** on re-render/Preview route (`public/app.js`).
-2. **Fix Relationship Map navigation & missing nodes:** point `tool` to the real Tools view; include `workers` and `remoteTasks` (or align API/UI cleanly).
-3. **Eliminate all raw JSON in UI:** format Dashboard `Remote workers` counts, Devices `resources`, and Models/Settings empty objects (`{}`) into human-readable text.
-4. **Fix Devices styling & status pills:** add `type="text"`, `.field` wrappers, and semantic status colors.
-5. **Fix copy & shell polish:** deduplicate `"OpenCode service not found."`, fix Dashboard's misleading Agents/Model-source hint, add an inline SVG favicon (eliminating the 404), keep a compact provider/status indicator visible on phones (`≤480px`), and fix `"No usage yet"` wrapping in `.stat-value`.
+### Phase 1 — Immediate Truthfulness & Mobile Polish (Small, high-value, zero backend risk)
+1. **Fix Overview `CODING RUNTIME (OPENCODE)` false `Ready` badge (M1):** probe live OpenCode reachability or label unchecked OpenCode as `"Enabled — not checked"` / `"Offline"` instead of `"Ready"`.
+2. **Fix mobile Chat composer squeeze (M2):** move `Attach image` to a compact icon button or action bar beneath a full-width `textarea` on `≤640px`.
+3. **Fix mobile topbar pill clipping (O1):** wrap pill text in a truncating `<span>` with `text-overflow: ellipsis`.
+4. **Fix desktop form row alignment (O2) & Devices mobile empty state (N1):** single-line labels, inline `Load` input group on Coding, render empty state outside `<table>` on Devices.
 
-### Phase 2 — Wire Missing End-to-End Links (High user value, leverages existing tested backend)
-1. **Wire Projects `Retry` button to `POST /api/tasks/:id/retry`** and separate manual status overrides from actual execution actions (`Run tree`, `Retry tree`, `Cancel`).
-2. **Unify Projects task creation ergonomics:** replace free-text `Workspace directory` with `/api/coding/workspaces` dropdown, replace raw `Allowed project ids` / `Depends on task ids` UUID textboxes with multi-select lists, and expose `localOnly` / `privacyRestricted` checkboxes.
-3. **Upgrade Chat into a real operator surface:** collapse the Connection diagnostics into a 1-line bar (auto-expand on error), unify Provider + Registry Model into one grouped picker with live status + data-destination indicator (`Local` vs `Cloud`), and expose optional `Local-only` / `Route by task type` controls already supported by `/api/chat`.
-4. **Bridge Memory & Agents clarity:** explicitly show in Memory and Chat where memory is applied today; add optional scoped-memory attachment to Chat (backend + UI) and allow Coding Agent to honour ZenAgentic model enable/disable or clearly separate "OpenCode live models" from "Chat/Review registry models".
+### Phase 2 — De-Duplicate Settings & Smooth Everyday Flows (High UX value, UI-only)
+1. **Eliminate Settings registry duplication (M5):** remove duplicated Provider/Model/Runtime/Integration forms from Settings → Advanced; move **Execution & budget limits** beside **Usage & estimated cost**; move **Tools** onto **Integrations**.
+2. **Replace raw ID inputs & native popups (O3, O5):** use workspace/project/task dropdowns in Projects & Agents; collapse heavy creation forms behind `+ New ...` triggers; add a reusable accessible modal helper in `#modalRoot` to replace the 12 `window.confirm`/`prompt` calls and add mobile drawer focus management.
+3. **Clarify non-dispatched features (M4):** label Routing rules as `"Preview & API policy"` (or add opt-in `"Auto-select"` in Chat/Projects) and harden `resolveInside()` in `src/playbooks.ts` with `realpathSync` (N2).
 
-### Phase 3 — Information Architecture Consolidation & Mobile Ergonomics
-1. **Remove duplicated registries from Settings:** keep Providers/Models/Runtimes solely in **Models**, Integrations/Tools solely in **Integrations & Tools**, and move **Execution & budget limits** right beside **Usage & estimated cost** in Settings.
-2. **Progressive disclosure on forms:** convert permanently expanded creation forms (Agents 17 fields, Models 26 fields, Projects 19 fields, Devices 17 fields) into `+ New` drawers/modals using `#modalRoot`, splitting **Basics** from **Advanced**.
-3. **Redesign Overview (Dashboard):** lead with a compact **"System Readiness"** bar (Chat provider, OpenCode coding engine, Active runs / Pending approvals, Budget status) + primary everyday actions, trim redundant empty cards, and move the SVG Relationship Map to a dedicated tab/drawer.
-4. **Fold Calendar into Projects** as a `Timeline` tab (until real external calendar integrations exist).
+### Phase 3 — End-to-End Integration Closing (Depends on Phase 2 clarity)
+1. **Connect MCP stdio into an agent tool loop (M3)** with untrusted-output framing and per-call approval for non-read tools.
+2. **Bridge Coding Agent with ZenAgentic registries (M3):** allow optional Agent Profile selection and respect `models.enabled` (or unify the direct Coding and Projects task launch paths).
+3. **Surface pending coding approvals inline** on active Projects tasks or in a shared Approvals drawer (O4).
 
-### Phase 4 — Roadmap Feature Delivery (Matches `ROADMAP.md` dependencies)
-1. **Memory & Context Engineering (Milestone 5):** relevance ranking, per-request context budgets, and a visible "Context selected" audit panel on tasks and chats.
-2. **Interrupted-Task Recovery UI (Milestone 6):** explicit recovery actions (`Resume`, `Retry tree`, `Mark failed`, `Return to pending`) with linked Coding Session status.
-3. **Verification Execution & Plugin/MCP Runtime (Milestones 4–5):** wire `agent.verificationPolicyId` and `POST /api/verify` (with untrusted-evidence boundaries), then add MCP/plugin execution loops and clearly upgrade their UI badges from *Config only* to *Active*.
-4. **Windows 11 & Distributed Validation (Milestones 7–8):** run CI after approved push, verify Windows 11 locally, and validate a real private-network worker deployment.
+### Phase 4 — Validation Blocked on External Environments (Cannot be done in this Linux sandbox)
+1. **Live OpenCode UI visual verification:** render active sessions, approval cards, diffs, deterministic checks, and model-review reports in a real browser with an active OpenCode daemon.
+2. **Live provider inference verification:** verify real local inference (Ollama/llama.cpp) and vision/image input with an actual multimodal model, plus real local benchmark numbers.
+3. **Windows 11 & CI validation:** observe GitHub Actions Ubuntu+Windows × Node 22/24/26 CI after push, and execute the `docs/WINDOWS.md` physical Windows 11 smoke checklist (including `.cmd`/`.bat` MCP stdio launchers).
+4. **Private remote worker deployment:** test `npm run worker` over a real Tailscale/LAN host including disconnect → `uncertain` → explicit requeue.
 
 ---
 
-## 9. What Could Not Be Inspected or Verified
+## 9. Pages, States, Integrations & Workflows Not Inspected or Verified (`UNTESTED`)
 
-1. **Live OpenCode Coding Agent UI states (`UNTESTED`):** No OpenCode service is installed or running in this audit VM. Live session transcripts, tool-execution cards, high-risk approval modals, file diffs, deterministic check output cards, and model-review result cards were inspected in `public/app.js`, `public/styles.css`, and automated tests (`test/coding.test.ts`, `test/review.test.ts`), not rendered live in a browser.
-2. **Live Chat & Model Review inference (`UNTESTED`):** No local inference server (`127.0.0.1:8080` or `11434`) and no cloud API keys were present (and paid calls were intentionally avoided). Live assistant replies, token/latency updates, and `inference-ready` transitions were verified via automated fixture tests (`test/server.test.ts`, `test/model-selection.test.ts`), not live upstreams.
-3. **Populated multi-agent task trees, active remote workers, and non-empty Inbox/Calendar/Devices tables (`UNTESTED` visually):** The disposable audit DB was intentionally clean/empty; populated row layouts for remote workers, remote task event expansions, and multi-day calendar timelines were verified from template code and backend tests (`test/distributed.test.ts`, `test/multi-agent.test.ts`), not visually rendered with populated rows.
-4. **Windows 11 runtime, Android/Termux touch ergonomics, and real screen-reader traversal (`UNTESTED`):** All checks ran on Linux Ubuntu 24.04 (`Node v22.23.5`) with headless Chromium at `1440×900` and `390×844`. Physical Windows 11 execution, real touch targets on Android, and assistive-technology screen-reader announcements remain unverified.
-5. **Earlier chat screenshots (`UNAVAILABLE`):** Per audit instructions, screenshots from earlier chats were not accessible; all visual claims in this report come exclusively from current repository files and live browser inspection of commit `48d126a`.
-
----
-
-## 10. Reconciliation Against Current Master (added 2026-12-29)
-
-Reconciliation base: local `master` fast-forwarded to `origin/master` `4e07d8c` (this audit), on top of `7231aeb`, `22b7296` (explicit scoped memory), `331f784` (session recovery), `f15ae2d` (workspace permissions), `847d46a` (truthful integration switches) — all **after** the audited `48d126a`. Each finding below was rechecked against current source/tests; the audit above is otherwise unedited historical evidence.
-
-| Finding | Status | Current evidence | User impact |
-| --- | --- | --- | --- |
-| Memory wiring (Journey 6 / §5) | **Partly fixed** | Chat now has an explicit, opt-in Memory context panel; `POST /api/chat` validates `memoryIds`/`memoryProjectId` scoping server-side and returns `memoryUsed` (`22b7296`, `test/memory-workflow.test.ts`). Task-tree selection now lists note titles. Direct Coding Agent sessions still inject no memory; no relevance ranking or pre-run preview. | Chat users can now deliberately attach notes; Coding Agent users still get no effect and Memory page/task history only partly explains where notes apply. |
-| Session recovery (Journey 4) | **Partly fixed** | Coding-session recovery is fixed (`331f784`): stale `running` reconciles to `unknown`/`interrupted`/`completed`, missing sessions inspect honestly, completed sessions resume after restart (`test/recovery.test.ts`). Task-tree recovery UI actions remain planned. | Coding sessions survive restarts truthfully; interrupted **project tasks** still have no dedicated recovery UI (see Retry). |
-| Workspace permissions (§2/Journey 4) | **Fixed** | `f15ae2d`: outside-path/`..`/external-directory/symlink escapes are `blocked`, approval returns 403 without reaching OpenCode, symlink-escaping workspaces rejected (`test/coding.test.ts`, `test/security.test.ts`). Shell is still not an OS sandbox (documented caveat). | Approvals can no longer be misled into reading/editing outside the workspace. |
-| Integration toggles (Journey 5) | **Fixed** (execution truthfulness) | `847d46a`: disabled OpenCode short-circuits status/workspaces/options/sessions with zero OpenCode calls; every card shows `executionStatus` chips; non-OpenCode kinds are explicitly execution-unavailable (`test/integrations.test.ts`). The dual Tools-vs-Integrations registries remain (Phase 3). | Toggles no longer imply execution that does not exist. |
-| Model selection (Journey 2/3, §5) | **Fixed** at `48d126a`, still holds | Exact registry model is preflighted/sent in Chat, agent execution and reviewer resolution share one resolver (`test/model-selection.test.ts`). Coding Agent still uses OpenCode's live list only, ignoring ZenAgentic `models.enabled` — a documented separation, not a silent substitution. Live Chat inference unverified (no reachable provider). | Selected model is the model actually used for Chat/agents/reviewer. |
-| **A1** Settings `<details>` collapses on re-render | **Fixed (this pass)** | Open state persisted in `state.settingsAdvancedOpen` with a `toggle` listener; routing Preview now updates only `#routingPreviewWrap` in place instead of `renderSettings()`. Regression: `test/ux-audit-phase1.test.ts`. | Preview/toggles no longer make the section (and its result) vanish. |
-| **A2** Relationship map mis-navigation & dropped nodes | **Fixed (this pass)** | `tool`/`verification_policy` now open Settings with Advanced expanded; `worker`/`remote_task` categories added (view: Devices); server now returns `nodes.verificationPolicies` and only links existing policies (`src/server.ts` `buildRelationships`). | Map no longer dead-ends on Tools and no longer silently omits workers/remote tasks/policies. |
-| **A3** Raw JSON in primary UI | **Fixed (this pass, primary surfaces)** | Dashboard remote-task counts summarised in words; Devices resources/evidence/usage, model declared/verified, tool config and route requirements use readable summaries and omit empties. Truncated JSON remains only in the Devices result cell and coding outcome error (detail/debug contexts). | Dashboard/Devices/Models/Settings no longer read as a debug console. |
-| **A4** Devices inputs/pills unstyled | **Fixed (this pass)** | `dwName`/`dwNetworkAddress`/`rtIdem` gained `type="text"` and `.field` wrappers with `label for=`; `.pill.ok/.bad/.warn` colours defined. | Devices form matches the dark theme; worker/task states are colour-differentiated. |
-| **A5** Retry not wired; routing/privacy absent from Chat/Projects UI | **Still valid** (Phase 2, not fixed here) | Projects `Retry` still only PATCHes status to `ACTIVE` (`TRANSITION_ACTIONS`); backend `POST /api/tasks/:id/retry` exists and is tested but uncalled by the UI. Chat sends no `routeTaskType`/`localOnly`/`privacyRestricted`; task forms have no privacy checkboxes. | Users still cannot actually retry from the button or enable privacy/routing from everyday UI. |
-| **A6** False Dashboard hint; duplicated OpenCode sentence; favicon 404 | **Fixed (this pass)** | Hint corrected (see contradictory statuses below); Coding banner strips the duplicated server prefix; inline SVG favicon added to `index.html`. | Status explanations are trustworthy; no console 404. |
-| **A7** Form-grid alignment/clipping; stat wrapping | **Partly fixed (this pass)** | `.form-grid` now `minmax(240px,1fr)` + `align-items:start`; `.two-col` aligns start; zero-usage Cost shows `—` with “No usage yet” as the hint and long values use a compact size; chat selects get `min-width:0`. Helper-text density and the Coding workspace row were not restructured. **Not visually verified** (no browser here). | Forms align at the top and selected values have more room; dense labels remain. |
-| Contradictory agent/model statuses (§5 vocabulary) | **Partly fixed (this pass)** | Dashboard agents no longer say “available (idle)”: configured-but-idle/OpenCode-disabled/execution-unavailable are distinct labels driven by the OpenCode integration record, and the hint points to Integrations/Coding Agent. Model-readiness card still compresses provider state into one chip with verified-chat as small text. | Dashboard no longer claims agents/OpenCode are available when they are merely configured. |
-| **B1** IA sprawl / duplicated registries | **Still valid** (Phase 3) | 12 flat views and duplicated provider/model/tool/integration/review surfaces unchanged; no redesign attempted per instructions. | Cognitive load unchanged. |
-| **B2** Vertical sprawl / permanently expanded forms | **Still valid** (Phase 3) | No drawers/modals introduced; only alignment fixed (A7). | Mobile scrolling burden unchanged. |
-| **B3** Chat diagnostics bury conversation | **Still valid** | Connection card + toolbars still precede messages; the new explicit Memory panel adds height when used. No collapse restructure attempted. | Chat still opens as diagnostics first. |
-| **B4** Jargon/internal IDs in labels | **Still valid** | Technical terms (`ECONNREFUSED` class messages, raw ids in detail views) remain; only the specific false/duplicated copy in A6 was corrected. | Nontechnical users still meet internal vocabulary. |
-| **B5** Mobile status/accessibility | **Partly fixed (this pass)** | Provider pill is now visible (compact) at `≤480px` instead of `display:none`. `window.confirm`/`prompt` still used (10 sites); no focus trap added. | Phone users keep at-a-glance provider status. |
-
-**Phase-1 fixes applied in this reconciliation pass:** A1, A2, A3 (primary surfaces), A4, A6, A7/B5-partial (CSS only), plus the Dashboard agent-status contradiction. **Deliberately not attempted** (audit Phase 2/3, unchanged): Retry/routing/privacy wiring (A5), Chat unification, IA consolidation, form drawers. **Verification:** `npm run typecheck`, `npm run build`, `node --check public/app.js`, `npm test` **99/99 pass** (92 pre-existing + 7 new in `test/ux-audit-phase1.test.ts`, incl. a live-API relationships assertion; one pre-existing brittle `<details>` regex updated), and an HTTP smoke of a disposable instance (health, favicon link, served `app.js`, `/api/relationships` node keys). **Could not be visually verified:** rendered layout, clipping and contrast at desktop/mobile viewports, the persisted-`<details>` interaction, and graph rendering — no browser/screenshots are available in this environment; all UI evidence is source-level plus HTTP serving. The already-running main server was left untouched: static UI fixes are served from disk immediately, while the new `verificationPolicies` API nodes appear after its next restart (the UI tolerates their absence).
-
----
-
-## 11. Mission Control Shell and Overview Pass (added 2026-12-29)
-
-Scope: shared navigation and Overview only (no other pages, no backend/schema changes). Reconciliation claims in §10 were re-verified before relying on them (99/99 tests passing at `b2f664b`, Phase-1 markers present in source).
-
-- **Navigation (addresses B1 partially):** sidebar destinations are grouped as **Workspace** (Overview, Chat, Coding, Projects, Memory) and **System** (Models, Agents, Integrations, Devices, Calendar, Inbox, Settings). Every destination and view key is kept exactly once; labels only changed (`dashboard`→“Overview”, `coding`→“Coding” with aria-label “Coding Agent”). Duplicated configuration surfaces (Settings → Advanced) remain — that part of B1 is still Phase 3.
-- **Deep links/history:** views are now hash-routed (`#chat`, …) with `pushState` on navigate, initial-load honoring, and a guarded `popstate`/`hashchange` handler for Back/Forward.
-- **Overview:** first screen answers Chat readiness (which provider/model receives messages, registry-model-aware), OpenCode runtime availability (kept separate), running/waiting/unknown work, and contextual next actions — all computed from `/api/dashboard` + provider-status state, with disconnected/unconfigured/unavailable states showing the recorded reason and a next step. Usage/cost tiles render only when recorded requests exist. All prior Dashboard diagnostics remain reachable under a collapsed “Details, diagnostics and history” section (open state persists).
-- **Verification:** typecheck/build/`node --check` pass; `npm test` **104/104** (5 new checks in `test/overview-shell.test.ts`); disposable-instance HTTP smoke and read-only main-server API checks confirm the readiness inputs are real. **Not visually verified:** no browser or screenshot tooling exists in this environment, so 390×844/1440×900 rendering, overflow, and Back-button behaviour were not exercised in a real browser — see `CONTINUATION.md` for the exact evidence boundary.
-
----
-
-## 12. Chat Workspace Pass (added 2026-12-29)
-
-Scope: Chat page only (`renderChat`, its connection/status updates, Chat CSS, and the `/api/chat` payload the UI sends). No backend, schema, provider, memory-scoping, or model-selection behaviour changed.
-
-- **B3 addressed:** the connection diagnostics card collapsed into a “Connection details” `<details>`; the page now leads with a compact status bar (provider · model, status badge, destination pill, Test buttons), then the pickers, conversation toolbar, messages, Message options, and composer. Diagnostics remain one click away with open state persisted.
-- **Destination/next-step:** the pill derives from the effective provider's `locationClass` (“Stays local” / “Private remote provider” / “Cloud provider”); unavailable selections show a plain-language next step in the bar (start the local server, add the named env key, recheck) rather than only a badge.
-- **Controls exposed (backend-honoured only):** explicit memory selection moved into Message options (unchanged scoping), and **Local only** / **Privacy restricted** toggles now send the top-level `localOnly`/`privacyRestricted` flags the backend enforces before inference. `routeTaskType` remains unexposed in Chat because the backend ignores it when a registry model is pinned (A5's routing-dispatch item therefore stays open by design, not by omission).
-- **Verification:** typecheck/build/`node --check` pass; `npm test` **107/107** (3 new `test/chat-workspace.test.ts` checks incl. a fixture-API proof that the flags block cloud with zero inference calls); disposable-instance smoke and live curl confirmed location classes and the blocked error text. **Not visually verified:** no browser/screenshots in this environment — 390×844 and 1440×900 Chat rendering was not inspected in a real browser.
-
----
-
-## 13. Agentic Principles Mapping (added 2026-12-29)
-
-Each principle was traced to enforcement in current code before changes. Status is honest: **Enforced** = code gate + tests; **Partial** = real mechanism with a stated caveat; fixes made this pass are marked.
-
-| Principle | Status | Evidence / caveat |
-| --- | --- | --- |
-| Goal, constraints, success condition, budget, stopping rule per task | **Enforced (with configured budgets)** | Title (goal) required; description/purpose/instructions shape the delegated prompt and its structured-result requirement; completion lands in `REVIEW`, never self-completes; budget caps enforced when set at task/agent/global level (narrow-only inheritance, unknown-cost blocked when a limit is active); `defaultTimeoutMs` always interrupts overruns. A budget is **not mandatory** to create a task — residual. |
-| Least-privilege workspace/memory/provider/actions | **Enforced** | Agent-chain tool policy can only narrow (unknown tools denied); memory selection intersects access level + project sets and excludes private notes for remote targets; workspace containment blocks outside/symlink escapes; privacy/local-only gates block non-local providers. Residual: `memoryAccess: all` is a standing user grant that may include matched-project private notes (titles recorded in task history) — no per-run approval prompt. |
-| Route only to capable, currently-ready models | **Enforced for declared capabilities + live readiness** | `src/routing.ts` hard-excludes disabled models, unchecked/disconnected/unauthenticated providers, unlisted models, unknown-context (when required), and tools/structured unless declared `true`. Caveat: tools/structured are **declared**, not inference-verified (no verification probe exists in the chat facade); chat readiness is re-checked live at selection. Ranking uses measured latency/cost observations only. |
-| Modality distinction (observed vs inferred) | **Not applicable — no multimodal surface** | No image/audio inputs or modality fields exist anywhere; no vision capability is claimed. Deterministic checks vs model review are kept separate and labelled in Coding Agent review. |
-| Human approval before high-impact/costly actions | **Enforced** | Coding edit/shell approvals are once-only (never “always”), outside-workspace requests blocked outright; budget reservations block overspend with 402 before inference; remote private data needs explicit authorisation + worker capability; routing escalation is returned as `requiresApproval` and never auto-applied; deletions confirm in UI. |
-| Show agent actions, model/tools, data/memory received, outcomes | **Enforced** | Task history records model source, memory titles, tool-policy and events; coding transcripts show tool calls/results and the exact model; Chat replies carry provider · model meta. **Fix this pass:** a retried Chat reply now says so in its meta. |
-| Explicit states; never present uncertain as complete | **Enforced** | Coding sessions: starting/running/waiting_approval/completed/failed/interrupted/unknown (“Unknown — needs attention”); remote tasks: queued/leased/running/completed/failed/cancelled/timed_out/uncertain (never silently rerun); tasks: PENDING/ACTIVE/REVIEW/COMPLETED/FAILED + explicit cancelled flag. **Fix this pass:** Dashboard now chips cancelled tasks “cancelled”, not “FAILED”. |
-| Memory user-controlled, project-scoped, correctable; provenance; untrusted content | **Enforced** | Memory CRUD/search in UI; visibility scoping enforced server-side in Chat and tasks; source recorded per note and shown in prompts/history; delegated prompts, Chat memory, and review evidence are all framed as untrusted data that cannot override instructions/permissions. |
-| Bounded retries/concurrency; cancellation; recovery; no silent costly repeats | **Enforced after fix** | Concurrency caps (global + per-agent + worker), timeouts interrupt, cancellation propagates (task→session→worker), sessions/tasks recover honestly after restart. The single bounded Chat retry (429/5xx/network, recorded in usage with `retries`) is now **visible** in the reply meta; model review retries zero times. |
-| Routing/recommendations from measured outcomes, no fabricated learning | **Enforced** | Routing scores use recorded latency/throughput/cost observations; no copy claims a model agreed, learned, or was trained by feedback (searched). |
-| No capability/autonomy/completion claims beyond reality | **Enforced** | Execution-unavailable chips for non-OpenCode kinds, stored-only verification policies labelled, “configured ≠ reachable” wording, and the Phase-1/Overview truths from §10–§12 remain in force. |
-
-**Fixes applied this pass (UI-only, no backend/schema change):** Chat retry visibility in reply meta; Dashboard cancelled-state labelling. **Verification:** typecheck/build/`node --check` pass; `npm test` **111/111** (4 new guards in `test/principles.test.ts`; all pre-existing routing/retry/orchestration/coding/recovery/distributed suites still pass). Changed rendering is source-verified only — no browser exists in this environment.
-
----
-
-## 14. Closed-Loop Task Workflow Pass (added 2026-12-29)
-
-Scope: Projects task lifecycle end-to-end (creation contract → execution → approvals → checks → verified completion → retry/cancel → restart), reusing existing stores and OpenCode execution. A5's Retry item is addressed here; Projects privacy checkboxes added (Chat side was §12).
-
-- **Creation contract:** tasks capture `successCondition` + `successChecks` (fixed test/typecheck/lint allowlist only; arbitrary commands rejected), inherited by child tasks when unstated, alongside existing project/workspace/agent/budget/context and now-visible local-only/privacy flags. Schema v6 (migration-safe columns, export/import updated).
-- **Verified completion gate:** execution success for a task with stated checks parks in REVIEW (unverified) instead of auto-completing; PATCH →COMPLETED is blocked (400, audit-logged `completion_blocked` event) until every stated check has a recorded pass on the linked coding session. List/detail responses expose `verification` + `execution` summaries derived from recorded session state — never from claims. If checks could not run, the outcome displays as **unverified**, per requirement.
-- **State + next action:** task cards show plain-language state (Pending/Running/Waiting for approval/Unknown — needs attention/Review — unverified|checks failed|checks passed/Failed/Cancelled/Completed — verified) with an explicit **Next:** line, plus success condition, verification line, actual model, budget/privacy, and session tokens/cost/checks in History. Approve & complete is disabled while unverified.
-- **Retry fixed:** Projects “Retry (reset + run)” calls the real `POST /retry` then `POST /execute` as one confirmed user action, kept separate from manual status editing; nothing eligible → honest error, restart failure leaves the task PENDING with the error surfaced. Cancellation (endpoint interrupts linked session, rejects pending permissions, marks descendants cancelled) and restart recovery (stale ACTIVE → FAILED, coding sessions → unknown/interrupted/completed) were re-verified live below.
-- **Evidence:** fixture suite `test/closed-loop.test.ts` (gate block/pass with audit event, cancel→retry reset, restart persistence on a real DB file) — full suite **116/116**. Live (throwaway instance + disposable projects + real OpenCode free model, labelled separately from fixtures): happy path create→run→approve edits→checks pass→verified complete→restart-persisted; failed-check→blocked-400→correct requirement→retry reset=1→rerun→checks pass→verified complete; denied edit→cancel→session interrupted, file unchanged. **Caveat found live:** under blanket approvals the agent once edited `test.js` itself, after which recorded checks passed on the weakened test — the gate verifies recorded results, not test integrity; the diff is visible in Coding Agent review changedFiles for the human approver. UI rendering itself was not browser-verified (no browser in this environment).
+1. **Live OpenCode Coding Agent & Task-Tree UI states (`UNTESTED`):** No OpenCode daemon exists in this VM. Active transcripts, tool-call cards, high-risk/blocked approval cards, file diffs, deterministic check output, model-review reports, and live task-tree execution were verified only via source code and automated fixture tests (`test/coding.test.ts`, `test/review.test.ts`, `test/closed-loop.test.ts`).
+2. **Live Chat, Image Input & Model Review inference (`UNTESTED`):** No local inference server (`127.0.0.1:8080`/`11434`) or cloud API keys were present (and paid calls were intentionally avoided). Real upstream replies, vision inference, token/cost recording, and `inference-ready` transitions remain fixture-verified only.
+3. **Live Playbook library & Playbook proposal UI (`UNTESTED` visually):** `PLAYBOOK_DIR` was unset on the disposable server, so the matched/ambiguous playbook suggestion banners and task-detail proposal diff (`Approve` / `Reject` / `Revise`) UI were verified via `src/playbooks.ts`, `public/app.js`, and `test/playbooks.test.ts` / `test/playbook-proposals.test.ts`, not visually rendered.
+4. **Populated MCP stdio server, Memory proposals, Remote Workers & Calendar timelines (`UNTESTED` visually):** The disposable audit DB was clean/empty; populated MCP tool-call controls, memory proposal approve/reject cards, stale/conflict badges, active worker/remote-task rows, and multi-day Calendar views were verified in code and fixture tests (`test/mcp-integration.test.ts`, `test/memory-trust.test.ts`, `test/distributed.test.ts`), not visually rendered with live rows.
+5. **Windows 11 execution, real touch devices & screen readers (`UNTESTED`):** All tests and browser checks ran on Ubuntu 24.04 Linux (`Node v22.23.5`) with headless Chromium. Physical Windows 11 execution, Android/Termux touch ergonomics, and real screen-reader traversal remain unverified.
+6. **Local workspace vs `origin/master` sync:** Local workspace `/home/antigravity/dialectik144/ZenAgentic` remains at `4e07d8c` (untouched per audit rules); `origin/master` (`6ecfb1e`) was inspected via a temporary read-only clone.
