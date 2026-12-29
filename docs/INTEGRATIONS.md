@@ -178,7 +178,8 @@ How each kind is tested (never executes untrusted commands):
 - **`local-executable` / stdio-style `mcp` with `command`:** locates the executable on PATH or by path (`src/platform.ts#findExecutable`) without running it.
 - **`remote-api` / `plugin` / `custom` with `config.providerId`:** runs the provider connection check (`GET /models` or `/v1/models`; no inference, no token spend).
 - **`mcp` / `service` / `remote-api` / `plugin` / `custom` with `endpoint`:** 3-second HTTP GET (optional Bearer from `authEnv` resolved at runtime) mapped to connected/authenticated/available/failed.
-- Disabled integrations return `state: "disabled"` and make no network/command check.
+- Disabled integrations return `state: "disabled"` and make no network/command check. Integration views expose `executionSupported`, `executionAvailable`, `executionStatus` (`available`/`disabled`/`unavailable`) and `executionMessage`; non-OpenCode kinds report execution unavailable (no tool/runtime adapter) and their enable switch only gates discovery/Test checks.
+- Disabling `opencode` persists across restart and blocks status/workspaces/options/model discovery/new coding sessions/task execution with zero OpenCode requests; re-enabling resets stale `disabled` last state to `unchecked`.
 
 Actual runtime execution through non-OpenCode integration kinds (MCP/plugin/local executable) is **not implemented yet**; those entries are discovery/configuration records until adapters are built.
 

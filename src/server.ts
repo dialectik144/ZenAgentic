@@ -746,15 +746,78 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
   const budgetTracker = new BudgetTracker();
 
-  async function requireAppOpenCodeClient(): Promise<OpenCodeClient> {
+  function openCodeIntegrationDisabled(): boolean {
     const integration = store.getIntegration("opencode");
-    if (integration && !integration.enabled) {
-      throw new ProviderError(
-        "OpenCode integration is disabled in the integration registry.",
-        400,
-      );
+    return Boolean(integration && !integration.enabled);
+  }
+
+  const OPENCODE_DISABLED_MESSAGE =
+    "OpenCode integration is disabled in the integration registry.";
+
+  async function requireAppOpenCodeClient(): Promise<OpenCodeClient> {
+    if (openCodeIntegrationDisabled()) {
+      throw new ProviderError(OPENCODE_DISABLED_MESSAGE, 400);
     }
     return requireOpenCodeClient();
+  }
+
+  function integrationExecutionState(record: ReturnType<ConversationStore["listIntegrations"]>[number]) {
+    const supported = record.kind === "opencode";
+    if (!supported) {
+      return {
+        executionSupported: false,
+        executionAvailable: false,
+        executionStatus: "unavailable" as const,
+        executionMessage:
+          "Execution unavailable: no tool/runtime adapter is implemented for this kind; enable/disable only gates discovery/test checks.",
+      };
+    }
+    if (!record.enabled) {
+      return {
+        executionSupported: true,
+        executionAvailable: false,
+        executionStatus: "disabled" as const,
+        executionMessage: "Execution disabled: OpenCode coding and tool requests are blocked.",
+      };
+    }
+    if (!record.installed) {
+      return {
+        executionSupported: true,
+        executionAvailable: false,
+        executionStatus: "unavailable" as const,
+        executionMessage: "Execution unavailable: integration is marked as not installed.",
+      };
+    }
+    if (!record.configured) {
+      return {
+        executionSupported: true,
+        executionAvailable: false,
+        executionStatus: "unavailable" as const,
+        executionMessage: "Execution unavailable: integration is marked as not configured.",
+      };
+    }
+    const failedStates = ["failed", "not-installed", "not-configured", "unauthenticated", "disabled"];
+    if (failedStates.includes(record.lastState)) {
+      return {
+        executionSupported: true,
+        executionAvailable: false,
+        executionStatus: "unavailable" as const,
+        executionMessage: `Execution unavailable: last check state is "${record.lastState}".`,
+      };
+    }
+    return {
+      executionSupported: true,
+      executionAvailable: true,
+      executionStatus: "available" as const,
+      executionMessage:
+        record.lastState === "available"
+          ? "OpenCode runtime and tools are available (last check passed)."
+          : "OpenCode runtime is enabled; run Test to refresh readiness.",
+    };
+  }
+
+  function publicIntegrationView(record: ReturnType<ConversationStore["listIntegrations"]>[number]) {
+    return { ...record, ...integrationExecutionState(record) };
   }
 
   function resolveProviders() {
@@ -1530,6 +1593,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   }
 
   async function reconcileCodingSessions(): Promise<void> {
+    if (openCodeIntegrationDisabled()) return;
     const nonTerminal = store
       .listCodingSessions()
       .filter((s) => ["starting", "running", "waiting_approval"].includes(s.status));
@@ -3187,7 +3251,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         verificationPolicies: store.listVerificationPolicies(),
         routingRules: store.listRoutingRules(),
         orchestration: store.getOrchestrationSettings(),
-        integrations: store.listIntegrations(),
+        integrations: store.listIntegrations().map(publicIntegrationView),
         workers: store.listWorkers().map(enrichWorker),
         remoteTaskCounts: store.remoteTaskCounts(),
       });
@@ -4045,7 +4109,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     // --- Unified integration registry -----------------------------------
     if (path === "/api/integrations" && method === "GET") {
-      sendJson(res, 200, { integrations: store.listIntegrations() });
+      sendJson(res, 200, {
+        integrations: store.listIntegrations().map(publicIntegrationView),
+      });
       return;
     }
 
@@ -4090,7 +4156,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           configured,
           enabled,
         });
-        sendJson(res, 201, created);
+        sendJson(res, 201, publicIntegrationView(created));
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Integration already exists")) {
           throw new ProviderError(err.message, 409);
@@ -4114,8 +4180,18 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         lastState: status.state,
         lastMessage: status.message,
         lastCheckedAt: status.checkedAt,
+      })!;
+      const view = publicIntegrationView(updated);
+      sendJson(res, 200, {
+        integration: view,
+        status: {
+          ...status,
+          executionSupported: view.executionSupported,
+          executionAvailable: view.executionAvailable,
+          executionStatus: view.executionStatus,
+          executionMessage: view.executionMessage,
+        },
       });
-      sendJson(res, 200, { integration: updated, status });
       return;
     }
 
@@ -4129,7 +4205,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       if (method === "GET") {
-        sendJson(res, 200, existing);
+        sendJson(res, 200, publicIntegrationView(existing));
         return;
       }
       if (method === "PATCH") {
@@ -4162,8 +4238,20 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (body.config !== undefined) changes.config = getObjectField(body, "config");
         if (body.installed !== undefined) changes.installed = getBooleanField(body, "installed");
         if (body.configured !== undefined) changes.configured = getBooleanField(body, "configured");
-        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
-        sendJson(res, 200, store.updateIntegration(id, changes));
+        if (body.enabled !== undefined) {
+          changes.enabled = getBooleanField(body, "enabled");
+          if (changes.enabled === false) {
+            changes.lastState = "disabled";
+            changes.lastMessage =
+              "Integration is disabled. Enable it before testing or executing.";
+          } else if (existing.lastState === "disabled") {
+            changes.lastState = "unchecked";
+            changes.lastMessage = "";
+            changes.lastCheckedAt = null;
+          }
+        }
+        const updated = store.updateIntegration(id, changes);
+        sendJson(res, 200, updated ? publicIntegrationView(updated) : null);
         return;
       }
       if (method === "DELETE") {
@@ -4203,7 +4291,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         projects: store.listProjects().slice(0, 5),
         agents: store.listAgents().map(enrichAgent),
         models: store.listModels().map(enrichModel),
-        integrations: store.listIntegrations(),
+        integrations: store.listIntegrations().map(publicIntegrationView),
         verificationPolicies: store.listVerificationPolicies(),
         codingSessions: codingSessions.slice(0, 15),
         activeCodingSessions: codingSessions.filter((s) =>
@@ -5911,6 +5999,18 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     // --- Coding Agent (OpenCode integration) ----------------------------
     if (path === "/api/coding/status" && method === "GET") {
       const environment = detectEnvironment();
+      if (openCodeIntegrationDisabled()) {
+        sendJson(res, 200, {
+          available: false,
+          disabled: true,
+          version: null,
+          pid: null,
+          source: null,
+          message: `${OPENCODE_DISABLED_MESSAGE} Enable it in Integrations to use Coding Agent.`,
+          environment,
+        });
+        return;
+      }
       const service = await discoverOpenCodeService();
       if (service) {
         sendJson(res, 200, {
@@ -5936,7 +6036,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     if (path === "/api/coding/workspaces" && method === "GET") {
       const environment = detectEnvironment();
-      const service = await discoverOpenCodeService();
+      const integrationDisabled = openCodeIntegrationDisabled();
+      const service = integrationDisabled ? null : await discoverOpenCodeService();
       const isAllowed = (dir: string): boolean =>
         config.workspaceRoots.length === 0 ||
         config.workspaceRoots.some((root) => {
@@ -5975,6 +6076,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       sendJson(res, 200, {
         opencodeAvailable: Boolean(service),
+        integrationDisabled,
+        ...(integrationDisabled ? { message: OPENCODE_DISABLED_MESSAGE } : {}),
         workspaces,
         defaultDirectory,
         workspaceRoots: config.workspaceRoots,

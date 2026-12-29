@@ -1036,8 +1036,8 @@ function renderDashboard() {
                 .map(
                   (i) => `
               <div class="list-item">
-                <div class="row spread"><span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span><span class="chip ${i.enabled ? (i.lastState === "available" ? "COMPLETED" : i.lastState === "failed" || i.lastState === "unauthenticated" ? "FAILED" : "REVIEW") : "FAILED"}">${i.enabled ? esc(i.lastState || "unchecked") : "disabled"}</span></div>
-                <span class="item-meta"><span>${esc(i.transport)}</span><span>${esc(i.endpoint || i.command || "no endpoint/command")}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : "not tested yet"}</span></span>
+                <div class="row spread"><span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span><span class="row"><span class="chip ${i.enabled ? (i.lastState === "available" ? "COMPLETED" : i.lastState === "failed" || i.lastState === "unauthenticated" ? "FAILED" : "REVIEW") : "FAILED"}">${i.enabled ? esc(i.lastState || "unchecked") : "disabled"}</span>${integrationExecutionChipHtml(i)}</span></div>
+                <span class="item-meta"><span>${esc(i.transport)}</span><span>${esc(i.endpoint || i.command || "no endpoint/command")}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : "not tested yet"}</span>${integrationExecutionLineHtml(i)}</span>
               </div>`,
                 )
                 .join("")}</div>`
@@ -3525,7 +3525,7 @@ function registrySectionHtml(registry) {
 
         <div class="item-card">
           <strong class="item-title">Unified integration registry</strong>
-          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored.</p>
+          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. Only OpenCode has an execution adapter today; other kinds are unavailable for tool execution and their switch only gates discovery/test checks.</p>
           <div class="stack">
             ${
               integrations.length === 0
@@ -3538,6 +3538,7 @@ function registrySectionHtml(registry) {
                   <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
                   <div class="row">
                     <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
+                    ${integrationExecutionChipHtml(i)}
                     <button type="button" class="btn sm ${i.enabled ? "" : "ghost"}" data-toggle-integration="${esc(i.id)}" data-enabled="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
                     <button type="button" class="btn sm" data-test-integration="${esc(i.id)}">Test</button>
                     ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
@@ -3553,6 +3554,7 @@ function registrySectionHtml(registry) {
                   <span>installed: ${i.installed ? "yes" : "no"}</span>
                   <span>configured: ${i.configured ? "yes" : "no"}</span>
                   <span>last state: ${esc(i.lastState || "unchecked")}</span>
+                  ${integrationExecutionLineHtml(i)}
                 </span>
                 ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
               </div>`,
@@ -4387,7 +4389,12 @@ function renderCoding() {
     ? `<div class="notice info section">
         <strong>OpenCode is connected.</strong> Version ${esc(status.version || "unknown")} · found via ${esc(status.source || "service registration")}${env ? ` · ${esc(env.description)}` : ""}. Sessions are created on your existing OpenCode service and are not exposed publicly.
       </div>`
-    : `<div class="notice section">
+    : status.disabled
+      ? `<div class="notice section">
+        <strong>OpenCode integration is disabled.</strong> ${esc(status.message || "Enable it in Integrations to use Coding Agent.")}
+        OpenCode itself is not modified; enable the integration to allow coding/tool requests.
+      </div>`
+      : `<div class="notice section">
         <strong>OpenCode service not found.</strong> ${esc(status.message || "Start OpenCode to enable the Coding Agent.")}
         ZenAgentic does not start or restart OpenCode and never copies its credentials.
       </div>`;
@@ -4397,7 +4404,7 @@ function renderCoding() {
     <div class="card section">
       <div class="card-head">
         <h3 class="card-title">New coding task</h3>
-        <span class="pill"><span class="dot ${status.available ? "ok" : "warn"}"></span>${status.available ? "OpenCode available" : "OpenCode unavailable"}</span>
+        <span class="pill"><span class="dot ${status.available ? "ok" : "warn"}"></span>${status.available ? "OpenCode available" : status.disabled ? "OpenCode disabled" : "OpenCode unavailable"}</span>
       </div>
       <form id="codingNewForm" class="stack">
         <div class="form-grid">
@@ -5291,6 +5298,42 @@ function scheduleCodingPoll() {
 // Dedicated Models and Integrations views
 // ---------------------------------------------------------------------------
 
+function integrationExecutionInfo(i) {
+  const supported =
+    i.executionSupported !== undefined ? i.executionSupported : i.kind === "opencode";
+  const status =
+    i.executionStatus ||
+    (supported ? (i.enabled ? "available" : "disabled") : "unavailable");
+  const available =
+    i.executionAvailable !== undefined ? i.executionAvailable : status === "available";
+  const message =
+    i.executionMessage ||
+    (supported
+      ? i.enabled
+        ? "OpenCode runtime enabled; run Test to refresh readiness."
+        : "Execution disabled: OpenCode coding and tool requests are blocked."
+      : "Execution unavailable: no tool/runtime adapter is implemented for this kind; enable/disable only gates discovery/test checks.");
+  return { supported, status, available, message };
+}
+
+function integrationExecutionChipHtml(i) {
+  const info = integrationExecutionInfo(i);
+  const cls =
+    info.status === "available" ? "COMPLETED" : info.status === "disabled" ? "REVIEW" : "FAILED";
+  const label =
+    info.status === "available"
+      ? "execution available"
+      : info.status === "disabled"
+        ? "execution disabled"
+        : "execution unavailable";
+  return `<span class="chip ${cls}" title="${esc(info.message)}">${label}</span>`;
+}
+
+function integrationExecutionLineHtml(i) {
+  const info = integrationExecutionInfo(i);
+  return `<span>execution: ${esc(info.status)}${info.message ? ` — ${esc(info.message)}` : ""}</span>`;
+}
+
 function integrationRegistryCardHtml(registry) {
   const integrations = (registry && registry.integrations) || [];
   return `
@@ -5299,7 +5342,7 @@ function integrationRegistryCardHtml(registry) {
         <h3 class="card-title">Unified integration registry</h3>
         <span class="pill">${integrations.length} integration(s)</span>
       </div>
-      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored.</p>
+      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. Only OpenCode has an execution adapter today; other kinds are unavailable for tool execution and their switch only gates discovery/test checks.</p>
       <div class="stack">
         ${
           integrations.length === 0
@@ -5312,6 +5355,7 @@ function integrationRegistryCardHtml(registry) {
               <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
               <div class="row">
                 <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
+                ${integrationExecutionChipHtml(i)}
                 <button type="button" class="btn sm ${i.enabled ? "" : "ghost"}" data-toggle-integration="${esc(i.id)}" data-enabled="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
                 <button type="button" class="btn sm" data-test-integration="${esc(i.id)}">Test</button>
                 ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
@@ -5327,6 +5371,7 @@ function integrationRegistryCardHtml(registry) {
               <span>installed: ${i.installed ? "yes" : "no"}</span>
               <span>configured: ${i.configured ? "yes" : "no"}</span>
               <span>last state: ${esc(i.lastState || "unchecked")}</span>
+              ${integrationExecutionLineHtml(i)}
             </span>
             ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
           </div>`,
@@ -5622,7 +5667,7 @@ function renderIntegrationsView() {
   const registry = state.registry || {};
   viewRoot.innerHTML = `
     <div class="notice info section">
-      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. Only OpenCode is executed as an agent runtime today; MCP, plugin and local-executable entries are configuration and discovery only.
+      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. Only OpenCode has a real execution adapter today (its enable switch blocks coding/tool requests when disabled). MCP, plugin, local-executable, service, remote-api and custom entries are <strong>unavailable for tool execution</strong> — they are configuration/discovery only, and their enable switch only gates their Test check.
     </div>
     ${integrationRegistryCardHtml(registry)}
     ${relationshipGraphCardHtml()}
