@@ -23,7 +23,7 @@ const STATUS_LABELS = {
 };
 
 const VIEW_META = {
-  dashboard: { title: "Dashboard", subtitle: "Mission Control overview" },
+  dashboard: { title: "Overview", subtitle: "What's ready, what's running, and what to do next" },
   chat: { title: "Chat", subtitle: "Talk to your configured model provider" },
   coding: { title: "Coding Agent", subtitle: "Run real coding tasks through OpenCode" },
   projects: { title: "Projects", subtitle: "Projects, delegated tasks and execution history" },
@@ -94,6 +94,7 @@ const state = {
   opencodeDiscovered: null,
   routingPreview: null,
   settingsAdvancedOpen: false,
+  overviewDetailsOpen: false,
   relationships: null,
   calendarIntegrations: [],
   devices: { workers: [], remoteTasks: [], counts: {}, newWorkerToken: null, taskDetails: {}, providers: [] },
@@ -652,11 +653,32 @@ function showLoading(label = "Loading…") {
   viewRoot.innerHTML = `<div class="card"><p class="muted">${esc(label)}</p></div>`;
 }
 
-async function navigate(view) {
+function viewFromHash() {
+  const raw = String(window.location.hash || "").replace(/^#\/?/, "").split(/[?/]/)[0];
+  return raw && VIEW_META[raw] ? raw : null;
+}
+
+function pushViewHash(view) {
+  const target = `#${view}`;
+  if (window.location.hash === target) return;
+  try {
+    window.history.pushState(null, "", target);
+  } catch {
+    /* history unavailable (e.g. restricted contexts): navigation still works in-memory */
+  }
+}
+
+function onHashNavigation() {
+  const view = viewFromHash() || "dashboard";
+  if (view !== state.view) void navigate(view, { push: false });
+}
+
+async function navigate(view, options = {}) {
   if (!VIEW_META[view]) view = "dashboard";
   stopCodingPolling();
   stopTaskPolling();
   state.view = view;
+  if (options.push !== false) pushViewHash(view);
   closeSidebar();
   updateNav();
   const token = ++state.renderToken;
@@ -877,18 +899,180 @@ function renderDashboard() {
   const costText = usage.requests === 0 ? "—" : formatCost(usage);
   const costValueClass = costText.length > 10 ? "stat-value compact" : "stat-value";
 
+  // Overview readiness (real recorded state only; Chat and OpenCode are separate).
+  const chatProvider = selectedProvider();
+  const chatRegistryModel = selectedChatRegistryModel();
+  const chatStatus = chatProvider
+    ? state.providerStatuses[providerStatusKey(chatProvider.id, chatRegistryModel?.id)] ||
+      state.providerStatuses[chatProvider.id] ||
+      null
+    : null;
+  const chatReady = Boolean(
+    chatStatus && ["connected", "authenticated", "inference-ready"].includes(chatStatus.status),
+  );
+  const chatModelLabel = chatRegistryModel
+    ? chatRegistryModel.modelId
+    : chatProvider
+      ? chatProvider.model
+      : null;
+  const codingReady = Boolean(opencodeIntegration && opencodeIntegration.enabled && opencodeIntegration.executionStatus === "available");
+  const codingDisabled = Boolean(opencodeIntegration && opencodeIntegration.enabled === false);
+  const waitingSessions = codingSessions.filter((s) => s.status === "waiting_approval");
+  const runningSessions = codingSessions.filter((s) => s.status === "starting" || s.status === "running");
+  const unknownSessions = codingSessions.filter((s) => s.status === "unknown");
+  const pendingApprovals = Number(dash.pendingApprovals || 0);
+  const primaryAction =
+    waitingSessions.length > 0
+      ? { label: "Review waiting approvals", view: "coding" }
+      : pendingApprovals > 0
+        ? { label: "Review pending approvals", view: "inbox" }
+        : { label: "Open Chat", view: "chat" };
+  const secondaryAction =
+    primaryAction.view === "coding"
+      ? { label: "Open Chat", view: "chat" }
+      : codingReady
+        ? { label: "Start a coding task", view: "coding" }
+        : { label: opencodeIntegration ? "Check coding connection" : "Set up coding", view: "integrations" };
+  const glanceTiles = [];
+  if (activeTasks.length > 0) {
+    glanceTiles.push({ label: "Tasks running", value: formatTokens(activeTasks.length), hint: "In Projects" });
+  }
+  if (waitingSessions.length > 0 || pendingApprovals > 0) {
+    glanceTiles.push({
+      label: "Waiting for you",
+      value: formatTokens(waitingSessions.length + pendingApprovals),
+      hint: `${waitingSessions.length} coding approval(s) · ${pendingApprovals} inbox approval(s)`,
+    });
+  }
+  if (usage.requests > 0) {
+    glanceTiles.push({
+      label: "Recorded requests",
+      value: formatTokens(usage.requests),
+      hint: usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} with unknown cost` : costText === "—" ? "No pricing configured" : `Cost ${costText}`,
+    });
+  }
+  if (c.unreadInbox > 0) {
+    glanceTiles.push({ label: "Unread inbox", value: formatTokens(c.unreadInbox), hint: "Events and alerts" });
+  }
+
   viewRoot.innerHTML = `
     <div class="hero">
       <div>
-        <h2>Mission Control</h2>
-        <p>A real, persistent workspace for your local-first AI agents.</p>
+        <h2>Overview</h2>
+        <p>What's ready, what's running, and what needs you — in plain language.</p>
       </div>
       <div class="row">
-        <button type="button" class="btn sm" data-goto="projects">New task</button>
-        <button type="button" class="btn sm" data-goto="agents">Configure agent</button>
-        <button type="button" class="btn sm" data-goto="models">Manage models</button>
+        <button type="button" class="btn primary" data-goto="${esc(primaryAction.view)}">${esc(primaryAction.label)}</button>
+        <button type="button" class="btn" data-goto="${esc(secondaryAction.view)}">${esc(secondaryAction.label)}</button>
+        <button type="button" class="btn" data-goto="projects">New project task</button>
       </div>
     </div>
+
+    <div class="grid overview-ready-grid section">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Chat</h3>
+          <span class="chip ${chatReady ? "COMPLETED" : chatStatus && chatStatus.status === "checking" ? "REVIEW" : "FAILED"}">${chatReady ? "Ready" : chatStatus ? esc(statusLabel(chatStatus.status)) : "Not checked"}</span>
+        </div>
+        ${
+          !chatProvider
+            ? `<p class="readiness-line"><strong>No chat provider is configured.</strong></p>
+               <p class="readiness-next">Add or connect a provider in Models, then come back here. No message can be sent until one is connected.</p>
+               <button type="button" class="btn sm primary" data-goto="models">Set up a provider</button>`
+            : chatReady
+              ? `<p class="readiness-line">Ready — your messages will go to <strong>${esc(chatProvider.label)}</strong>${chatModelLabel ? ` · ${esc(chatModelLabel)}` : ""}.</p>
+                 <p class="readiness-next">${chatStatus && chatStatus.message ? esc(chatStatus.message) : "Connection checked just now."} You can pick a different registry model inside Chat.</p>
+                 <button type="button" class="btn sm primary" data-goto="chat">Open Chat</button>`
+              : chatStatus && chatStatus.status === "checking"
+                ? `<p class="readiness-line"><strong>Checking ${esc(chatProvider.label)}…</strong></p>
+                   <p class="readiness-next">Wait a moment, or open Chat to see the connection checklist.</p>
+                   <button type="button" class="btn sm primary" data-goto="chat">Open Chat</button>`
+                : `<p class="readiness-line"><strong>${esc(chatProvider.label)} is not reachable right now</strong> (${esc(chatStatus ? statusLabel(chatStatus.status) : "not checked")}).</p>
+                   <p class="readiness-next">${chatStatus && chatStatus.message ? `${esc(chatStatus.message)} ` : ""}${chatStatus && chatStatus.status === "unconfigured" ? "Connect a provider or add its API key, then recheck." : "Start the local model server, or switch to a connected provider in Models."}</p>
+                   <div class="row">
+                     <button type="button" class="btn sm primary" data-goto="chat">Check in Chat</button>
+                     <button type="button" class="btn sm" data-goto="models">Manage models</button>
+                   </div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Coding runtime (OpenCode)</h3>
+          <span class="chip ${codingReady ? "COMPLETED" : codingDisabled ? "FAILED" : "REVIEW"}">${codingReady ? "Ready" : codingDisabled ? "Turned off" : opencodeIntegration ? "Unavailable" : "Not set up"}</span>
+        </div>
+        ${
+          !opencodeIntegration
+            ? `<p class="readiness-line"><strong>No coding runtime is registered yet.</strong></p>
+               <p class="readiness-next">Add OpenCode in Integrations to run coding tasks. Chat providers above are separate and unaffected.</p>
+               <button type="button" class="btn sm primary" data-goto="integrations">Set up in Integrations</button>`
+            : codingDisabled
+              ? `<p class="readiness-line"><strong>OpenCode is turned off.</strong></p>
+                 <p class="readiness-next">Coding tasks are blocked while the integration is disabled. Turn it back on in Integrations.</p>
+                 <button type="button" class="btn sm primary" data-goto="integrations">Open Integrations</button>`
+              : codingReady
+                ? `<p class="readiness-line"><strong>Ready for coding tasks.</strong></p>
+                   <p class="readiness-next">${esc(opencodeIntegration.executionMessage || "OpenCode is enabled.")}</p>
+                   <button type="button" class="btn sm primary" data-goto="coding">Start a coding task</button>`
+                : `<p class="readiness-line"><strong>OpenCode is enabled but not currently available.</strong></p>
+                   <p class="readiness-next">${esc(opencodeIntegration.executionMessage || "Test the connection in Integrations.")}</p>
+                   <button type="button" class="btn sm primary" data-goto="integrations">Check in Integrations</button>`
+        }
+      </div>
+    </div>
+
+    <div class="card section">
+      <div class="card-head">
+        <h3 class="card-title">Running and waiting for you</h3>
+        <button type="button" class="btn sm" data-goto="projects">Open projects</button>
+      </div>
+      ${
+        waitingSessions.length > 0 || pendingApprovals > 0
+          ? `<div class="notice" style="margin-bottom:0.5rem"><strong>Something needs your approval.</strong> ${waitingSessions.length > 0 ? `${waitingSessions.length} coding session(s) waiting for approval. ` : ""}${pendingApprovals > 0 ? `${pendingApprovals} pending approval notification(s) in your inbox.` : ""}</div>`
+          : ""
+      }
+      ${
+        activeTasks.length === 0 && runningSessions.length === 0 && waitingSessions.length === 0 && unknownSessions.length === 0
+          ? `<div class="empty-state"><strong>Nothing is running right now</strong>${pendingApprovals > 0 ? "" : "Start with Chat, a coding task, or a new project task above."}</div>`
+          : `<div class="list">
+               ${runningSessions
+                 .map(
+                   (s) => `<div class="list-item"><span class="item-title">${esc(s.title)}</span><span class="item-meta"><span class="chip ${codingStatusClass(s.status)}">${esc(s.status)}</span><span>${esc(s.agent)} · ${esc(s.providerId)}/${esc(s.modelId)}</span></span></div>`,
+                 )
+                 .join("")}
+               ${waitingSessions
+                 .map(
+                   (s) => `<div class="list-item"><span class="item-title">${esc(s.title)}</span><span class="item-meta"><span class="chip REVIEW">waiting for approval</span><span>${esc(s.agent)} · ${esc(s.providerId)}/${esc(s.modelId)}</span></span></div>`,
+                 )
+                 .join("")}
+               ${activeTasks
+                 .map(
+                   (task) => `<div class="list-item"><span class="item-title">${esc(task.title)}</span><span class="item-meta"><span class="chip ${esc(task.status)}">${esc(task.status)}</span><span>${esc(task.agentName || "unassigned")}</span></span></div>`,
+                 )
+                 .join("")}
+               ${unknownSessions.length > 0 ? `<div class="list-item"><span class="item-title">${unknownSessions.length} coding session(s) need attention</span><span class="item-meta"><span>Their live state could not be confirmed — open Coding to inspect.</span></span></div>` : ""}
+             </div>`
+      }
+      <div class="row" style="margin-top:0.5rem;flex-wrap:wrap">
+        ${waitingSessions.length > 0 ? `<button type="button" class="btn sm primary" data-goto="coding">Review in Coding</button>` : ""}
+        ${pendingApprovals > 0 ? `<button type="button" class="btn sm ${waitingSessions.length > 0 ? "" : "primary"}" data-goto="inbox">Open inbox</button>` : ""}
+        ${runningSessions.length > 0 ? `<button type="button" class="btn sm" data-goto="coding">Open Coding</button>` : ""}
+        ${failedTasks.length > 0 ? `<span class="small muted">${failedTasks.length} failed task(s) — see Projects to retry or inspect.</span>` : ""}
+      </div>
+    </div>
+
+    ${
+      glanceTiles.length > 0
+        ? `<div class="section grid glance-grid">${glanceTiles
+            .map(
+              (tile) => `<div class="stat"><div class="stat-label">${esc(tile.label)}</div><div class="stat-value">${esc(tile.value)}</div><div class="stat-hint">${esc(tile.hint)}</div></div>`,
+            )
+            .join("")}</div>`
+        : ""
+    }
+
+    <details class="advanced overview-details" ${state.overviewDetailsOpen ? "open" : ""}>
+      <summary>Details, diagnostics and history</summary>
 
     <div class="section card" id="providerCard">
       <h3 class="card-title">Model source</h3>
@@ -1245,10 +1429,17 @@ function renderDashboard() {
           : `<div class="empty-state"><strong>No model usage recorded yet</strong>Token counts are saved when a model replies and reports them.</div>`
       }
     </div>
+    </details>
   `;
 
   bindProviderPanelEvents();
   bindDashboardEvents();
+  const overviewDetails = viewRoot.querySelector("details.overview-details");
+  if (overviewDetails) {
+    overviewDetails.addEventListener("toggle", () => {
+      state.overviewDetailsOpen = overviewDetails.open;
+    });
+  }
   renderRelationshipGraph();
 }
 
@@ -6258,7 +6449,9 @@ function bindGlobalEvents() {
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeSidebar();
   });
+  window.addEventListener("popstate", onHashNavigation);
+  window.addEventListener("hashchange", onHashNavigation);
 }
 
 bindGlobalEvents();
-void navigate("dashboard");
+void navigate(viewFromHash() || "dashboard", { push: false });

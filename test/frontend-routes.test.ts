@@ -100,7 +100,7 @@ test("frontend-routes: mobile layout rules and honest agent/model wording (sourc
   const mediaBlock = css.slice(mediaStart, css.indexOf("@media (max-width: 480px)"));
   assert.match(mediaBlock, /\.form-grid \{\n    grid-template-columns: 1fr;/);
   assert.match(mediaBlock, /\.provider-list \{\n    grid-template-columns: 1fr;/);
-  assert.match(mediaBlock, /\.two-col \{\n    grid-template-columns: 1fr;/);
+  assert.match(mediaBlock, /\.two-col,\n  \.overview-ready-grid \{\n    grid-template-columns: 1fr;/);
   assert.match(mediaBlock, /\.form-actions \.btn\.primary/);
 
   // Agents view must describe the implemented OpenCode task-tree execution,

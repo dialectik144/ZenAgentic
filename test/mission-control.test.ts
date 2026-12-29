@@ -190,7 +190,7 @@ test("UI: unified Mission Control navigation, views, graph and accessibility ass
     assert.match(html, new RegExp(`data-view="${view}"`), `nav must include ${view}`);
   }
   for (const label of [
-    "Dashboard",
+    "Overview",
     "Chat",
     "Projects",
     "Agents",
