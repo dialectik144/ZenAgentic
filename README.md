@@ -27,7 +27,7 @@ A dark, responsive, glass-surface dashboard with a compact sidebar and mobile sl
 4. **Projects** — projects, tasks, explicit parent-child delegation, handoffs, dependencies, depth inheritance, run/cancel/retry, live history and results.
 5. **Agents** — persistent agent profiles: purpose, instructions, provider/model/registered model, runtime, tool permissions, project/memory scope, context/spending budgets, verification policy and concurrency.
 6. **Models** — provider registry (built-in + custom endpoints), model profiles (capabilities, limits, pricing, observations), runtimes, enable/disable, free connection checks and manual test selection.
-7. **Memory** — searchable notes with tags, source metadata, project filter, visibility (`private` / `project` / `global`), edit/delete and context filtering.
+7. **Memory** — searchable notes with tags, source metadata, project filter, visibility (`private` / `project` / `global`), edit/delete and context filtering; Chat has an explicit Memory context picker (nothing included unless checked, project/private scoped) and coding tasks record selected memory titles/visibility.
 8. **Integrations** — unified MCP/OpenCode/local-executable/service/remote-api/plugin/custom registry with independent lifecycle state, test checks and the interactive relationship map.
 9. **Inbox** — real application events: approvals, task completion/failure, model errors, system notices; mark read/read all/delete.
 10. **Calendar** — real persisted task activity timeline grouped by date (external calendar integrations are not configured yet and are labelled as planned).
@@ -71,7 +71,7 @@ A lightweight SVG view (no external graph library) renders real stored relations
 - **Controlled multi-agent task trees**: explicit delegation (`/api/tasks/:id/delegate`), parent/child tasks, handoffs/results, dependencies, depth limit, per-task workspace, and execution via OpenCode (`/api/tasks/:id/execute`). Children inherit or narrow project/workspace, budgets/context, tool permissions, memory access and privacy. Parent/dependency failure and cancellation propagate; active tasks reconcile on restart. One tree runs deterministically (sequential tasks); separate trees respect `maxParallelSessions`. No recursive agent spawning or unrestricted autonomy.
 - **Agent profiles**: name, role, purpose, description, instructions, provider/model/registered model, runtime, tool permissions (`name=allow|ask|deny`), project ids, memory access (`none`/`project`/`all`), context budget, spending limit, verification policy and concurrency.
 - Verification policies are optional and off by default; selecting a remote reviewer model requires explicit `allowRemoteReview: true`. Enabled policies configure the manual Coding Agent reviewer; automatic verification triggers and `POST /api/verify` are still planned, not implemented.
-- Memory scoping: `GET /api/memories/context` returns only memories safe for the target (`private` never goes to remote targets; `project` only within its project).
+- Memory scoping: `GET /api/memories/context` returns only memories safe for the target (`private` never goes to remote targets for automatic task selection; `project` only within its project). Chat includes only explicitly checked notes via `memoryIds`/`memoryProjectId` (project mismatch rejected; selected private notes are an explicit, visibly warned exception).
 - Safe JSON **export and restore** in Settings/API (transactional, merge or confirmed replace, never replaces the active database file).
 
 ### Persistent storage

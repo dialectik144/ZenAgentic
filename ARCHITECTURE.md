@@ -33,7 +33,7 @@ The Mission Control interface must eventually present all of these surfaces from
 | Usage gauges | Requests, errors, tokens, model breakdown, latency, throughput, estimated vs reported cost, unknown-cost count, budget limits | Implemented & tested; displayed in Dashboard/Models/Settings |
 | Local/cloud controls | Switch selected model category/source; local-only and privacy-restricted routing | Implemented on Dashboard and routing engine |
 | Task activity | Persistent projects/tasks, lifecycle states, history, parent/child trees, runtime reconciliation, retry, cancellation | Implemented & tested; recovery UI remains planned |
-| Memory & relationships | Scoped persistent memory, project filter, provenance/source, visibility; interactive relationship map from real data | Scoped memory and real relationship graph implemented; ranked retrieval/context budgets/selection audit remain planned |
+| Memory & relationships | Scoped persistent memory, project filter, provenance/source, visibility; explicit Chat memory picker/API; task-scoped memory selection; interactive relationship map from real data | Explicit Chat memory selection + project/private scoping and task history visibility implemented & tested; ranked retrieval/context budgets/selection audit remain planned |
 | Tools / plugins / MCP | Independent enable state, permissions and configuration per tool | Tool registry + unified integration registry implemented; plugin/MCP runtime execution planned |
 | Inbox | Approvals, task completion/failure, errors, system notifications; mark read | Implemented (real application events) |
 | Verification | Optional independent writer–checker review using evidence/tests | Manual Coding Agent review implemented & tested (deterministic checks + explicit model review from an enabled policy); automatic verification triggers / `POST /api/verify` still planned (milestone 4) |
@@ -302,7 +302,8 @@ Memory is treated as a dedicated subsystem, not a generic text field.
   - `global` — shared context, eligible for any task.
   - `project` — only eligible when the task's project matches the memory's `projectId`.
   - `private` — never eligible for remote targets; only eligible for local targets and only when project matches (or has no project).
-- `GET /api/memories/context?projectId=...&target=local|remote` returns the filtered set and is the intended input for future agent prompts/verification. Private or other-project data is never silently forwarded.
+- `GET /api/memories/context?projectId=...&target=local|remote` returns the filtered set (task selection uses this; private/other-project data is never silently forwarded).
+- **Explicit Chat selection (implemented 2026-12-29):** Chat’s Memory context panel lets the user choose a project scope and check specific notes; `POST /api/chat` accepts `memoryIds`/`memoryProjectId`, rejects unknown/unrelated-project/project notes without a matching project, wraps selected notes as untrusted reference data only in the outgoing request, and returns `memoryUsed`. Nothing is included unless checked. A private note from an unrelated project is rejected; a private note explicitly selected (including for a remote provider with visible warning) is included as explicit consent. Coding tasks use `selectMemoriesForAgent` and record selected titles/visibility in `context_selected` history plus `resultData.memoriesUsed`.
 - UI includes visibility selection, badges, and project/source/tag search. Defaults: `project` when a project is selected, otherwise `private`.
 - Verification policies additionally require explicit `allowRemoteReview: true` before a remote reviewer model can be selected.
 - Export/restore and SQLite backup cover memories for safe recovery.
@@ -312,7 +313,7 @@ Memory is treated as a dedicated subsystem, not a generic text field.
 - **Selective retrieval:** retrieval chooses relevant memories per task (project/visibility/tags/query/keyword or embedding ranking); **never send the entire memory store to every model**.
 - **Context budgets:** explicit per-request token/item budgets, with truncation/ranking decisions recorded and visible (currently no budget parameter on `/api/memories/context`).
 - **Scoped permissions:** access is limited by project, visibility, and future per-agent/per-tool grants; retrieval applies all scopes before content leaves the server.
-- **User inspection and editing:** browser UI to view, search, edit, delete and audit which memories were selected for a request (current UI supports search/list/edit/delete; selection audit is planned).
+- **User inspection and editing:** browser UI to view, search, edit, delete and explicitly select memories for Chat; task history lists selected memory titles/visibility; persistent selection audit log and ranked retrieval remain planned.
 - **Project isolation:** project memories and private memories never cross projects or reach remote targets unless explicitly allowed by rules.
 - **Safe recovery:** restore/backup includes memory; future memory indexing must be rebuildable from stored rows.
 

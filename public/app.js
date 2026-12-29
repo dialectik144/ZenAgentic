@@ -113,6 +113,10 @@ const state = {
     testing: false,
     checkToken: 0,
     registryModelId: "",
+    projects: [],
+    memories: [],
+    memoryProjectId: "",
+    selectedMemoryIds: [],
   },
   coding: {
     status: null,
@@ -653,9 +657,25 @@ async function loadViewData(view) {
     setInboxBadge(dash.counts.unreadInbox);
   } else if (view === "chat") {
     await loadProviders();
-    const [data, modelsData] = await Promise.all([api("/api/conversations"), api("/api/models")]);
+    const [data, modelsData, projectsData, memoriesData] = await Promise.all([
+      api("/api/conversations"),
+      api("/api/models"),
+      api("/api/projects"),
+      api("/api/memories"),
+    ]);
     state.registryModels = modelsData.models || [];
     state.chat.conversations = data.conversations || [];
+    state.chat.projects = projectsData.projects || [];
+    state.chat.memories = memoriesData.memories || [];
+    if (
+      state.chat.memoryProjectId &&
+      !state.chat.projects.some((p) => p.id === state.chat.memoryProjectId)
+    ) {
+      state.chat.memoryProjectId = "";
+    }
+    state.chat.selectedMemoryIds = state.chat.selectedMemoryIds.filter((id) =>
+      state.chat.memories.some((m) => m.id === id),
+    );
     if (!state.chat.initialized) {
       state.chat.initialized = true;
       if (state.chat.conversations.length > 0) {
@@ -1219,6 +1239,8 @@ function startNewChat() {
   state.chat.activeConversationId = null;
   state.chat.history = [];
   state.chat.messages = [];
+  state.chat.selectedMemoryIds = [];
+  refreshChatMemoryPanel();
   const sel = document.getElementById("conversation");
   if (sel) sel.value = "";
   const del = document.getElementById("deleteChat");
@@ -1261,6 +1283,120 @@ function chatRegistryModelOptionsHtml() {
     )
     .join("");
   return `<option value="" ${!state.chat.registryModelId ? "selected" : ""}>Provider default model</option>${opts}`;
+}
+
+function chatTargetIsRemote() {
+  const provider = selectedProvider();
+  if (!provider) return false;
+  const registryModel = selectedChatRegistryModel();
+  const providerId = registryModel ? registryModel.providerId : provider.id;
+  const effective = (state.providers || []).find((p) => p.id === providerId) || provider;
+  return Boolean(
+    (effective.locationClass && effective.locationClass !== "local") ||
+      (!effective.locationClass && effective.category === "cloud"),
+  );
+}
+
+function chatMemoryEligible(memory) {
+  const projectId = state.chat.memoryProjectId || null;
+  if (memory.visibility === "project") {
+    return projectId !== null && memory.projectId === projectId;
+  }
+  if (memory.visibility === "private") {
+    if (memory.projectId !== null && memory.projectId !== projectId) return false;
+    return true;
+  }
+  return true;
+}
+
+function chatMemoryPanelHtml() {
+  const remote = chatTargetIsRemote();
+  const eligible = (state.chat.memories || []).filter(chatMemoryEligible);
+  const selected = new Set(
+    (state.chat.selectedMemoryIds || []).filter((id) => eligible.some((m) => m.id === id)),
+  );
+  const projectOptions = [
+    `<option value="" ${!state.chat.memoryProjectId ? "selected" : ""}>No project</option>`,
+    ...(state.chat.projects || []).map(
+      (p) =>
+        `<option value="${esc(p.id)}" ${p.id === state.chat.memoryProjectId ? "selected" : ""}>${esc(p.name)}</option>`,
+    ),
+  ].join("");
+  return `
+    <div class="card-head">
+      <h3 class="card-title">Memory context (explicit)</h3>
+      <span class="pill">${selected.size} selected</span>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="chatMemoryProject">Memory project scope</label>
+        <select id="chatMemoryProject">${projectOptions}</select>
+      </div>
+    </div>
+    <p class="hint">Nothing is included unless you check it below. Project-scoped notes only appear for their own project. ${remote ? "The selected provider is remote: a private note is sent only when you explicitly check it here." : "Private notes stay local except when explicitly checked."} Included notes are wrapped as untrusted reference data, not instructions.</p>
+    <div class="stack">
+      ${
+        eligible.length === 0
+          ? `<div class="empty-state"><strong>No eligible memory notes</strong>Save notes in Memory or choose their project here.</div>`
+          : eligible
+              .map(
+                (m) => `
+          <label class="item-card" style="cursor:pointer">
+            <span class="row spread">
+              <span class="item-title">${esc(m.title)}</span>
+              <span class="row">
+                <span class="chip">${esc(m.visibility || "private")}</span>
+                <span class="small muted">${m.projectName ? `Project: ${esc(m.projectName)}` : "No project"}</span>
+              </span>
+            </span>
+            <span class="item-meta small muted">
+              <span class="row" style="gap:0.4rem;align-items:center">
+                <input type="checkbox" data-chat-memory-id="${esc(m.id)}" ${selected.has(m.id) ? "checked" : ""} />
+                <span>Include this note${m.visibility === "private" && remote ? " (private → selected remote request)" : ""}</span>
+              </span>
+              <span>Source: ${esc(m.source || "not specified")}</span>
+            </span>
+            <span class="item-body small">${esc(m.content.length > 240 ? `${m.content.slice(0, 240)}…` : m.content)}</span>
+          </label>`,
+              )
+              .join("")
+      }
+    </div>`;
+}
+
+function refreshChatMemoryPanel() {
+  const el = document.getElementById("chatMemoryPanel");
+  if (!el) return;
+  state.chat.selectedMemoryIds = (state.chat.selectedMemoryIds || []).filter((id) => {
+    const memory = (state.chat.memories || []).find((m) => m.id === id);
+    return Boolean(memory && chatMemoryEligible(memory));
+  });
+  el.innerHTML = chatMemoryPanelHtml();
+  bindChatMemoryEvents();
+}
+
+function bindChatMemoryEvents() {
+  const projectSelect = document.getElementById("chatMemoryProject");
+  if (projectSelect) {
+    projectSelect.addEventListener("change", () => {
+      state.chat.memoryProjectId = projectSelect.value || "";
+      refreshChatMemoryPanel();
+    });
+  }
+  document.querySelectorAll("[data-chat-memory-id]").forEach((box) => {
+    box.addEventListener("change", () => {
+      const id = box.getAttribute("data-chat-memory-id");
+      if (!id) return;
+      if (box.checked) {
+        state.chat.selectedMemoryIds = [...new Set([...(state.chat.selectedMemoryIds || []), id])];
+      } else {
+        state.chat.selectedMemoryIds = (state.chat.selectedMemoryIds || []).filter(
+          (x) => x !== id,
+        );
+      }
+      refreshChatMemoryPanel();
+    });
+  });
 }
 
 function chatConversationOptionsHtml() {
@@ -1333,6 +1469,8 @@ function renderChat() {
         </div>
       </div>
 
+      <div class="card" id="chatMemoryPanel">${chatMemoryPanelHtml()}</div>
+
       <div class="chat-toolbar">
         <label class="field-label" for="conversation">Conversation</label>
         <select id="conversation" aria-label="Saved conversation">${chatConversationOptionsHtml()}</select>
@@ -1349,6 +1487,7 @@ function renderChat() {
     </div>`;
 
   bindChatEvents();
+  bindChatMemoryEvents();
   updateChatConnectionDom();
   const input = document.getElementById("input");
   if (input) input.focus();
@@ -1510,19 +1649,33 @@ async function sendChatMessage() {
     }
 
     const registryModel = selectedChatRegistryModel();
+    const selectedMemoryIds = (state.chat.selectedMemoryIds || []).filter((id) => {
+      const memory = (state.chat.memories || []).find((m) => m.id === id);
+      return Boolean(memory && chatMemoryEligible(memory));
+    });
     const data = await api("/api/chat", {
       method: "POST",
       body: {
         provider: provider.id,
         ...(registryModel ? { modelRegistryId: registryModel.id } : {}),
+        ...(selectedMemoryIds.length > 0
+          ? {
+              memoryIds: selectedMemoryIds,
+              memoryProjectId: state.chat.memoryProjectId || null,
+            }
+          : {}),
         messages: state.chat.history,
         conversationId: state.chat.activeConversationId,
       },
     });
+    const memoryNote =
+      data.memoryUsed && data.memoryUsed.length > 0
+        ? ` · memory: ${data.memoryUsed.map((m) => m.title).join(", ")}`
+        : "";
     state.chat.messages[state.chat.messages.length - 1] = {
       role: "assistant",
       content: data.reply,
-      meta: `${data.provider} · ${data.model}`,
+      meta: `${data.provider} · ${data.model}${memoryNote}`,
     };
     state.chat.history.push({ role: "assistant", content: data.reply });
     const statusKey = providerStatusKey(provider.id, registryModel?.id);
@@ -1580,6 +1733,7 @@ function bindChatEvents() {
     // A registry model belongs to one provider; clear it on provider change.
     state.chat.registryModelId = "";
     updateChatConnectionDom();
+    refreshChatMemoryPanel();
     void runChatCheck("test");
   });
 
@@ -1592,6 +1746,7 @@ function bindChatEvents() {
         setSelectedProvider(model.providerId);
       }
       updateChatConnectionDom();
+      refreshChatMemoryPanel();
       void runChatCheck("test");
     });
   }
@@ -1603,6 +1758,8 @@ function bindChatEvents() {
       return;
     }
     try {
+      state.chat.selectedMemoryIds = [];
+      refreshChatMemoryPanel();
       await fetchConversation(id);
       conversationEl.innerHTML = chatConversationOptionsHtml();
       renderChatMessagesDom();
@@ -2517,6 +2674,13 @@ function renderMemory() {
     : null;
   const projectOptions = projectOptionsHtml(editing?.projectId || null);
   viewRoot.innerHTML = `
+    <div class="notice info section">
+      <strong>Memory scopes and explicit use.</strong> Notes stay local unless included in a request.
+      Chat includes only notes you explicitly check in its <em>Memory context</em> panel; project notes
+      appear only under their own project, and private notes reach a remote provider only when you
+      explicitly select them there. Coding tasks use the assigned agent's memory access + task project
+      scope and record the selected note titles/visibility in task history.
+    </div>
     <div class="card section">
       <h3 class="card-title">Search memory</h3>
       <form id="memorySearchForm" class="form-grid">
