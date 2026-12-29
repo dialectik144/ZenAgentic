@@ -25,7 +25,7 @@ Permanent instructions for coding agents working on ZenAgentic.
 - Keep source, application data and credentials separate (`.env` and `data/` are gitignored).
 - Maintain cross-platform application logic for Termux and Windows.
 - Run relevant tests, typechecking and build validation before committing.
-- Commit verified changes locally; never push or rewrite history without approval.
+- Commit verified changes locally and push to `origin master` automatically when checks pass (standing user approval granted 2026-12-29). Never force-push or rewrite history; report push failures instead of hiding them.
 - Update CONTINUATION.md after each milestone.
 
 ## Commands
