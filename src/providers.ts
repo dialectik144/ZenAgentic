@@ -10,17 +10,34 @@ import type {
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
+export interface ChatOptions {
+  maxTokens?: number;
+}
+
+export interface CheckResult {
+  status: ConnectionStatus | "authenticated";
+  connected: boolean;
+  authenticated: boolean;
+  modelAvailable: boolean | null;
+  message: string;
+  availableModels?: string[];
+}
+
 export interface Backend {
   kind: ProviderKind;
-  chat(provider: ProviderConfig, messages: ChatMessage[], fetchImpl: FetchLike): Promise<ChatResult>;
-  check(
+  chat(
     provider: ProviderConfig,
+    messages: ChatMessage[],
     fetchImpl: FetchLike,
-  ): Promise<{ status: ConnectionStatus; message: string }>;
+    options?: ChatOptions,
+  ): Promise<ChatResult>;
+  check(provider: ProviderConfig, fetchImpl: FetchLike): Promise<CheckResult>;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const CHECK_TIMEOUT_MS = 5_000;
+const MAX_LISTED_MODELS = 20;
+const TEST_PROMPT = "Reply with the single word: OK";
 
 function trimSlash(url: string): string {
   return url.replace(/\/+$/, "");
@@ -42,7 +59,7 @@ async function readError(res: Response): Promise<string> {
 }
 
 /** Extract a short, human-readable reason from a failed fetch(). */
-function describeFetchError(err: unknown): { status: ConnectionStatus; message: string } {
+function describeFetchError(err: unknown): { status: "disconnected"; message: string } {
   if (err instanceof Error) {
     const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
     const code = cause?.code ?? "";
@@ -58,26 +75,7 @@ function describeFetchError(err: unknown): { status: ConnectionStatus; message: 
       message: `Could not reach the server (${detail}). Is it running and is the address correct?`,
     };
   }
-  return { status: "error", message: `Unexpected error: ${String(err)}` };
-}
-
-function statusFromHttpError(res: Response, baseUrl: string): { status: ConnectionStatus; message: string } {
-  if (res.status === 401 || res.status === 403) {
-    return {
-      status: "error",
-      message: `The server at ${baseUrl} answered, but rejected the API key (HTTP ${res.status}). Check the key in .env.`,
-    };
-  }
-  if (res.status === 404) {
-    return {
-      status: "error",
-      message: `The server at ${baseUrl} answered, but the address does not look like a chat API (HTTP 404). Check the server address in .env.`,
-    };
-  }
-  return {
-    status: "error",
-    message: `The server at ${baseUrl} answered with an error (HTTP ${res.status} ${res.statusText}).`,
-  };
+  return { status: "disconnected", message: `Could not reach the server: ${String(err)}` };
 }
 
 function unconfiguredMessage(provider: ProviderConfig): string {
@@ -85,19 +83,134 @@ function unconfiguredMessage(provider: ProviderConfig): string {
   return `Not configured yet. Add ${envName}=... to your .env file to enable ${provider.label}.`;
 }
 
+function modelMatches(available: string[], wanted: string): boolean {
+  const target = wanted.trim().toLowerCase();
+  if (!target) return false;
+  return available.some((id) => {
+    const lower = id.trim().toLowerCase();
+    return lower === target || lower === `openai/${target}` || lower === `models/${target}`;
+  });
+}
+
+function extractModelIds(data: unknown): string[] {
+  if (typeof data !== "object" || data === null) return [];
+  const obj = data as Record<string, unknown>;
+  const ids: string[] = [];
+  const pushId = (value: unknown) => {
+    if (typeof value === "string" && value.trim().length > 0) ids.push(value.trim());
+  };
+  if (Array.isArray(obj.data)) {
+    for (const item of obj.data) {
+      if (typeof item === "object" && item !== null) {
+        const entry = item as Record<string, unknown>;
+        pushId(entry.id);
+        if (typeof entry.id !== "string") pushId(entry.model);
+      }
+    }
+  }
+  if (Array.isArray(obj.models)) {
+    for (const item of obj.models) {
+      if (typeof item === "string") pushId(item);
+      else if (typeof item === "object" && item !== null) {
+        const entry = item as Record<string, unknown>;
+        pushId(entry.name);
+        pushId(entry.model);
+        pushId(entry.id);
+      }
+    }
+  }
+  return [...new Set(ids)];
+}
+
+function httpFailure(
+  res: Response,
+  baseUrl: string,
+  provider: ProviderConfig,
+): CheckResult {
+  if (res.status === 401 || res.status === 403) {
+    return {
+      status: "error",
+      connected: true,
+      authenticated: false,
+      modelAvailable: null,
+      message: `The server at ${baseUrl} answered, but rejected the API key (HTTP ${res.status}). Check the key in .env.`,
+    };
+  }
+  if (res.status === 404) {
+    return {
+      status: "error",
+      connected: true,
+      authenticated: false,
+      modelAvailable: null,
+      message: `The server at ${baseUrl} answered, but the address does not look like a chat API (HTTP 404). Check the server address in .env.`,
+    };
+  }
+  return {
+    status: "error",
+    connected: true,
+    authenticated: false,
+    modelAvailable: null,
+    message: `The server at ${baseUrl} answered with an error (HTTP ${res.status} ${res.statusText}). Check the ${provider.label} settings in .env.`,
+  };
+}
+
+function evaluateModels(
+  models: string[],
+  provider: ProviderConfig,
+  baseUrl: string,
+): CheckResult {
+  if (models.length === 0) {
+    return {
+      status: "authenticated",
+      connected: true,
+      authenticated: true,
+      modelAvailable: null,
+      message: `Connected and authenticated at ${baseUrl}. The server did not list its models; use "Test Prompt" to verify inference.`,
+    };
+  }
+  const found = modelMatches(models, provider.model);
+  const listed = models.slice(0, MAX_LISTED_MODELS);
+  if (found) {
+    return {
+      status: "authenticated",
+      connected: true,
+      authenticated: true,
+      modelAvailable: true,
+      message: `Connected and authenticated at ${baseUrl}. Model "${provider.model}" is available.`,
+      availableModels: listed,
+    };
+  }
+  return {
+    status: "error",
+    connected: true,
+    authenticated: true,
+    modelAvailable: false,
+    message: `Connected and authenticated at ${baseUrl}, but model "${provider.model}" was not found. Available models: ${listed.join(", ")}${models.length > listed.length ? ", …" : ""}. Check the model name in .env.`,
+    availableModels: listed,
+  };
+}
+
 export async function chatWithOpenAICompatible(
   provider: ProviderConfig,
   messages: ChatMessage[],
   fetchImpl: FetchLike = fetch,
+  options: ChatOptions = {},
 ): Promise<ChatResult> {
   const url = `${trimSlash(provider.baseUrl)}/chat/completions`;
+  const body: Record<string, unknown> = {
+    model: provider.model,
+    messages,
+    stream: false,
+  };
+  if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+
   const res = await fetchImpl(url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${provider.apiKey}`,
     },
-    body: JSON.stringify({ model: provider.model, messages, stream: false }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
   });
   if (!res.ok) throw new ProviderError(await readError(res), 502);
@@ -116,6 +229,7 @@ export async function chatWithAnthropic(
   provider: ProviderConfig,
   messages: ChatMessage[],
   fetchImpl: FetchLike = fetch,
+  options: ChatOptions = {},
 ): Promise<ChatResult> {
   const url = `${trimSlash(provider.baseUrl)}/v1/messages`;
   const systemParts: string[] = [];
@@ -129,7 +243,7 @@ export async function chatWithAnthropic(
   }
   const body: Record<string, unknown> = {
     model: provider.model,
-    max_tokens: 1024,
+    max_tokens: options.maxTokens ?? 1024,
     messages: conversation,
   };
   if (systemParts.length > 0) body.system = systemParts.join("\n\n");
@@ -162,7 +276,7 @@ export async function chatWithAnthropic(
 export async function checkOpenAICompatible(
   provider: ProviderConfig,
   fetchImpl: FetchLike = fetch,
-): Promise<{ status: ConnectionStatus; message: string }> {
+): Promise<CheckResult> {
   const base = trimSlash(provider.baseUrl);
   let res: Response;
   try {
@@ -172,21 +286,23 @@ export async function checkOpenAICompatible(
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     });
   } catch (err) {
-    return describeFetchError(err);
-  }
-  if (res.ok) {
     return {
-      status: "connected",
-      message: `Connected. The model server at ${base} is reachable.`,
+      status: "disconnected",
+      connected: false,
+      authenticated: false,
+      modelAvailable: null,
+      message: describeFetchError(err).message,
     };
   }
-  return statusFromHttpError(res, base);
+  if (!res.ok) return httpFailure(res, base, provider);
+  const data = await res.json().catch(() => null);
+  return evaluateModels(extractModelIds(data), provider, base);
 }
 
 export async function checkAnthropic(
   provider: ProviderConfig,
   fetchImpl: FetchLike = fetch,
-): Promise<{ status: ConnectionStatus; message: string }> {
+): Promise<CheckResult> {
   const base = trimSlash(provider.baseUrl);
   let res: Response;
   try {
@@ -199,15 +315,17 @@ export async function checkAnthropic(
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
     });
   } catch (err) {
-    return describeFetchError(err);
-  }
-  if (res.ok) {
     return {
-      status: "connected",
-      message: `Connected. The Anthropic API at ${base} accepted the request.`,
+      status: "disconnected",
+      connected: false,
+      authenticated: false,
+      modelAvailable: null,
+      message: describeFetchError(err).message,
     };
   }
-  return statusFromHttpError(res, base);
+  if (!res.ok) return httpFailure(res, base, provider);
+  const data = await res.json().catch(() => null);
+  return evaluateModels(extractModelIds(data), provider, base);
 }
 
 /**
@@ -242,6 +360,7 @@ export async function chat(
   provider: ProviderConfig,
   messages: ChatMessage[],
   fetchImpl: FetchLike = fetch,
+  options?: ChatOptions,
 ): Promise<ChatResult> {
   if (!provider.available) {
     throw new ProviderError(
@@ -249,26 +368,83 @@ export async function chat(
       400,
     );
   }
-  return getBackend(provider.kind).chat(provider, messages, fetchImpl);
+  return getBackend(provider.kind).chat(provider, messages, fetchImpl, options);
 }
 
+function unconfiguredStatus(provider: ProviderConfig): ProviderStatus {
+  return {
+    id: provider.id,
+    status: "unconfigured",
+    connected: false,
+    authenticated: false,
+    modelAvailable: null,
+    inferenceReady: false,
+    message: unconfiguredMessage(provider),
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/** Connection test: reachability + authentication + configured model availability. No tokens spent. */
 export async function testProviderConnection(
   provider: ProviderConfig,
   fetchImpl: FetchLike = fetch,
 ): Promise<ProviderStatus> {
-  if (!provider.available) {
-    return {
-      id: provider.id,
-      status: "unconfigured",
-      message: unconfiguredMessage(provider),
-      checkedAt: new Date().toISOString(),
-    };
-  }
+  if (!provider.available) return unconfiguredStatus(provider);
   const result = await getBackend(provider.kind).check(provider, fetchImpl);
   return {
     id: provider.id,
     status: result.status,
+    connected: result.connected,
+    authenticated: result.authenticated,
+    modelAvailable: result.modelAvailable,
+    inferenceReady: false,
     message: result.message,
     checkedAt: new Date().toISOString(),
+    ...(result.availableModels
+      ? { availableModels: result.availableModels }
+      : {}),
   };
+}
+
+/** Inference test: sends a minimal prompt and verifies a real model response. */
+export async function testProviderInference(
+  provider: ProviderConfig,
+  fetchImpl: FetchLike = fetch,
+): Promise<ProviderStatus> {
+  if (!provider.available) return unconfiguredStatus(provider);
+  try {
+    const result = await getBackend(provider.kind).chat(
+      provider,
+      [{ role: "user", content: TEST_PROMPT }],
+      fetchImpl,
+      { maxTokens: 8 },
+    );
+    return {
+      id: provider.id,
+      status: "inference-ready",
+      connected: true,
+      authenticated: true,
+      modelAvailable: true,
+      inferenceReady: true,
+      reply: result.reply,
+      message: `Inference ready. Model "${result.model}" replied: ${JSON.stringify(result.reply)}`,
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    // On failure, run the lighter connection check to report the most accurate state.
+    const fallback = provider.available
+      ? await testProviderConnection(provider, fetchImpl)
+      : unconfiguredStatus(provider);
+    const reason = err instanceof Error ? err.message : String(err);
+    const status =
+      fallback.status === "unconfigured" || fallback.status === "disconnected"
+        ? fallback.status
+        : "error";
+    return {
+      ...fallback,
+      status,
+      inferenceReady: false,
+      message: `Inference test failed: ${reason}. ${fallback.message}`,
+    };
+  }
 }

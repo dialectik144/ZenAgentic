@@ -5,8 +5,9 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, publicProviders } from "./config.js";
 import type { AppConfig } from "./config.js";
-import { chat, testProviderConnection } from "./providers.js";
+import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
+import { ConversationStore } from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage } from "./types.js";
 
@@ -27,6 +28,12 @@ const DEFAULT_PUBLIC_DIR = resolve(
   "..",
   "public",
 );
+
+export interface AppOptions {
+  publicDir?: string;
+  fetchImpl?: FetchLike;
+  store?: ConversationStore;
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -50,6 +57,39 @@ async function readBody(req: IncomingMessage): Promise<string> {
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonObject(
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowEmpty = false,
+): Promise<Record<string, unknown> | null> {
+  const raw = await readBody(req);
+  if (raw.trim() === "") {
+    if (allowEmpty) return {};
+    sendJson(res, 400, { error: "Invalid JSON body" });
+    return null;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    sendJson(res, 400, { error: "Invalid JSON body" });
+    return null;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    sendJson(res, 400, { error: "Body must be a JSON object" });
+    return null;
+  }
+  return payload as Record<string, unknown>;
+}
+
+function decodeParam(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
 }
 
 async function serveStatic(
@@ -78,14 +118,14 @@ async function serveStatic(
   }
 }
 
-export function createApp(
-  config: AppConfig,
-  options: { publicDir?: string; fetchImpl?: FetchLike } = {},
-): Server {
+export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   const publicDir = options.publicDir ?? DEFAULT_PUBLIC_DIR;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const ownsStore = options.store === undefined;
+  const store =
+    options.store ?? new ConversationStore(join(config.dataDir, "zenagentic.db"));
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
       if (res.headersSent) {
         res.end();
@@ -100,16 +140,22 @@ export function createApp(
     });
   });
 
+  if (ownsStore) {
+    server.on("close", () => store.close());
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
 
+    // --- Health ---------------------------------------------------------
     if (path === "/api/health" && method === "GET") {
       sendJson(res, 200, { ok: true, name: "ZenAgentic", version: "0.1.0" });
       return;
     }
 
+    // --- Providers ------------------------------------------------------
     if (path === "/api/providers" && method === "GET") {
       sendJson(res, 200, {
         defaultProvider: config.defaultProvider,
@@ -118,33 +164,84 @@ export function createApp(
       return;
     }
 
-    const testMatch = /^\/api\/providers\/([^/]+)\/(test|status)$/.exec(path);
-    if (testMatch && (method === "POST" || method === "GET")) {
-      const providerId = decodeURIComponent(testMatch[1]!);
+    const providerAction = /^\/api\/providers\/([^/]+)\/(test|status|infer)$/.exec(path);
+    if (providerAction) {
+      const providerId = decodeParam(providerAction[1]!);
+      const action = providerAction[2]!;
+      if (providerId === null) {
+        sendJson(res, 400, { error: "Invalid provider id" });
+        return;
+      }
+      if (action === "infer" ? method !== "POST" : method !== "POST" && method !== "GET") {
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
       const provider = config.providers.find((p) => p.id === providerId);
       if (!provider) {
         sendJson(res, 404, { error: `Unknown provider: ${providerId}` });
         return;
       }
-      const result = await testProviderConnection(provider, fetchImpl);
+      const result =
+        action === "infer"
+          ? await testProviderInference(provider, fetchImpl)
+          : await testProviderConnection(provider, fetchImpl);
       sendJson(res, 200, result);
       return;
     }
 
+    // --- Conversations --------------------------------------------------
+    if (path === "/api/conversations" && method === "GET") {
+      sendJson(res, 200, { conversations: store.listConversations() });
+      return;
+    }
+
+    if (path === "/api/conversations" && method === "POST") {
+      const body = await readJsonObject(req, res, true);
+      if (body === null) return;
+      let title: string | undefined;
+      if (body.title !== undefined && body.title !== null) {
+        if (typeof body.title !== "string") {
+          sendJson(res, 400, { error: 'Field "title" must be a string' });
+          return;
+        }
+        title = body.title;
+      }
+      sendJson(res, 201, store.createConversation(title));
+      return;
+    }
+
+    const conversationMatch = /^\/api\/conversations\/([^/]+)$/.exec(path);
+    if (conversationMatch) {
+      const id = decodeParam(conversationMatch[1]!);
+      if (id === null) {
+        sendJson(res, 400, { error: "Invalid conversation id" });
+        return;
+      }
+      if (method === "GET") {
+        const conversation = store.getConversation(id);
+        if (!conversation) {
+          sendJson(res, 404, { error: `Unknown conversation: ${id}` });
+          return;
+        }
+        sendJson(res, 200, conversation);
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteConversation(id)) {
+          sendJson(res, 404, { error: `Unknown conversation: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    // --- Chat ------------------------------------------------------------
     if (path === "/api/chat" && method === "POST") {
-      let payload: unknown;
-      try {
-        payload = JSON.parse(await readBody(req));
-      } catch (err) {
-        if (err instanceof ProviderError) throw err;
-        sendJson(res, 400, { error: "Invalid JSON body" });
-        return;
-      }
-      if (typeof payload !== "object" || payload === null) {
-        sendJson(res, 400, { error: "Body must be a JSON object" });
-        return;
-      }
-      const body = payload as { provider?: unknown; messages?: unknown };
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
       const messages = body.messages;
       if (!Array.isArray(messages) || messages.length === 0 || !messages.every(isChatMessage)) {
         sendJson(res, 400, {
@@ -152,6 +249,28 @@ export function createApp(
         });
         return;
       }
+      const typedMessages = messages as ChatMessage[];
+
+      let conversationId: string | undefined;
+      if (body.conversationId !== undefined && body.conversationId !== null) {
+        if (typeof body.conversationId !== "string" || body.conversationId.length === 0) {
+          sendJson(res, 400, { error: 'Field "conversationId" must be a non-empty string' });
+          return;
+        }
+        if (!store.getConversation(body.conversationId)) {
+          sendJson(res, 404, { error: `Unknown conversation: ${body.conversationId}` });
+          return;
+        }
+        const last = typedMessages[typedMessages.length - 1];
+        if (!last || last.role !== "user") {
+          sendJson(res, 400, {
+            error: 'The last message must have role "user" when saving to a conversation',
+          });
+          return;
+        }
+        conversationId = body.conversationId;
+      }
+
       const providerId =
         typeof body.provider === "string" && body.provider.length > 0
           ? body.provider
@@ -162,8 +281,28 @@ export function createApp(
         return;
       }
       try {
-        const result = await chat(provider, messages as ChatMessage[], fetchImpl);
-        sendJson(res, 200, result);
+        const result = await chat(provider, typedMessages, fetchImpl);
+        if (conversationId) {
+          const lastUser = typedMessages[typedMessages.length - 1]!;
+          try {
+            store.appendTurn(
+              conversationId,
+              lastUser.content,
+              result.reply,
+              result.provider,
+              result.model,
+            );
+          } catch (err) {
+            if (err instanceof Error && err.message.startsWith("Unknown conversation")) {
+              sendJson(res, 404, { error: err.message });
+              return;
+            }
+            throw err;
+          }
+          sendJson(res, 200, { ...result, conversationId });
+        } else {
+          sendJson(res, 200, result);
+        }
       } catch (err) {
         if (err instanceof ProviderError) throw err;
         const message = err instanceof Error ? err.message : String(err);
@@ -184,6 +323,8 @@ export function createApp(
 
     await serveStatic(res, publicDir, path);
   }
+
+  return server;
 }
 
 const isMain =
@@ -198,6 +339,7 @@ if (isMain) {
     const port = typeof addr === "object" && addr ? addr.port : config.port;
     console.log(`ZenAgentic listening on http://${config.host}:${port}`);
     console.log(`Default provider: ${config.defaultProvider}`);
+    console.log(`Data directory: ${config.dataDir}`);
   });
   const shutdown = () => {
     server.close(() => process.exit(0));

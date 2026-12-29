@@ -18,9 +18,15 @@
         <span id="statusBadge" class="status checking" role="status" aria-live="polite">
           Not checked
         </span>
-        <button id="clear" type="button" class="ghost" title="Clear conversation">Clear</button>
       </div>
     </header>
+
+    <div class="history-bar">
+      <label for="conversation">Conversation</label>
+      <select id="conversation" aria-label="Saved conversation"></select>
+      <button id="newChat" type="button">New chat</button>
+      <button id="deleteChat" type="button" class="ghost">Delete</button>
+    </div>
 
     <section class="connection" aria-label="Connection settings">
       <div class="connection-head">
@@ -28,7 +34,10 @@
           <strong id="connTitle">Connection</strong>
           <p id="connDescription" class="hint"></p>
         </div>
-        <button id="testBtn" type="button">Test Connection</button>
+        <div class="connection-actions">
+          <button id="testBtn" type="button">Test Connection</button>
+          <button id="inferBtn" type="button" class="secondary">Test Prompt</button>
+        </div>
       </div>
       <dl class="connection-grid">
         <div>
@@ -44,11 +53,19 @@
           <dd id="connKey">—</dd>
         </div>
       </dl>
+      <ul class="checks" aria-label="Connection checks">
+        <li id="checkConnected">Network: not checked</li>
+        <li id="checkAuth">Credentials: not checked</li>
+        <li id="checkModel">Model available: not checked</li>
+        <li id="checkInference">Inference: not tested</li>
+      </ul>
       <p id="connMessage" class="conn-message" role="status" aria-live="polite"></p>
       <p class="hint">
         The model server address is the web address of the AI backend. Local Qwen usually uses
         <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
-        come from the <code>.env</code> file next to the app.
+        come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
+        the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
+        sends a tiny real prompt to confirm the model can answer.
       </p>
     </section>
 
@@ -57,7 +74,7 @@
         <h1>ZenAgentic</h1>
         <p>
           Local-first AI agent workshop. Choose a model provider, test the connection, then start
-          chatting.
+          chatting. Conversations are saved automatically on this device.
         </p>
       </div>
     </main>

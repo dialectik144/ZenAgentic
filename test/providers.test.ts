@@ -6,6 +6,7 @@ import {
   checkAnthropic,
   checkOpenAICompatible,
   testProviderConnection,
+  testProviderInference,
 } from "../src/providers.js";
 import type { ProviderConfig } from "../src/types.js";
 
@@ -108,20 +109,41 @@ test("missing content is reported as ProviderError", async () => {
   );
 });
 
-test("openai-compatible connection check: connected / error / disconnected", async () => {
+test("openai-compatible connection check: authenticated / model missing / error / disconnected", async () => {
   let seenUrl = "";
   const ok = await checkOpenAICompatible(base, async (input) => {
     seenUrl = String(input);
-    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 });
   });
   assert.equal(seenUrl, "http://example.invalid/v1/models");
-  assert.equal(ok.status, "connected");
+  assert.equal(ok.status, "authenticated");
+  assert.equal(ok.connected, true);
+  assert.equal(ok.authenticated, true);
+  assert.equal(ok.modelAvailable, true);
+
+  const noModelList = await checkOpenAICompatible(base, async () => new Response("{}", { status: 200 }));
+  assert.equal(noModelList.status, "authenticated");
+  assert.equal(noModelList.modelAvailable, null);
+
+  const missingModel = await checkOpenAICompatible(
+    base,
+    async () =>
+      new Response(JSON.stringify({ data: [{ id: "other-model" }] }), { status: 200 }),
+  );
+  assert.equal(missingModel.status, "error");
+  assert.equal(missingModel.connected, true);
+  assert.equal(missingModel.authenticated, true);
+  assert.equal(missingModel.modelAvailable, false);
+  assert.match(missingModel.message, /was not found/);
+  assert.deepEqual(missingModel.availableModels, ["other-model"]);
 
   const unauthorized = await checkOpenAICompatible(
     base,
     async () => new Response("{}", { status: 401, statusText: "Unauthorized" }),
   );
   assert.equal(unauthorized.status, "error");
+  assert.equal(unauthorized.connected, true);
+  assert.equal(unauthorized.authenticated, false);
   assert.match(unauthorized.message, /rejected the API key/);
 
   const notFound = await checkOpenAICompatible(base, async () => new Response("{}", { status: 404 }));
@@ -145,7 +167,7 @@ test("openai-compatible connection check: connected / error / disconnected", asy
   assert.match(timeout.message, /Timed out/);
 });
 
-test("anthropic connection check checks /v1/models", async () => {
+test("anthropic connection check checks /v1/models and model availability", async () => {
   let seenUrl = "";
   let seenKey = "";
   const result = await checkAnthropic(
@@ -153,12 +175,13 @@ test("anthropic connection check checks /v1/models", async () => {
     async (input, init) => {
       seenUrl = String(input);
       seenKey = new Headers(init?.headers).get("x-api-key") ?? "";
-      return new Response("{}", { status: 200 });
+      return new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 });
     },
   );
   assert.equal(seenUrl, "http://example.invalid/v1/models");
   assert.equal(seenKey, "key-123");
-  assert.equal(result.status, "connected");
+  assert.equal(result.status, "authenticated");
+  assert.equal(result.modelAvailable, true);
 });
 
 test("testProviderConnection reports unconfigured when API key is missing", async () => {
@@ -171,6 +194,63 @@ test("testProviderConnection reports unconfigured when API key is missing", asyn
     available: false,
   });
   assert.equal(result.status, "unconfigured");
+  assert.equal(result.connected, false);
+  assert.equal(result.authenticated, false);
+  assert.equal(result.inferenceReady, false);
   assert.match(result.message, /DEEPSEEK_API_KEY/);
   assert.equal(typeof result.checkedAt, "string");
+});
+
+test("testProviderConnection returns authenticated without claiming inference readiness", async () => {
+  const result = await testProviderConnection(base, async () =>
+    new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 }),
+  );
+  assert.equal(result.status, "authenticated");
+  assert.equal(result.connected, true);
+  assert.equal(result.authenticated, true);
+  assert.equal(result.modelAvailable, true);
+  assert.equal(result.inferenceReady, false);
+  assert.equal(result.reply, undefined);
+});
+
+test("testProviderInference sends a minimal prompt and verifies a real reply", async () => {
+  let seenBody: Record<string, unknown> = {};
+  const result = await testProviderInference(base, async (_input, init) => {
+    seenBody = JSON.parse(String(init?.body));
+    return new Response(
+      JSON.stringify({ model: "test-model", choices: [{ message: { content: "OK" } }] }),
+      { status: 200 },
+    );
+  });
+  assert.equal(result.status, "inference-ready");
+  assert.equal(result.connected, true);
+  assert.equal(result.authenticated, true);
+  assert.equal(result.modelAvailable, true);
+  assert.equal(result.inferenceReady, true);
+  assert.equal(result.reply, "OK");
+  assert.equal(seenBody.max_tokens, 8);
+  assert.deepEqual(seenBody.messages, [{ role: "user", content: "Reply with the single word: OK" }]);
+});
+
+test("testProviderInference reports failure with accurate fallback state", async () => {
+  const failingInference = await testProviderInference(base, async (_input, init) => {
+    if (init?.method === "GET") {
+      return new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: { message: "model crashed" } }), { status: 500 });
+  });
+  assert.equal(failingInference.status, "error");
+  assert.equal(failingInference.connected, true);
+  assert.equal(failingInference.authenticated, true);
+  assert.equal(failingInference.inferenceReady, false);
+  assert.match(failingInference.message, /Inference test failed/);
+
+  const unreachable = await testProviderInference(base, async () => {
+    const err = new TypeError("fetch failed") as TypeError & { cause?: { code?: string } };
+    err.cause = { code: "ECONNREFUSED" };
+    throw err;
+  });
+  assert.equal(unreachable.status, "disconnected");
+  assert.equal(unreachable.connected, false);
+  assert.equal(unreachable.inferenceReady, false);
 });

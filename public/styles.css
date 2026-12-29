@@ -70,13 +70,26 @@ body {
   color: var(--accent);
 }
 
-.controls {
+.controls,
+.history-bar,
+.connection-actions {
   display: flex;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.85rem;
   color: var(--muted);
   flex-wrap: wrap;
+}
+
+.history-bar {
+  padding: 0.45rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.history-bar select {
+  flex: 1 1 12rem;
+  max-width: none;
 }
 
 select,
@@ -114,6 +127,11 @@ button.ghost {
   color: var(--muted);
 }
 
+button.secondary {
+  background: transparent;
+  color: var(--text);
+}
+
 .status {
   display: inline-block;
   padding: 0.15rem 0.55rem;
@@ -124,7 +142,9 @@ button.ghost {
   white-space: nowrap;
 }
 
-.status.connected {
+.status.connected,
+.status.authenticated,
+.status.inference-ready {
   color: var(--ok);
   border-color: var(--ok);
 }
@@ -192,6 +212,36 @@ button.ghost {
   overflow-wrap: anywhere;
 }
 
+.checks {
+  list-style: none;
+  padding: 0;
+  margin: 0.55rem 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  font-size: 0.78rem;
+}
+
+.checks li::before {
+  content: "○ ";
+  color: var(--muted);
+}
+
+.checks li.yes::before {
+  content: "● ";
+  color: var(--ok);
+}
+
+.checks li.no::before {
+  content: "● ";
+  color: var(--error);
+}
+
+.checks li.unknown::before {
+  content: "● ";
+  color: var(--warn);
+}
+
 .conn-message {
   margin: 0.55rem 0 0;
   padding: 0.4rem 0.6rem;
@@ -200,7 +250,13 @@ button.ghost {
   background: var(--panel);
 }
 
-.conn-message.connected {
+.conn-message:empty {
+  display: none;
+}
+
+.conn-message.connected,
+.conn-message.authenticated,
+.conn-message.inference-ready {
   border-color: var(--ok);
   color: var(--ok);
 }

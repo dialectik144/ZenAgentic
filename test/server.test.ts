@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { loadConfig } from "../src/config.js";
 import { createApp } from "../src/server.js";
+import { ConversationStore } from "../src/store.js";
 
 async function listen(server: ReturnType<typeof createServer>): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -14,7 +15,15 @@ async function close(server: ReturnType<typeof createServer>): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-test("end-to-end: static UI, providers, chat against fake upstream", async () => {
+function postJson(url: string, body: unknown): Promise<Response> {
+  return fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+test("end-to-end: static UI, providers, status, chat, inference test, history", async () => {
   let upstreamBody: unknown = null;
   let upstreamPath = "";
   const upstream = createServer((req, res) => {
@@ -43,7 +52,8 @@ test("end-to-end: static UI, providers, chat against fake upstream", async () =>
     DEEPSEEK_API_KEY: "super-secret",
     DEFAULT_PROVIDER: "local-qwen",
   });
-  const app = createApp(config);
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
   const port = await listen(app);
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -61,27 +71,36 @@ test("end-to-end: static UI, providers, chat against fake upstream", async () =>
     assert.match(indexHtml, /<title>ZenAgentic<\/title>/);
     assert.match(indexHtml, /<span>ZenAgentic<\/span>/);
     assert.match(indexHtml, /<h1>ZenAgentic<\/h1>/);
+    assert.match(indexHtml, /Test Connection/);
+    assert.match(indexHtml, /Test Prompt/);
     assert.equal(/agentfoundry/i.test(indexHtml), false);
     const appJs = await (await fetch(`${baseUrl}/app.js`)).text();
     assert.equal(/agentfoundry/i.test(appJs), false);
-    assert.match(appJs, /Test Connection|testConnection/);
+    assert.match(appJs, /testConnection|runProviderCheck/);
     assert.equal((await fetch(`${baseUrl}/styles.css`)).status, 200);
 
-    // Connection test: reachable fake upstream -> connected
+    // Connection test: reachable fake upstream + matching model -> authenticated, not inference-ready
     const localStatusRes = await fetch(`${baseUrl}/api/providers/local-qwen/test`, {
       method: "POST",
     });
     assert.equal(localStatusRes.status, 200);
     const localStatus = await localStatusRes.json();
     assert.equal(localStatus.id, "local-qwen");
-    assert.equal(localStatus.status, "connected");
+    assert.equal(localStatus.status, "authenticated");
+    assert.equal(localStatus.connected, true);
+    assert.equal(localStatus.authenticated, true);
+    assert.equal(localStatus.modelAvailable, true);
+    assert.equal(localStatus.inferenceReady, false);
+    assert.equal(localStatus.reply, undefined);
     assert.equal(typeof localStatus.message, "string");
+
     // Unconfigured cloud provider -> unconfigured (no network call)
     const claudeStatus = await (
       await fetch(`${baseUrl}/api/providers/claude/test`, { method: "POST" })
     ).json();
     assert.equal(claudeStatus.id, "claude");
     assert.equal(claudeStatus.status, "unconfigured");
+    assert.equal(claudeStatus.inferenceReady, false);
     assert.match(claudeStatus.message, /CLAUDE_API_KEY/);
     // Unknown provider -> 404
     assert.equal((await fetch(`${baseUrl}/api/providers/nope/test`, { method: "POST" })).status, 404);
@@ -101,19 +120,18 @@ test("end-to-end: static UI, providers, chat against fake upstream", async () =>
     assert.equal(providersText.includes("super-secret"), false);
     const providers = JSON.parse(providersText);
     assert.equal(providers.defaultProvider, "local-qwen");
-    assert.equal(providers.providers.find((p: { id: string }) => p.id === "deepseek").available, true);
+    assert.equal(
+      providers.providers.find((p: { id: string }) => p.id === "deepseek").available,
+      true,
+    );
 
-    // Chat
-    const chatRes = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        provider: "local-qwen",
-        messages: [
-          { role: "system", content: "You are terse." },
-          { role: "user", content: "Hi" },
-        ],
-      }),
+    // Chat (no conversationId: unchanged stateless behavior)
+    const chatRes = await postJson(`${baseUrl}/api/chat`, {
+      provider: "local-qwen",
+      messages: [
+        { role: "system", content: "You are terse." },
+        { role: "user", content: "Hi" },
+      ],
     });
     assert.equal(chatRes.status, 200);
     assert.deepEqual(await chatRes.json(), {
@@ -131,31 +149,124 @@ test("end-to-end: static UI, providers, chat against fake upstream", async () =>
       stream: false,
     });
 
-    // Validation errors
+    // Inference test: sends a minimal prompt and verifies a reply
+    const inferRes = await fetch(`${baseUrl}/api/providers/local-qwen/infer`, { method: "POST" });
+    assert.equal(inferRes.status, 200);
+    const inferStatus = await inferRes.json();
+    assert.equal(inferStatus.status, "inference-ready");
+    assert.equal(inferStatus.connected, true);
+    assert.equal(inferStatus.authenticated, true);
+    assert.equal(inferStatus.modelAvailable, true);
+    assert.equal(inferStatus.inferenceReady, true);
+    assert.equal(inferStatus.reply, "Hello from fake upstream");
+    assert.deepEqual(upstreamBody, {
+      model: "fake-qwen",
+      messages: [{ role: "user", content: "Reply with the single word: OK" }],
+      stream: false,
+      max_tokens: 8,
+    });
+    assert.equal(
+      (await fetch(`${baseUrl}/api/providers/local-qwen/infer`)).status,
+      405,
+      "GET /infer is not allowed",
+    );
+
+    // Persistent conversation history
+    const createRes = await postJson(`${baseUrl}/api/conversations`, { title: "Saved chat" });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.title, "Saved chat");
+    assert.deepEqual(created.messages, []);
+
+    const createdEmptyRes = await postJson(`${baseUrl}/api/conversations`, {});
+    assert.equal(createdEmptyRes.status, 201);
+    assert.equal((await createdEmptyRes.json()).title, "New conversation");
+
+    const listRes = await fetch(`${baseUrl}/api/conversations`);
+    assert.equal(listRes.status, 200);
+    const listData = await listRes.json();
+    assert.equal(listData.conversations.length, 2);
+    assert.ok(listData.conversations.some((c: { id: string }) => c.id === created.id));
+
+    const savedChatRes = await postJson(`${baseUrl}/api/chat`, {
+      provider: "local-qwen",
+      conversationId: created.id,
+      messages: [{ role: "user", content: "Remember this" }],
+    });
+    assert.equal(savedChatRes.status, 200);
+    const savedChat = await savedChatRes.json();
+    assert.equal(savedChat.reply, "Hello from fake upstream");
+    assert.equal(savedChat.conversationId, created.id);
+
+    const loadedRes = await fetch(`${baseUrl}/api/conversations/${created.id}`);
+    assert.equal(loadedRes.status, 200);
+    const loaded = await loadedRes.json();
+    assert.equal(loaded.messages.length, 2);
+    assert.deepEqual(
+      loaded.messages.map((m: { role: string; content: string }) => [m.role, m.content]),
+      [
+        ["user", "Remember this"],
+        ["assistant", "Hello from fake upstream"],
+      ],
+    );
+
+    // A failed turn must not be persisted.
+    const failedTurn = await postJson(`${baseUrl}/api/chat`, {
+      provider: "claude",
+      conversationId: created.id,
+      messages: [
+        { role: "user", content: "Remember this" },
+        { role: "assistant", content: "Hello from fake upstream" },
+        { role: "user", content: "This should fail" },
+      ],
+    });
+    assert.equal(failedTurn.status, 400);
+    const afterFailure = await (await fetch(`${baseUrl}/api/conversations/${created.id}`)).json();
+    assert.equal(afterFailure.messages.length, 2);
+
+    // Conversation validation
+    assert.equal(
+      (
+        await postJson(`${baseUrl}/api/chat`, {
+          provider: "local-qwen",
+          conversationId: created.id,
+          messages: [{ role: "assistant", content: "no user turn" }],
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await postJson(`${baseUrl}/api/chat`, {
+          provider: "local-qwen",
+          conversationId: "does-not-exist",
+          messages: [{ role: "user", content: "hi" }],
+        })
+      ).status,
+      404,
+    );
+    assert.equal((await fetch(`${baseUrl}/api/conversations/does-not-exist`)).status, 404);
+
+    const deleteRes = await fetch(`${baseUrl}/api/conversations/${created.id}`, {
+      method: "DELETE",
+    });
+    assert.equal(deleteRes.status, 200);
+    assert.deepEqual(await deleteRes.json(), { ok: true });
+    assert.equal((await fetch(`${baseUrl}/api/conversations/${created.id}`)).status, 404);
+
+    // Validation errors on chat
     const badJson = await fetch(`${baseUrl}/api/chat`, { method: "POST", body: "{nope" });
     assert.equal(badJson.status, 400);
-    const noMessages = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ messages: [] }),
-    });
+    const noMessages = await postJson(`${baseUrl}/api/chat`, { messages: [] });
     assert.equal(noMessages.status, 400);
-    const unknownProvider = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        provider: "nope",
-        messages: [{ role: "user", content: "hi" }],
-      }),
+    const unknownProvider = await postJson(`${baseUrl}/api/chat`, {
+      provider: "nope",
+      messages: [{ role: "user", content: "hi" }],
     });
     assert.equal(unknownProvider.status, 400);
-    const unconfigured = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        provider: "claude",
-        messages: [{ role: "user", content: "hi" }],
-      }),
+    const unconfigured = await postJson(`${baseUrl}/api/chat`, {
+      provider: "claude",
+      messages: [{ role: "user", content: "hi" }],
     });
     assert.equal(unconfigured.status, 400);
 
@@ -165,6 +276,7 @@ test("end-to-end: static UI, providers, chat against fake upstream", async () =>
   } finally {
     await close(app);
     await close(upstream);
+    store.close();
   }
 });
 
@@ -181,7 +293,8 @@ test("connection test reports disconnected for unreachable server and error for 
     DEEPSEEK_API_KEY: "bad-key",
     DEFAULT_PROVIDER: "local-qwen",
   });
-  const app = createApp(config);
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
   const port = await listen(app);
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
@@ -189,16 +302,57 @@ test("connection test reports disconnected for unreachable server and error for 
       await fetch(`${baseUrl}/api/providers/local-qwen/test`, { method: "POST" })
     ).json();
     assert.equal(unreachable.status, "disconnected");
+    assert.equal(unreachable.connected, false);
     assert.match(unreachable.message, /Could not reach the server/);
 
     const rejected = await (
       await fetch(`${baseUrl}/api/providers/deepseek/test`, { method: "POST" })
     ).json();
     assert.equal(rejected.status, "error");
+    assert.equal(rejected.connected, true);
+    assert.equal(rejected.authenticated, false);
     assert.match(rejected.message, /rejected the API key/);
   } finally {
     await close(app);
     await close(rejecting);
+    store.close();
+  }
+});
+
+test("connection test reports error when configured model is not listed", async () => {
+  const upstream = createServer((req, res) => {
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "some-other-model" }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const upstreamPort = await listen(upstream);
+  const config = loadConfig({
+    LOCAL_BASE_URL: `http://127.0.0.1:${upstreamPort}/v1`,
+    LOCAL_MODEL: "wanted-model",
+    DEFAULT_PROVIDER: "local-qwen",
+  });
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
+  const port = await listen(app);
+  try {
+    const status = await (
+      await fetch(`http://127.0.0.1:${port}/api/providers/local-qwen/test`, { method: "POST" })
+    ).json();
+    assert.equal(status.status, "error");
+    assert.equal(status.connected, true);
+    assert.equal(status.authenticated, true);
+    assert.equal(status.modelAvailable, false);
+    assert.equal(status.inferenceReady, false);
+    assert.match(status.message, /was not found/);
+    assert.deepEqual(status.availableModels, ["some-other-model"]);
+  } finally {
+    await close(app);
+    await close(upstream);
+    store.close();
   }
 });
 
@@ -207,20 +361,18 @@ test("upstream failure returns 502 JSON error", async () => {
     LOCAL_BASE_URL: "http://127.0.0.1:1/v1",
     DEFAULT_PROVIDER: "local-qwen",
   });
-  const app = createApp(config);
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
   const port = await listen(app);
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/chat`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        messages: [{ role: "user", content: "hi" }],
-      }),
+    const res = await postJson(`http://127.0.0.1:${port}/api/chat`, {
+      messages: [{ role: "user", content: "hi" }],
     });
     assert.equal(res.status, 502);
     const data = (await res.json()) as { error: string };
     assert.match(data.error, /Provider request failed/);
   } finally {
     await close(app);
+    store.close();
   }
 });

@@ -6,6 +6,8 @@ export interface AppConfig {
   host: string;
   port: number;
   defaultProvider: string;
+  /** Directory for persistent data (SQLite database). Defaults to ./data. */
+  dataDir: string;
   providers: ProviderConfig[];
 }
 
@@ -117,6 +119,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
     host: value(merged, "HOST", "127.0.0.1"),
     port,
     defaultProvider,
+    dataDir: value(merged, "DATA_DIR", resolve(process.cwd(), "data")),
     providers,
   };
 }

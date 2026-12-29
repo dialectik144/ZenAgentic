@@ -23,13 +23,28 @@ export interface ProviderConfig {
   available: boolean;
 }
 
+/** Outcome of a connection check (network + credentials + model listing). */
 export type ConnectionStatus = "connected" | "disconnected" | "error" | "unconfigured";
+
+/**
+ * Overall provider state.
+ * - connected:     the server answered over the network
+ * - authenticated: the server accepted our credentials / address
+ * - inference-ready: a real test prompt returned a model reply
+ */
+export type ProviderState = ConnectionStatus | "authenticated" | "inference-ready";
 
 export interface ProviderStatus {
   id: string;
-  status: ConnectionStatus;
+  status: ProviderState;
+  connected: boolean;
+  authenticated: boolean;
+  modelAvailable: boolean | null;
+  inferenceReady: boolean;
   message: string;
   checkedAt: string;
+  reply?: string;
+  availableModels?: string[];
 }
 
 export interface ChatResult {
