@@ -84,7 +84,9 @@ test("frontend-routes: mobile layout rules and honest agent/model wording (sourc
   // NOTE: no headless browser is available in this environment, so these are
   // static source assertions — they guard the rules/text from regressing but
   // do NOT prove rendered layout at any viewport.
-  const css = readFileSync("public/styles.css", "utf8");
+  // Windows checkouts may use CRLF; normalize so the LF patterns below are
+  // independent of checkout line endings (Windows CI run 52594287961).
+  const css = readFileSync("public/styles.css", "utf8").replaceAll("\r\n", "\n");
   const app = readFileSync("public/app.js", "utf8");
 
   // Tables scroll inside their wrapper instead of overflowing the page.

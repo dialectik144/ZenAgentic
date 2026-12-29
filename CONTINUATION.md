@@ -10,6 +10,14 @@ Last updated: 2026-12-29
 - **Working tree:** clean after the closed-loop commit.
 - **Running process:** the pre-existing ZenAgentic on `http://127.0.0.1:3000` was **left untouched** (OpenCode untouched; existing sessions preserved). Its backend predates schema v6, so success-field persistence/gating there takes effect only after its next restart; the new UI tolerates absent fields meanwhile. All live demonstration below ran on a disposable instance.
 
+## Windows CI CRLF test fix (2026-12-29)
+
+- **Base:** local clean tree at `6ecfb1e` fast-forwarded (no force, no unrelated work touched) to remote `b755567` (audit-only commit) before editing; this fix commits on top of that.
+- **Verified cause (GitHub Actions run `52594287961` on `6ecfb1e`, full job logs inspected):** all three `windows-latest` jobs (Node 22/24/26) passed checkout/setup/`npm ci`/typecheck and failed only `npm test`, 145/146, on `frontend-routes: mobile layout rules…` — its LF-literal regexes (`test/frontend-routes.test.ts`) did not match `public/styles.css` as checked out with CRLF on Windows (repo blob is LF; no `.gitattributes`). `npm run build` was skipped (not failed); no artifact-upload step exists in the workflow. The Node 20 deprecation notices (`actions/checkout@v4`/`setup-node@v4` forced to Node 24) are post-job warnings, not the cause. Ubuntu jobs all passed; the historical Windows-26 failures from run `52520150723` no longer fail.
+- **Fix (test-only, smallest):** the test now reads the CSS with `.replaceAll("\r\n", "\n")`, making all its LF patterns checkout-ending-independent. No application CSS, no `.gitattributes`, no other files changed for the fix itself.
+- **Local checks (this Linux/Termux environment, Node v26.15.1):** `npm run typecheck` pass; affected file `node --test dist/test/frontend-routes.test.js` **2/2 pass**; one-off CRLF simulation confirms the raw CRLF text fails the regex and the normalized text matches and equals the LF original; full `npm test` **146/146 pass**. A fresh CI run on this commit is pending at commit time (result reported separately to the user, not back-written here).
+- **Still unverified:** physical Windows 11 execution and the `docs/WINDOWS.md` first-run checklist, real `.cmd`/`.bat` MCP stdio launch on Windows, and Windows `npm run build` until a green `windows-latest` run shows it. **Windows compatibility is still not claimed.**
+
 ## Phone handoff check (2026-12-29)
 
 - **Git state re-checked first:** branch `master`, HEAD `62bbfdf` (synced with origin at that commit); working tree carries all accumulated milestone work uncommitted — 24 modified tracked files (+2124/−109) and 9 untracked (`src/mcp.ts`, `src/playbooks.ts`, 7 new test files), 0 staged. Nothing was staged, committed, pushed, or reverted in this check.
