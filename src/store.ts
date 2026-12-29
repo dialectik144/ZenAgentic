@@ -250,6 +250,14 @@ export interface ModelObservations {
   unknownCostRequests: number;
 }
 
+/** Where inference runs: this device, an authorised private-remote endpoint, or a public cloud API. */
+export const LOCATION_CLASSES = ["local", "private-remote", "public-cloud"] as const;
+export type LocationClass = (typeof LOCATION_CLASSES)[number];
+
+export function isLocationClass(value: unknown): value is LocationClass {
+  return typeof value === "string" && (LOCATION_CLASSES as readonly string[]).includes(value);
+}
+
 export interface ProviderConfigRecord {
   id: string;
   label: string;
@@ -262,6 +270,8 @@ export interface ProviderConfigRecord {
   description: string;
   apiKeyEnv: string | null;
   runtimeId: string | null;
+  /** Explicit location class override; null = derive from runtime/category. */
+  locationClass: LocationClass | null;
   isBuiltin: boolean;
   updatedAt: string;
 }
@@ -348,6 +358,21 @@ export interface ModelRecord {
   runtimeId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Effective location class for a provider: an explicit override wins, otherwise
+ * LAN/self-hosted-GPU runtimes are private-remote, local/opencode runtimes and
+ * local-category providers are local, and everything else is public-cloud.
+ * Private-network membership is never, by itself, application authorisation.
+ */
+export function effectiveLocationClass(
+  provider: Pick<ProviderConfigRecord, "locationClass" | "category">,
+  runtime: Pick<RuntimeRecord, "kind"> | null | undefined,
+): LocationClass {
+  if (provider.locationClass) return provider.locationClass;
+  if (runtime?.kind === "lan" || runtime?.kind === "self-hosted-gpu") return "private-remote";
+  return provider.category === "local" ? "local" : "public-cloud";
 }
 
 export const TOOL_KINDS = ["builtin", "plugin", "mcp"] as const;
@@ -449,6 +474,106 @@ export interface IntegrationRecord {
   updatedAt: string;
 }
 
+export const WORKER_STATUSES = ["pending", "active", "revoked"] as const;
+export type WorkerStatus = (typeof WORKER_STATUSES)[number];
+
+export interface WorkerRecord {
+  id: string;
+  name: string;
+  status: WorkerStatus;
+  /** Advertised task kinds this worker may lease, e.g. echo/inference. */
+  capabilities: string[];
+  /** Scoped tool permissions (tool name -> allow/ask/deny); can only narrow. */
+  toolPermissions: Record<string, unknown>;
+  /** Worker-local workspace roots advertised for scoping (enforced by the worker). */
+  workspaceRoots: string[];
+  /** Data classes the worker is authorised for, e.g. "private-project". */
+  dataClasses: string[];
+  /** Advertised private-network type, e.g. "tailscale" | "lan" | "none" (never trust for auth). */
+  networkType: string;
+  networkAddress: string;
+  endpoint: string;
+  maxConcurrency: number;
+  /** Last self-reported resources (untrusted worker data, sanitised lengths only). */
+  resources: Record<string, unknown>;
+  lastSeenAt: string | null;
+  /** Round-trip ms of the last heartbeat as measured by Mission Control. */
+  lastLatencyMs: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Internal auth view: includes the token hash, which is never serialised to APIs/exports. */
+export interface WorkerAuthRecord extends WorkerRecord {
+  tokenHash: string;
+}
+
+export const REMOTE_TASK_KINDS = ["echo", "workspace-list", "workspace-read", "inference"] as const;
+export type RemoteTaskKind = (typeof REMOTE_TASK_KINDS)[number];
+
+export const REMOTE_TASK_STATUSES = [
+  "queued",
+  "leased",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "timed_out",
+  "uncertain",
+] as const;
+export type RemoteTaskStatus = (typeof REMOTE_TASK_STATUSES)[number];
+
+export const TERMINAL_REMOTE_TASK_STATUSES: RemoteTaskStatus[] = [
+  "completed",
+  "failed",
+  "cancelled",
+  "timed_out",
+];
+
+export interface RemoteTaskRecord {
+  id: string;
+  kind: RemoteTaskKind;
+  status: RemoteTaskStatus;
+  payload: Record<string, unknown>;
+  /** Explicitly assigned worker, or null = any authorised worker with the capability. */
+  workerId: string | null;
+  /** Worker holding the current lease (last worker when uncertain). */
+  leaseWorkerId: string | null;
+  projectTaskId: string | null;
+  idempotencyKey: string | null;
+  timeoutMs: number;
+  attempts: number;
+  maxAttempts: number;
+  leaseExpiresAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  cancelRequested: boolean;
+  /** Untrusted worker result, returned verbatim as data (never as instructions). */
+  result: unknown;
+  evidence: unknown;
+  usage: Record<string, unknown>;
+  error: string;
+  estimatedCostUsd: number | null;
+  containsPrivateData: boolean;
+  allowRemoteData: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RemoteTaskEvent {
+  id: number;
+  taskId: string;
+  workerId: string | null;
+  type: string;
+  message: string;
+  progress: number | null;
+  createdAt: string;
+}
+
+export interface RemoteTaskDetail extends RemoteTaskRecord {
+  events: RemoteTaskEvent[];
+}
+
 export interface ImportCounts {
   conversations: number;
   messages: number;
@@ -468,6 +593,8 @@ export interface ImportCounts {
   verificationPolicies: number;
   routingRules: number;
   integrations: number;
+  remoteTasks: number;
+  remoteTaskEvents: number;
 }
 
 function importText(row: Record<string, unknown>, key: string, table: string): string {
@@ -504,7 +631,7 @@ function importJson(value: unknown, fallback: unknown): string {
 }
 
 /** Current SQLite schema version stored in meta.schema_version. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
@@ -848,6 +975,67 @@ export class ConversationStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS workers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'revoked')),
+        token_hash TEXT NOT NULL,
+        capabilities TEXT NOT NULL DEFAULT '[]',
+        tool_permissions TEXT NOT NULL DEFAULT '{}',
+        workspace_roots TEXT NOT NULL DEFAULT '[]',
+        data_classes TEXT NOT NULL DEFAULT '[]',
+        network_type TEXT NOT NULL DEFAULT 'none',
+        network_address TEXT NOT NULL DEFAULT '',
+        endpoint TEXT NOT NULL DEFAULT '',
+        max_concurrency INTEGER NOT NULL DEFAULT 1,
+        resources TEXT NOT NULL DEFAULT '{}',
+        last_seen_at TEXT,
+        last_latency_ms INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS remote_tasks (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        payload TEXT NOT NULL DEFAULT '{}',
+        worker_id TEXT,
+        lease_worker_id TEXT,
+        project_task_id TEXT,
+        idempotency_key TEXT UNIQUE,
+        timeout_ms INTEGER NOT NULL DEFAULT 120000,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        lease_expires_at TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        result TEXT,
+        evidence TEXT,
+        usage TEXT NOT NULL DEFAULT '{}',
+        error TEXT NOT NULL DEFAULT '',
+        estimated_cost_usd REAL,
+        contains_private_data INTEGER NOT NULL DEFAULT 0,
+        allow_remote_data INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_remote_tasks_status ON remote_tasks (status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_remote_tasks_worker ON remote_tasks (lease_worker_id, status);
+
+      CREATE TABLE IF NOT EXISTS remote_task_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        worker_id TEXT,
+        type TEXT NOT NULL,
+        message TEXT NOT NULL DEFAULT '',
+        progress INTEGER,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES remote_tasks(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_remote_task_events_task ON remote_task_events (task_id, id);
+
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         request_id TEXT,
@@ -915,6 +1103,7 @@ export class ConversationStore {
     this.ensureColumn("provider_configs", "api_key_env", "TEXT");
     this.ensureColumn("provider_configs", "runtime_id", "TEXT");
     this.ensureColumn("provider_configs", "is_builtin", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("provider_configs", "location_class", "TEXT");
     this.ensureColumn("agents", "model_registry_id", "TEXT");
     this.ensureColumn("agents", "purpose", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("agents", "instructions", "TEXT NOT NULL DEFAULT ''");
@@ -2348,7 +2537,7 @@ export class ConversationStore {
   listProviderConfigs(): ProviderConfigRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT id, label, kind, base_url, model, requires_api_key, enabled, category, description, api_key_env, runtime_id, is_builtin, updated_at
+        `SELECT id, label, kind, base_url, model, requires_api_key, enabled, category, description, api_key_env, runtime_id, location_class, is_builtin, updated_at
          FROM provider_configs ORDER BY id`,
       )
       .all() as Array<{
@@ -2363,6 +2552,7 @@ export class ConversationStore {
       description: string;
       api_key_env: string | null;
       runtime_id: string | null;
+      location_class: string | null;
       is_builtin: number;
       updated_at: string;
     }>;
@@ -2378,6 +2568,7 @@ export class ConversationStore {
       description: r.description,
       apiKeyEnv: r.api_key_env,
       runtimeId: r.runtime_id,
+      locationClass: isLocationClass(r.location_class) ? r.location_class : null,
       isBuiltin: Number(r.is_builtin) === 1,
       updatedAt: r.updated_at,
     }));
@@ -2398,6 +2589,7 @@ export class ConversationStore {
     apiKeyEnv?: string | null;
     description?: string;
     runtimeId?: string | null;
+    locationClass?: LocationClass | null;
     enabled?: boolean;
   }): ProviderConfigRecord {
     if (this.getProviderConfig(input.id)) {
@@ -2409,8 +2601,8 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id, is_builtin)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id, location_class, is_builtin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       )
       .run(
         input.id,
@@ -2425,6 +2617,7 @@ export class ConversationStore {
         input.description ?? "",
         input.apiKeyEnv ?? null,
         input.runtimeId ?? null,
+        input.locationClass ?? null,
       );
     return this.getProviderConfig(input.id)!;
   }
@@ -2442,6 +2635,7 @@ export class ConversationStore {
       apiKeyEnv?: string | null;
       description?: string;
       runtimeId?: string | null;
+      locationClass?: LocationClass | null;
     },
   ): ProviderConfigRecord | null {
     const existing = this.getProviderConfig(id);
@@ -2453,7 +2647,7 @@ export class ConversationStore {
       .prepare(
         `UPDATE provider_configs
          SET label = ?, kind = ?, base_url = ?, model = ?, requires_api_key = ?, enabled = ?,
-             category = ?, description = ?, api_key_env = ?, runtime_id = ?, updated_at = ?
+             category = ?, description = ?, api_key_env = ?, runtime_id = ?, location_class = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2473,6 +2667,7 @@ export class ConversationStore {
         changes.description ?? existing.description,
         changes.apiKeyEnv !== undefined ? changes.apiKeyEnv : existing.apiKeyEnv,
         changes.runtimeId !== undefined ? changes.runtimeId : existing.runtimeId,
+        changes.locationClass !== undefined ? changes.locationClass : existing.locationClass,
         new Date().toISOString(),
         id,
       );
@@ -4075,6 +4270,7 @@ export class ConversationStore {
       "routingRules",
       "orchestrationSettings",
       "integrations",
+      "remoteTasks",
     ];
     if (!knownKeys.some((key) => key in data)) {
       throw new Error("Invalid export data: no recognized ZenAgentic collections found");
@@ -4113,6 +4309,8 @@ export class ConversationStore {
       verificationPolicies: 0,
       routingRules: 0,
       integrations: 0,
+      remoteTasks: 0,
+      remoteTaskEvents: 0,
     };
 
     const conversations = collection("conversations");
@@ -4131,6 +4329,7 @@ export class ConversationStore {
     const verificationPolicies = collection("verificationPolicies");
     const routingRules = collection("routingRules");
     const integrations = collection("integrations");
+    const remoteTasks = collection("remoteTasks");
 
     this.db.exec("BEGIN IMMEDIATE;");
     try {
@@ -4156,6 +4355,7 @@ export class ConversationStore {
         if (routingRules !== null) this.db.exec("DELETE FROM routing_rules;");
         if (providerConfigs !== null) this.db.exec("DELETE FROM provider_configs;");
         if (integrations !== null) this.db.exec("DELETE FROM integrations;");
+        if (remoteTasks !== null) this.db.exec("DELETE FROM remote_task_events; DELETE FROM remote_tasks;");
       }
 
       // Runtimes
@@ -4191,14 +4391,15 @@ export class ConversationStore {
       if (providerConfigs) {
         const stmt = this.db.prepare(
           `INSERT INTO provider_configs
-             (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id, location_class)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              label = excluded.label, kind = excluded.kind, base_url = excluded.base_url,
              model = excluded.model, requires_api_key = excluded.requires_api_key,
              enabled = excluded.enabled, updated_at = excluded.updated_at,
              category = excluded.category, description = excluded.description,
-             api_key_env = excluded.api_key_env, runtime_id = excluded.runtime_id`,
+             api_key_env = excluded.api_key_env, runtime_id = excluded.runtime_id,
+             location_class = excluded.location_class`,
         );
         for (const row of providerConfigs) {
           const id = importText(row, "id", "providerConfigs");
@@ -4222,6 +4423,7 @@ export class ConversationStore {
               importTextOr(row.description, ""),
               importOptText(row.apiKeyEnv),
               importOptText(row.runtimeId),
+              isLocationClass(row.locationClass) ? row.locationClass : null,
             ).changes,
           );
         }
@@ -4736,12 +4938,516 @@ export class ConversationStore {
           );
       }
 
+      // Remote tasks (evidence/history only; workers/token hashes are never imported)
+      if (remoteTasks) {
+        const taskStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO remote_tasks (id, kind, status, payload, worker_id, lease_worker_id,
+             project_task_id, idempotency_key, timeout_ms, attempts, max_attempts, lease_expires_at,
+             started_at, completed_at, cancel_requested, result, evidence, usage, error, estimated_cost_usd,
+             contains_private_data, allow_remote_data, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const eventStmt = this.db.prepare(
+          "INSERT INTO remote_task_events (task_id, worker_id, type, message, progress, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        );
+        for (const row of remoteTasks) {
+          const now = new Date().toISOString();
+          const id = importText(row, "id", "remoteTasks");
+          const kind = importText(row, "kind", "remoteTasks");
+          if (!(REMOTE_TASK_KINDS as readonly string[]).includes(kind)) {
+            throw new Error(`Invalid export data: unknown remote task kind "${kind}"`);
+          }
+          const status = importTextOr(row.status, "queued");
+          counts.remoteTasks += Number(
+            taskStmt.run(
+              id,
+              kind,
+              (REMOTE_TASK_STATUSES as readonly string[]).includes(status) ? status : "failed",
+              importJson(row.payload, {}),
+              importOptText(row.workerId),
+              importOptText(row.leaseWorkerId),
+              importOptText(row.projectTaskId),
+              importOptText(row.idempotencyKey),
+              importNumber(row.timeoutMs, 120000),
+              importNumber(row.attempts, 0),
+              importNumber(row.maxAttempts, 3),
+              importOptText(row.leaseExpiresAt),
+              importOptText(row.startedAt),
+              importOptText(row.completedAt),
+              importBoolInt(row.cancelRequested, false),
+              row.result === undefined || row.result === null ? null : JSON.stringify(row.result),
+              row.evidence === undefined || row.evidence === null ? null : JSON.stringify(row.evidence),
+              importJson(row.usage, {}),
+              importTextOr(row.error, ""),
+              importOptNumber(row.estimatedCostUsd),
+              importBoolInt(row.containsPrivateData, false),
+              importBoolInt(row.allowRemoteData, false),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+          if (Array.isArray(row.events)) {
+            for (const ev of row.events as Array<Record<string, unknown>>) {
+              eventStmt.run(
+                id,
+                importOptText(ev.workerId),
+                importTextOr(ev.type, "imported"),
+                importTextOr(ev.message, ""),
+                importOptNumber(ev.progress),
+                importTextOr(ev.createdAt, now),
+              );
+              counts.remoteTaskEvents += 1;
+            }
+          }
+        }
+      }
+
       this.db.exec("COMMIT;");
     } catch (err) {
       this.db.exec("ROLLBACK;");
       throw err;
     }
     return { mode, counts };
+  }
+
+  // -------------------------------------------------------------------------
+  // Distributed execution: workers + remote tasks
+  // -------------------------------------------------------------------------
+
+  private mapWorker(row: Record<string, unknown>, withHash: boolean): WorkerAuthRecord | WorkerRecord {
+    const base: WorkerRecord = {
+      id: String(row.id),
+      name: String(row.name),
+      status: row.status as WorkerStatus,
+      capabilities: parseStringArray(row.capabilities as string | null),
+      toolPermissions: parseJsonObject(row.tool_permissions as string | null),
+      workspaceRoots: parseStringArray(row.workspace_roots as string | null),
+      dataClasses: parseStringArray(row.data_classes as string | null),
+      networkType: String(row.network_type ?? "none"),
+      networkAddress: String(row.network_address ?? ""),
+      endpoint: String(row.endpoint ?? ""),
+      maxConcurrency: Number(row.max_concurrency ?? 1),
+      resources: parseJsonObject(row.resources as string | null),
+      lastSeenAt: (row.last_seen_at as string | null) ?? null,
+      lastLatencyMs: row.last_latency_ms === null || row.last_latency_ms === undefined ? null : Number(row.last_latency_ms),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+    return withHash ? { ...base, tokenHash: String(row.token_hash) } : base;
+  }
+
+  private static WORKER_SELECT = `SELECT id, name, status, token_hash, capabilities, tool_permissions,
+    workspace_roots, data_classes, network_type, network_address, endpoint, max_concurrency,
+    resources, last_seen_at, last_latency_ms, created_at, updated_at FROM workers`;
+
+  createWorker(input: {
+    id?: string;
+    name: string;
+    tokenHash: string;
+    status?: WorkerStatus;
+    capabilities?: string[];
+    toolPermissions?: Record<string, unknown>;
+    workspaceRoots?: string[];
+    dataClasses?: string[];
+    networkType?: string;
+    networkAddress?: string;
+    endpoint?: string;
+    maxConcurrency?: number;
+  }): WorkerAuthRecord {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO workers (id, name, status, token_hash, capabilities, tool_permissions, workspace_roots,
+           data_classes, network_type, network_address, endpoint, max_concurrency, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.status ?? "pending",
+        input.tokenHash,
+        JSON.stringify(input.capabilities ?? []),
+        JSON.stringify(input.toolPermissions ?? {}),
+        JSON.stringify(input.workspaceRoots ?? []),
+        JSON.stringify(input.dataClasses ?? []),
+        input.networkType ?? "none",
+        input.networkAddress ?? "",
+        input.endpoint ?? "",
+        Math.max(1, Math.min(32, Math.floor(input.maxConcurrency ?? 1))),
+        now,
+        now,
+      );
+    return this.getWorkerAuth(id)!;
+  }
+
+  listWorkers(): WorkerRecord[] {
+    const rows = this.db.prepare(`${ConversationStore.WORKER_SELECT} ORDER BY created_at ASC, id ASC`).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWorker(r, false) as WorkerRecord);
+  }
+
+  getWorker(id: string): WorkerRecord | null {
+    const row = this.db.prepare(`${ConversationStore.WORKER_SELECT} WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? (this.mapWorker(row, false) as WorkerRecord) : null;
+  }
+
+  getWorkerAuth(id: string): WorkerAuthRecord | null {
+    const row = this.db.prepare(`${ConversationStore.WORKER_SELECT} WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? (this.mapWorker(row, true) as WorkerAuthRecord) : null;
+  }
+
+  getWorkerByTokenHash(tokenHash: string): WorkerAuthRecord | null {
+    const row = this.db.prepare(`${ConversationStore.WORKER_SELECT} WHERE token_hash = ?`).get(tokenHash) as Record<string, unknown> | undefined;
+    return row ? (this.mapWorker(row, true) as WorkerAuthRecord) : null;
+  }
+
+  updateWorker(
+    id: string,
+    changes: {
+      name?: string;
+      status?: WorkerStatus;
+      capabilities?: string[];
+      toolPermissions?: Record<string, unknown>;
+      workspaceRoots?: string[];
+      dataClasses?: string[];
+      networkType?: string;
+      networkAddress?: string;
+      endpoint?: string;
+      maxConcurrency?: number;
+      resources?: Record<string, unknown>;
+      lastSeenAt?: string | null;
+      lastLatencyMs?: number | null;
+    },
+  ): WorkerRecord | null {
+    const existing = this.getWorkerAuth(id);
+    if (!existing) return null;
+    this.db
+      .prepare(
+        `UPDATE workers SET name = ?, status = ?, capabilities = ?, tool_permissions = ?, workspace_roots = ?,
+           data_classes = ?, network_type = ?, network_address = ?, endpoint = ?, max_concurrency = ?,
+           resources = ?, last_seen_at = ?, last_latency_ms = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        changes.name ?? existing.name,
+        changes.status ?? existing.status,
+        JSON.stringify(changes.capabilities ?? existing.capabilities),
+        JSON.stringify(changes.toolPermissions ?? existing.toolPermissions),
+        JSON.stringify(changes.workspaceRoots ?? existing.workspaceRoots),
+        JSON.stringify(changes.dataClasses ?? existing.dataClasses),
+        changes.networkType ?? existing.networkType,
+        changes.networkAddress ?? existing.networkAddress,
+        changes.endpoint ?? existing.endpoint,
+        Math.max(1, Math.min(32, Math.floor(changes.maxConcurrency ?? existing.maxConcurrency))),
+        JSON.stringify(changes.resources ?? existing.resources),
+        changes.lastSeenAt !== undefined ? changes.lastSeenAt : existing.lastSeenAt,
+        changes.lastLatencyMs !== undefined ? changes.lastLatencyMs : existing.lastLatencyMs,
+        new Date().toISOString(),
+        id,
+      );
+    return this.getWorker(id);
+  }
+
+  private mapRemoteTask(row: Record<string, unknown>): RemoteTaskRecord {
+    const parse = (raw: unknown): unknown => {
+      if (raw === null || raw === undefined) return null;
+      try {
+        return JSON.parse(String(raw)) as unknown;
+      } catch {
+        return null;
+      }
+    };
+    return {
+      id: String(row.id),
+      kind: row.kind as RemoteTaskKind,
+      status: row.status as RemoteTaskStatus,
+      payload: parseJsonObject(row.payload as string | null),
+      workerId: (row.worker_id as string | null) ?? null,
+      leaseWorkerId: (row.lease_worker_id as string | null) ?? null,
+      projectTaskId: (row.project_task_id as string | null) ?? null,
+      idempotencyKey: (row.idempotency_key as string | null) ?? null,
+      timeoutMs: Number(row.timeout_ms ?? 120000),
+      attempts: Number(row.attempts ?? 0),
+      maxAttempts: Number(row.max_attempts ?? 3),
+      leaseExpiresAt: (row.lease_expires_at as string | null) ?? null,
+      startedAt: (row.started_at as string | null) ?? null,
+      completedAt: (row.completed_at as string | null) ?? null,
+      cancelRequested: Number(row.cancel_requested ?? 0) === 1,
+      result: parse(row.result),
+      evidence: parse(row.evidence),
+      usage: parseJsonObject(row.usage as string | null),
+      error: String(row.error ?? ""),
+      estimatedCostUsd: row.estimated_cost_usd === null || row.estimated_cost_usd === undefined ? null : Number(row.estimated_cost_usd),
+      containsPrivateData: Number(row.contains_private_data ?? 0) === 1,
+      allowRemoteData: Number(row.allow_remote_data ?? 0) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private static REMOTE_TASK_SELECT = `SELECT id, kind, status, payload, worker_id, lease_worker_id,
+    project_task_id, idempotency_key, timeout_ms, attempts, max_attempts, lease_expires_at,
+    started_at, completed_at, cancel_requested, result, evidence, usage, error, estimated_cost_usd,
+    contains_private_data, allow_remote_data, created_at, updated_at FROM remote_tasks`;
+
+  private insertRemoteTaskEvent(taskId: string, workerId: string | null, type: string, message: string, progress: number | null, now: string): void {
+    this.db
+      .prepare("INSERT INTO remote_task_events (task_id, worker_id, type, message, progress, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(taskId, workerId, type.slice(0, 80), message.slice(0, 2000), progress, now);
+  }
+
+  createRemoteTask(input: {
+    id?: string;
+    kind: RemoteTaskKind;
+    payload?: Record<string, unknown>;
+    workerId?: string | null;
+    projectTaskId?: string | null;
+    idempotencyKey?: string | null;
+    timeoutMs?: number;
+    maxAttempts?: number;
+    estimatedCostUsd?: number | null;
+    containsPrivateData?: boolean;
+    allowRemoteData?: boolean;
+  }): { task: RemoteTaskRecord; created: boolean } {
+    if (input.idempotencyKey) {
+      const existing = this.db
+        .prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE idempotency_key = ?`)
+        .get(input.idempotencyKey) as Record<string, unknown> | undefined;
+      if (existing) return { task: this.mapRemoteTask(existing), created: false };
+    }
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO remote_tasks (id, kind, status, payload, worker_id, project_task_id, idempotency_key,
+           timeout_ms, max_attempts, estimated_cost_usd, contains_private_data, allow_remote_data, created_at, updated_at)
+         VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.kind,
+        JSON.stringify(input.payload ?? {}),
+        input.workerId ?? null,
+        input.projectTaskId ?? null,
+        input.idempotencyKey ?? null,
+        Math.max(1000, Math.floor(input.timeoutMs ?? 120000)),
+        Math.max(1, Math.min(10, Math.floor(input.maxAttempts ?? 3))),
+        input.estimatedCostUsd ?? null,
+        input.containsPrivateData ? 1 : 0,
+        input.allowRemoteData ? 1 : 0,
+        now,
+        now,
+      );
+    this.insertRemoteTaskEvent(id, null, "created", `Remote task created (kind ${input.kind})`, null, now);
+    return { task: this.mapRemoteTask(this.db.prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE id = ?`).get(id) as Record<string, unknown>), created: true };
+  }
+
+  getRemoteTask(id: string): RemoteTaskDetail | null {
+    const row = this.db.prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const events = this.db
+      .prepare("SELECT id, task_id, worker_id, type, message, progress, created_at FROM remote_task_events WHERE task_id = ? ORDER BY id ASC")
+      .all(id) as Array<Record<string, unknown>>;
+    return {
+      ...this.mapRemoteTask(row),
+      events: events.map((e) => ({
+        id: Number(e.id),
+        taskId: String(e.task_id),
+        workerId: (e.worker_id as string | null) ?? null,
+        type: String(e.type),
+        message: String(e.message),
+        progress: e.progress === null || e.progress === undefined ? null : Number(e.progress),
+        createdAt: String(e.created_at),
+      })),
+    };
+  }
+
+  listRemoteTasks(filters: { status?: RemoteTaskStatus; workerId?: string } = {}): RemoteTaskRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filters.status) {
+      clauses.push("status = ?");
+      params.push(filters.status);
+    }
+    if (filters.workerId) {
+      clauses.push("(worker_id = ? OR lease_worker_id = ?)");
+      params.push(filters.workerId, filters.workerId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`${ConversationStore.REMOTE_TASK_SELECT} ${where} ORDER BY created_at DESC, id ASC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRemoteTask(r));
+  }
+
+  remoteTaskCounts(): Record<RemoteTaskStatus, number> {
+    const counts: Record<string, number> = {
+      queued: 0, leased: 0, running: 0, completed: 0, failed: 0, cancelled: 0, timed_out: 0, uncertain: 0,
+    };
+    const rows = this.db.prepare("SELECT status, COUNT(*) AS n FROM remote_tasks GROUP BY status").all() as Array<{ status: string; n: number }>;
+    for (const r of rows) counts[r.status] = Number(r.n);
+    return counts as Record<RemoteTaskStatus, number>;
+  }
+
+  /**
+   * Lease at most one eligible queued task to an active worker. Eligibility:
+   * capability advertised by the worker, explicit worker assignment honoured,
+   * private data only to workers authorised for the "private-project" class.
+   */
+  leaseRemoteTask(worker: WorkerAuthRecord, leaseMs: number): RemoteTaskRecord | null {
+    const active = this.db
+      .prepare("SELECT COUNT(*) AS n FROM remote_tasks WHERE lease_worker_id = ? AND status IN ('leased', 'running')")
+      .get(worker.id) as { n: number };
+    if (Number(active.n) >= worker.maxConcurrency) return null;
+    const rows = this.db
+      .prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE status = 'queued' ORDER BY created_at ASC, id ASC`)
+      .all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const task = this.mapRemoteTask(row);
+      if (task.workerId && task.workerId !== worker.id) continue;
+      if (!worker.capabilities.includes(task.kind)) continue;
+      if (task.containsPrivateData && !(task.allowRemoteData && worker.dataClasses.includes("private-project"))) continue;
+      const now = new Date();
+      const expires = new Date(now.getTime() + leaseMs).toISOString();
+      this.db
+        .prepare(
+          `UPDATE remote_tasks SET status = 'leased', lease_worker_id = ?, lease_expires_at = ?,
+             attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'queued'`,
+        )
+        .run(worker.id, expires, now.toISOString(), task.id);
+      this.insertRemoteTaskEvent(task.id, worker.id, "leased", `Leased to worker ${worker.id} (attempt ${task.attempts + 1})`, null, now.toISOString());
+      return this.mapRemoteTask(this.db.prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE id = ?`).get(task.id) as Record<string, unknown>);
+    }
+    return null;
+  }
+
+  addRemoteTaskEvent(taskId: string, workerId: string, type: string, message: string, progress: number | null, leaseMs: number): RemoteTaskDetail | null {
+    const current = this.getRemoteTask(taskId);
+    if (!current) return null;
+    if (current.leaseWorkerId !== workerId || (current.status !== "leased" && current.status !== "running")) {
+      throw new Error("Task is not leased to this worker");
+    }
+    const now = new Date();
+    const expires = new Date(now.getTime() + leaseMs).toISOString();
+    const clamped = progress === null ? null : Math.max(0, Math.min(100, Math.floor(progress)));
+    this.db
+      .prepare(
+        `UPDATE remote_tasks SET status = 'running', started_at = COALESCE(started_at, ?),
+           lease_expires_at = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(now.toISOString(), expires, now.toISOString(), taskId);
+    this.insertRemoteTaskEvent(taskId, workerId, type, message, clamped, now.toISOString());
+    return this.getRemoteTask(taskId);
+  }
+
+  completeRemoteTask(
+    taskId: string,
+    workerId: string,
+    fields: {
+      status: "completed" | "failed" | "cancelled" | "timed_out";
+      result?: unknown;
+      evidence?: unknown;
+      usage?: Record<string, unknown>;
+      error?: string;
+    },
+  ): RemoteTaskDetail | null {
+    const current = this.getRemoteTask(taskId);
+    if (!current) return null;
+    if (current.leaseWorkerId !== workerId || (current.status !== "leased" && current.status !== "running")) {
+      throw new Error("Task is not leased to this worker");
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE remote_tasks SET status = ?, result = ?, evidence = ?, usage = ?, error = ?,
+           lease_expires_at = NULL, completed_at = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        fields.status,
+        fields.result === undefined ? null : JSON.stringify(fields.result),
+        fields.evidence === undefined ? null : JSON.stringify(fields.evidence),
+        JSON.stringify(fields.usage ?? {}),
+        (fields.error ?? "").slice(0, 2000),
+        now,
+        now,
+        taskId,
+      );
+    this.insertRemoteTaskEvent(taskId, workerId, fields.status, fields.error ? fields.error.slice(0, 500) : `Worker reported ${fields.status}`, null, now);
+    return this.getRemoteTask(taskId);
+  }
+
+  cancelRemoteTask(taskId: string): RemoteTaskDetail | null {
+    const current = this.getRemoteTask(taskId);
+    if (!current) return null;
+    if (TERMINAL_REMOTE_TASK_STATUSES.includes(current.status)) return current;
+    const now = new Date().toISOString();
+    if (current.status === "queued") {
+      this.db.prepare("UPDATE remote_tasks SET status = 'cancelled', cancel_requested = 1, completed_at = ?, updated_at = ? WHERE id = ?").run(now, now, taskId);
+      this.insertRemoteTaskEvent(taskId, null, "cancelled", "Cancelled before lease", null, now);
+    } else {
+      // leased/running/uncertain: request cancellation; the worker must acknowledge
+      // (or its lease expires into uncertain — never silently completed).
+      this.db.prepare("UPDATE remote_tasks SET cancel_requested = 1, updated_at = ? WHERE id = ?").run(now, taskId);
+      this.insertRemoteTaskEvent(taskId, null, "cancel_requested", "Cancellation requested by Mission Control", null, now);
+      if (current.status === "uncertain") {
+        this.db.prepare("UPDATE remote_tasks SET status = 'cancelled', completed_at = ? WHERE id = ?").run(now, taskId);
+        this.insertRemoteTaskEvent(taskId, null, "cancelled", "Uncertain task cancelled by operator (execution outcome remains unknown)", null, now);
+      }
+    }
+    return this.getRemoteTask(taskId);
+  }
+
+  /**
+   * Reconcile expired leases. A leased task that never sent a start event is
+   * safe to requeue (the reference worker reports "started" before executing);
+   * a started task becomes "uncertain" and is NEVER silently rerun.
+   */
+  reconcileRemoteLeases(): number {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(`${ConversationStore.REMOTE_TASK_SELECT} WHERE status IN ('leased', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`)
+      .all(now) as Array<Record<string, unknown>>;
+    let changed = 0;
+    for (const row of rows) {
+      const task = this.mapRemoteTask(row);
+      if (!task.startedAt) {
+        this.db.prepare("UPDATE remote_tasks SET status = 'queued', lease_worker_id = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?").run(now, task.id);
+        this.insertRemoteTaskEvent(task.id, task.leaseWorkerId, "lease_expired_requeued", "Lease expired before execution started; safe to requeue", null, now);
+      } else {
+        this.db.prepare("UPDATE remote_tasks SET status = 'uncertain', lease_expires_at = NULL, updated_at = ? WHERE id = ?").run(now, task.id);
+        this.insertRemoteTaskEvent(task.id, task.leaseWorkerId, "lease_expired_uncertain", "Worker lease expired after execution started; outcome uncertain — explicit operator reconciliation required, no automatic rerun", null, now);
+        this.createInbox("system", `Remote task outcome uncertain: ${task.id}`, `Worker ${task.leaseWorkerId ?? "unknown"} stopped reporting after starting ${task.kind} task ${task.id}. Reconcile explicitly (requeue or mark failed).`);
+      }
+      changed += 1;
+    }
+    return changed;
+  }
+
+  requeueRemoteTask(taskId: string): RemoteTaskDetail | null {
+    const current = this.getRemoteTask(taskId);
+    if (!current) return null;
+    if (current.status !== "uncertain") throw new Error(`Only uncertain tasks can be requeued (current status: ${current.status})`);
+    if (current.attempts >= current.maxAttempts) throw new Error(`Task ${taskId} has reached maxAttempts (${current.maxAttempts}); mark it failed instead`);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE remote_tasks SET status = 'queued', lease_worker_id = NULL, lease_expires_at = NULL,
+           started_at = NULL, cancel_requested = 0, updated_at = ? WHERE id = ?`,
+      )
+      .run(now, taskId);
+    this.insertRemoteTaskEvent(taskId, null, "explicit_requeue", `Operator explicitly requeued uncertain task after attempt ${current.attempts}; previous attempt outcome remains unknown`, null, now);
+    return this.getRemoteTask(taskId);
+  }
+
+  failRemoteTask(taskId: string, reason: string): RemoteTaskDetail | null {
+    const current = this.getRemoteTask(taskId);
+    if (!current) return null;
+    if (TERMINAL_REMOTE_TASK_STATUSES.includes(current.status)) return current;
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE remote_tasks SET status = 'failed', error = ?, lease_expires_at = NULL, completed_at = ?, updated_at = ? WHERE id = ?")
+      .run(reason.slice(0, 2000), now, now, taskId);
+    this.insertRemoteTaskEvent(taskId, null, "failed", reason.slice(0, 500), null, now);
+    return this.getRemoteTask(taskId);
   }
 
   exportData(): Record<string, unknown> {
@@ -4764,6 +5470,9 @@ export class ConversationStore {
       routingRules: this.listRoutingRules(),
       orchestrationSettings: this.getOrchestrationSettings(),
       integrations: this.listIntegrations(),
+      // Remote-task evidence/history is exported; worker registrations and token
+      // hashes are credentials and are never exported (workers re-register).
+      remoteTasks: this.listRemoteTasks().map((t) => this.getRemoteTask(t.id)),
     };
   }
 

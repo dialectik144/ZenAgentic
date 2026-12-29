@@ -192,14 +192,20 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [ ] Measured local inference (quantised model via Ollama/llama.cpp/LM Studio) records load time, TTFT, tokens/sec, peak memory, latency and fixed-task quality on the Windows laptop; no large model downloads in this repository. (Benchmark framework is tested with deterministic fixtures; no real model benchmark run yet.)
 - [x] Documentation reflects the Windows setup, migration procedure, hardware trade-offs and benchmark process.
 
-## 8. Optional private remote orchestration and GPU inference — PLANNED
+## 8. Optional private remote orchestration and GPU inference — IMPLEMENTED LOCALLY (remote deployment unverified)
 **Depends on:** milestones 3–7.
 
 **Implemented foundations**
 - Runtime registry includes `self-hosted-gpu` and `lan` kinds; model registry can reference runtimes; provider configs can point to any OpenAI-compatible base URL.
+- Worker registry + protocol (`src/worker.ts`, `npm run worker`): admin/enrolment registration (pending→approved), hashed per-worker tokens, revocation, capability-scoped leasing, heartbeat/latency, persisted events, cancellation, timeouts, untrusted results/evidence.
+- Distributed reliability: idempotent submission, leases with expiry, `uncertain` outcomes requiring explicit bounded requeue — never silent rerun — plus disconnect recovery and preserved evidence (`test/distributed.test.ts`).
+- Provider location classes (`local`/`private-remote`/`public-cloud`) with privacy-aware routing (`localOnly`/`privacyRestricted` admit only local; explicit `allowPrivateRemote` for private endpoints), readiness endpoint with measured latency, shared budget enforcement for remote tasks.
+- Mission Control Devices view: worker management, explicit task placement, status/latency/capabilities, cancel/reconcile/revoke controls; dashboard device summary; relationship graph worker/remote-task nodes.
+- Documentation: `docs/DISTRIBUTED.md` (Tailscale profile, worker protocol, Hostinger VPS orchestration-only profile with backup/upgrade/rollback), INTEGRATIONS/ARCHITECTURE updates.
 
 **Remaining acceptance criteria**
-- [ ] Hostinger VPS + Tailscale access only when explicitly provisioned by the user (no infrastructure or spending in this repository).
-- [ ] Remote runtime uses private access (Tailscale) and is never exposed publicly; credentials remain in env/runtime files, never in SQLite or Git.
-- [ ] Rentable GPU endpoint can be registered as a runtime/provider and its models enabled/disabled independently.
-- [ ] Usage/cost tracking attributes requests to the remote runtime; spending limits apply.
+- [ ] Hostinger VPS + Tailscale access only when explicitly provisioned by the user (no infrastructure or spending in this repository); profile documented in `docs/DISTRIBUTED.md` §7.
+- [x] Remote endpoints use private access by design (never publicly exposed by the app; no firewall changes); credentials remain in env/worker config, token hashes only in SQLite, never in Git/exports.
+- [x] Rentable/private GPU endpoint can be registered as a runtime/provider (`locationClass: private-remote`) and its models enabled/disabled independently; routing/budget apply.
+- [x] Usage/cost tracking attributes requests to the remote runtime/worker; spending limits apply (submission reservations + recorded worker usage).
+- [ ] Verified remote execution over a real Tailscale/VPS/GPU deployment (blocked on user-provisioned infrastructure + approval; local disposable-process tests pass).

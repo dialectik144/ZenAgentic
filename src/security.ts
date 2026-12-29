@@ -44,6 +44,16 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
 }
 
 /**
+ * Worker-authenticated routes are exempt from the single-user Mission Control
+ * token: they authenticate with a per-worker token (validated in the server),
+ * and enrolment uses a separate enrolment token. Host/origin checks still apply.
+ */
+export function isWorkerAuthPath(pathname: string): boolean {
+  if (pathname === "/api/workers/register") return true;
+  return /^\/api\/workers\/[^/]+\/(heartbeat|tasks\/lease|tasks\/[^/]+\/(events|result|cancel-check))$/.test(pathname);
+}
+
+/**
  * Pure request guard evaluated before API routing:
  * 1. Host allowlist (localhost unless ALLOW_NON_LOOPBACK=true)
  * 2. Origin / Sec-Fetch-Site checks for state-changing methods
@@ -84,7 +94,7 @@ export function checkRequestSecurity(
     }
   }
 
-  if (options.authToken && pathname.startsWith("/api/")) {
+  if (options.authToken && pathname.startsWith("/api/") && !isWorkerAuthPath(pathname)) {
     const authHeader =
       typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const tokenHeader =

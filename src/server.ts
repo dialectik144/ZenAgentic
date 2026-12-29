@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -33,6 +33,7 @@ import {
   applySecurityHeaders,
   checkRequestSecurity,
   isLoopbackHostname,
+  timingSafeEqualStrings,
 } from "./security.js";
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
@@ -40,16 +41,23 @@ import {
   AGENT_MEMORY_ACCESS,
   AGENT_ROLES,
   ConversationStore,
+  effectiveLocationClass,
   INTEGRATION_KINDS,
   isAgentRole,
+  isLocationClass,
   isMemoryVisibility,
   isTaskStatus,
+  LOCATION_CLASSES,
+  REMOTE_TASK_KINDS,
+  REMOTE_TASK_STATUSES,
   ROUTING_STRATEGIES,
   RUNTIME_KINDS,
   SCHEMA_VERSION,
   TASK_STATUSES,
+  TERMINAL_REMOTE_TASK_STATUSES,
   TOOL_KINDS,
   VERIFICATION_TRIGGERS,
+  WORKER_STATUSES,
 } from "./store.js";
 import type {
   Agent,
@@ -57,11 +65,15 @@ import type {
   AgentRole,
   CodingSessionRecord,
   IntegrationKind,
+  LocationClass,
   ModelRecord,
   ProviderConfigRecord,
+  RemoteTaskKind,
   RoutingStrategy,
   RuntimeKind,
   Task,
+  WorkerAuthRecord,
+  WorkerStatus,
   TaskDetail,
   TaskStatus,
   ToolKind,
@@ -270,6 +282,18 @@ function parseRoutingStrategy(value: unknown, fallback: RoutingStrategy): Routin
   return value as RoutingStrategy;
 }
 
+function parseLocationClassField(body: Record<string, unknown>): LocationClass | null | undefined {
+  if (body.locationClass === undefined) return undefined;
+  if (body.locationClass === null || body.locationClass === "") return null;
+  if (!isLocationClass(body.locationClass)) {
+    throw new ProviderError(
+      `Field "locationClass" must be one of: ${LOCATION_CLASSES.join(", ")} (or null to derive from runtime)`,
+      400,
+    );
+  }
+  return body.locationClass;
+}
+
 function parseRouteRequirements(raw: unknown): Record<string, unknown> {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -281,6 +305,7 @@ function parseRouteRequirements(raw: unknown): Record<string, unknown> {
     "needsStructuredOutput",
     "localOnly",
     "privacyRestricted",
+    "allowPrivateRemote",
   ]) {
     if (obj[key] !== undefined && typeof obj[key] !== "boolean") {
       throw new ProviderError(`Field "requirements.${key}" must be a boolean`, 400);
@@ -768,6 +793,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       description: p.description,
       kind: p.kind,
       category: p.category,
+      locationClass: effectiveLocationClass(p, p.runtime),
       model: p.model,
       baseUrl: p.baseUrl,
       available: p.available,
@@ -793,6 +819,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const resolvedProvider = resolveProvider(model.providerId);
     const runtimeId = model.runtimeId ?? provider?.runtimeId ?? null;
     const runtime = runtimeId ? store.getRuntime(runtimeId) : null;
+    const locationClass: LocationClass = provider
+      ? effectiveLocationClass(provider, runtime)
+      : "local";
     const price = resolveModelPrice(model, model.modelId, config.pricing);
     return {
       ...model,
@@ -824,6 +853,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             source: price.source,
           }
         : null,
+      locationClass,
       observations: store.getModelObservations(model.providerId, model.modelId),
     };
   }
@@ -851,6 +881,78 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         : null,
     };
   };
+
+  // --- Distributed execution helpers -------------------------------------
+  const WORKER_ONLINE_WINDOW_MS = 90_000;
+
+  function hashWorkerToken(token: string): string {
+    return createHash("sha256").update(token, "utf8").digest("hex");
+  }
+
+  function generateWorkerToken(): string {
+    return randomBytes(32).toString("base64url");
+  }
+
+  function enrichWorker(worker: ReturnType<ConversationStore["getWorker"]> & object) {
+    const online =
+      worker.status === "active" &&
+      worker.lastSeenAt !== null &&
+      Date.now() - new Date(worker.lastSeenAt).getTime() < WORKER_ONLINE_WINDOW_MS;
+    const activeTaskCount = store
+      .listRemoteTasks({ workerId: worker.id })
+      .filter((t) => t.status === "leased" || t.status === "running").length;
+    return { ...worker, online, activeTaskCount };
+  }
+
+  function parseWorkerCapabilities(body: Record<string, unknown>): string[] | undefined {
+    if (body.capabilities === undefined) return undefined;
+    if (!Array.isArray(body.capabilities) || !body.capabilities.every((v) => typeof v === "string")) {
+      throw new ProviderError('Field "capabilities" must be an array of strings', 400);
+    }
+    const cleaned = [...new Set((body.capabilities as string[]).map((v) => v.trim()).filter(Boolean))];
+    for (const cap of cleaned) {
+      if (!(REMOTE_TASK_KINDS as readonly string[]).includes(cap)) {
+        throw new ProviderError(
+          `Unknown worker capability "${cap}". Supported: ${REMOTE_TASK_KINDS.join(", ")}`,
+          400,
+        );
+      }
+    }
+    if (cleaned.length > 20) throw new ProviderError('Field "capabilities" can have at most 20 entries', 400);
+    return cleaned;
+  }
+
+  function parseWorkerCreateBody(body: Record<string, unknown>) {
+    return {
+      name: getString(body, "name", { required: true, max: 120 })!,
+      capabilities: parseWorkerCapabilities(body) ?? [],
+      toolPermissions: getObjectField(body, "toolPermissions") ?? {},
+      workspaceRoots: getStringArray(body, "workspaceRoots") ?? [],
+      dataClasses: getStringArray(body, "dataClasses") ?? [],
+      networkType: getString(body, "networkType", { max: 40 }) ?? "none",
+      networkAddress: getString(body, "networkAddress", { max: 500 }) ?? "",
+      endpoint: getString(body, "endpoint", { max: 500 }) ?? "",
+      maxConcurrency:
+        getNumberField(body, "maxConcurrency", { min: 1, max: 32, integer: true }) ?? 1,
+    };
+  }
+
+  /** Authenticate a worker by its per-worker token. Returns the record or null. */
+  function authenticateWorker(req: IncomingMessage, workerId: string): WorkerAuthRecord | null {
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    const tokenHeader =
+      typeof req.headers["x-zenagentic-worker-token"] === "string"
+        ? (req.headers["x-zenagentic-worker-token"] as string)
+        : "";
+    let provided = "";
+    if (authHeader.toLowerCase().startsWith("bearer ")) provided = authHeader.slice(7).trim();
+    else if (tokenHeader) provided = tokenHeader.trim();
+    if (!provided) return null;
+    const worker = store.getWorkerAuth(workerId);
+    if (!worker || worker.status === "revoked") return null;
+    if (!timingSafeEqualStrings(hashWorkerToken(provided), worker.tokenHash)) return null;
+    return worker;
+  }
 
   async function getCodingOptions(client: OpenCodeClient, directory: string) {
     const [modelsResp, agentsResp, defaultResp, providersResp] = await Promise.all([
@@ -1300,6 +1402,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (localOnly !== undefined) requirements.localOnly = localOnly;
     const privacyRestricted = boolFrom("privacyRestricted");
     if (privacyRestricted !== undefined) requirements.privacyRestricted = privacyRestricted;
+    const allowPrivateRemote = boolFrom("allowPrivateRemote");
+    if (allowPrivateRemote !== undefined) requirements.allowPrivateRemote = allowPrivateRemote;
     const minCtxRaw =
       params.minContextTokens !== undefined ? params.minContextTokens : ruleReq.minContextTokens;
     if (minCtxRaw !== undefined && minCtxRaw !== null && minCtxRaw !== "") {
@@ -1375,6 +1479,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             description: "Missing provider",
             apiKeyEnv: null,
             runtimeId: null,
+            locationClass: null,
             isBuiltin: false,
             updatedAt: "",
             available: false,
@@ -1810,6 +1915,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         });
       }
     }
+    const workers = store.listWorkers();
+    const remoteTasks = store.listRemoteTasks();
+    for (const remoteTask of remoteTasks) {
+      const workerId = remoteTask.workerId ?? remoteTask.leaseWorkerId;
+      if (workerId && workers.some((w) => w.id === workerId)) {
+        add(`remote_task:${remoteTask.id}`, `worker:${workerId}`, "assigned_to", { status: remoteTask.status });
+      }
+      if (remoteTask.projectTaskId && tasks.some((t) => t.id === remoteTask.projectTaskId)) {
+        add(`remote_task:${remoteTask.id}`, `task:${remoteTask.projectTaskId}`, "executes_for");
+      }
+    }
     for (const integration of integrations) {
       if (typeof integration.config.providerId === "string") {
         add(`integration:${integration.id}`, `provider:${integration.config.providerId}`, "references_provider");
@@ -1829,6 +1945,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         memories: memories.map((m) => ({ id: m.id, title: m.title, projectId: m.projectId, visibility: m.visibility })),
         tasks: tasks.map((t) => ({ id: t.id, title: t.title, status: t.status, parentTaskId: t.parentTaskId })),
         integrations: integrations.map((i) => ({ id: i.id, name: i.name, kind: i.kind, enabled: i.enabled, lastState: i.lastState })),
+        workers: workers.map((w) => ({ id: w.id, name: w.name, status: w.status, capabilities: w.capabilities, networkType: w.networkType })),
+        remoteTasks: remoteTasks.map((t) => ({ id: t.id, kind: t.kind, status: t.status, workerId: t.workerId ?? t.leaseWorkerId, projectTaskId: t.projectTaskId })),
       },
       links,
     };
@@ -2534,7 +2652,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
-    const providerAction = /^\/api\/providers\/([^/]+)\/(test|status|infer)$/.exec(path);
+    const providerAction = /^\/api\/providers\/([^/]+)\/(test|status|infer|readiness)$/.exec(path);
     if (providerAction) {
       const providerId = decodeParam(providerAction[1]!);
       const action = providerAction[2]!;
@@ -2609,6 +2727,24 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         return;
       }
+      if (action === "readiness") {
+        const startedAt = Date.now();
+        const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+        sendJson(res, 200, {
+          providerId: provider.id,
+          label: provider.label,
+          locationClass: effectiveLocationClass(provider, provider.runtime),
+          runtimeId: provider.runtimeId,
+          enabled: provider.enabled,
+          available: provider.available,
+          latencyMs: Date.now() - startedAt,
+          ...status,
+          // Readiness here is a free connection/model check only; inferenceReady
+          // stays false until a real Test Prompt reply (see /infer).
+          inferenceReady: false,
+        });
+        return;
+      }
       sendJson(res, 200, await testProviderConnection(toProviderConfig(provider), fetchImpl));
       return;
     }
@@ -2631,6 +2767,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         routingRules: store.listRoutingRules(),
         orchestration: store.getOrchestrationSettings(),
         integrations: store.listIntegrations(),
+        workers: store.listWorkers().map(enrichWorker),
+        remoteTaskCounts: store.remoteTaskCounts(),
       });
       return;
     }
@@ -2694,6 +2832,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
       }
       const enabled = getBooleanField(body, "enabled");
+      const locationClass = parseLocationClassField(body);
       let created;
       try {
         created = store.createProviderConfig({
@@ -2707,6 +2846,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           apiKeyEnv,
           description,
           runtimeId,
+          locationClass,
           enabled,
         });
       } catch (err) {
@@ -2816,6 +2956,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
           }
           changes.runtimeId = runtimeId;
+        }
+        if (body.locationClass !== undefined) {
+          changes.locationClass = parseLocationClassField(body);
         }
         sendJson(res, 200, store.updateProviderConfig(id, changes));
         return;
@@ -3620,6 +3763,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     // --- Dashboard ------------------------------------------------------
     if (path === "/api/dashboard" && method === "GET") {
       await reconcileTaskExecutions();
+      store.reconcileRemoteLeases();
       const usage = store.usageSummary();
       const counts = store.dashboardCounts();
       const inbox = store.listInbox();
@@ -3652,8 +3796,452 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         },
         recentErrors: store.listErrors(5),
         errorCount: store.errorCount(),
+        devices: (() => {
+          const workers = store.listWorkers().map(enrichWorker);
+          return {
+            workers,
+            onlineWorkers: workers.filter((w) => w.online).length,
+            remoteTasks: store.listRemoteTasks().slice(0, 10),
+            remoteTaskCounts: store.remoteTaskCounts(),
+          };
+        })(),
       });
       return;
+    }
+
+    // --- Distributed execution: workers + remote tasks -------------------
+    // Worker-authenticated routes (per-worker token; see isWorkerAuthPath):
+    if (path === "/api/workers/register" && method === "POST") {
+      if (!config.workerEnrolmentToken) {
+        sendJson(res, 503, {
+          error:
+            "Worker self-registration is disabled. Set ZENAGENTIC_WORKER_ENROLMENT_TOKEN on Mission Control, or create the worker from the Devices view (admin).",
+        });
+        return;
+      }
+      const enrolProvided =
+        typeof req.headers["x-zenagentic-enrolment-token"] === "string"
+          ? (req.headers["x-zenagentic-enrolment-token"] as string).trim()
+          : "";
+      if (!enrolProvided || !timingSafeEqualStrings(enrolProvided, config.workerEnrolmentToken)) {
+        sendJson(res, 401, { error: "Invalid enrolment token" });
+        return;
+      }
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const input = parseWorkerCreateBody(body);
+      const token = generateWorkerToken();
+      const worker = store.createWorker({
+        ...input,
+        tokenHash: hashWorkerToken(token),
+        status: "pending",
+      });
+      const { tokenHash: _drop, ...publicWorker } = worker;
+      sendJson(res, 201, {
+        worker: enrichWorker(publicWorker),
+        token,
+        note: "Worker is pending approval. Mission Control must approve it (Devices view) before it can lease tasks. Store this token on the worker only; it is shown once.",
+      });
+      return;
+    }
+
+    const workerTaskMatch = /^\/api\/workers\/([^/]+)\/tasks\/(lease|([^/]+)\/(events|result|cancel-check))$/.exec(path);
+    const workerSimpleMatch = /^\/api\/workers\/([^/]+)\/(heartbeat|revoke)$/.exec(path);
+
+    if (workerSimpleMatch && workerSimpleMatch[2] === "heartbeat") {
+      const workerId = decodeParam(workerSimpleMatch[1]!);
+      if (workerId === null) throw new ProviderError("Invalid worker id", 400);
+      if (method !== "POST") throw new ProviderError("Method not allowed", 405);
+      const hbStart = Date.now();
+      const worker = authenticateWorker(req, workerId);
+      if (!worker) {
+        sendJson(res, 401, { error: "Worker authentication failed" });
+        return;
+      }
+      const body = await readJsonObject(req, res, true);
+      if (body === null) return;
+      // Capabilities are intentionally NOT updatable by heartbeat: a worker
+      // cannot expand its own permissions. Admins change them via PATCH.
+      const resourcesRaw = getObjectField(body, "resources");
+      const resources: Record<string, unknown> = {};
+      if (resourcesRaw) {
+        for (const key of ["cpuPercent", "memoryPercent", "loadAverage", "freeMemoryMb", "uptimeSeconds"]) {
+          const v = resourcesRaw[key];
+          if (typeof v === "number" && Number.isFinite(v)) resources[key] = v;
+        }
+        if (typeof resourcesRaw.version === "string") resources.version = resourcesRaw.version.slice(0, 80);
+      }
+      const updated = store.updateWorker(worker.id, {
+        resources: Object.keys(resources).length ? resources : undefined,
+        networkType: getString(body, "networkType", { max: 40 }),
+        networkAddress: getString(body, "networkAddress", { max: 500 }),
+        endpoint: getString(body, "endpoint", { max: 500 }),
+        lastSeenAt: new Date().toISOString(),
+        lastLatencyMs: Date.now() - hbStart,
+      });
+      sendJson(res, 200, { ok: true, worker: updated ? enrichWorker(updated) : null, serverTime: new Date().toISOString() });
+      return;
+    }
+
+    if (workerTaskMatch) {
+      const workerId = decodeParam(workerTaskMatch[1]!);
+      if (workerId === null) throw new ProviderError("Invalid worker id", 400);
+      const worker = authenticateWorker(req, workerId);
+      if (!worker) {
+        sendJson(res, 401, { error: "Worker authentication failed" });
+        return;
+      }
+      if (workerTaskMatch[2] === "lease") {
+        if (method !== "POST") throw new ProviderError("Method not allowed", 405);
+        if (worker.status !== "active") {
+          sendJson(res, 403, { error: `Worker is ${worker.status}; approval by Mission Control is required before leasing tasks` });
+          return;
+        }
+        store.reconcileRemoteLeases();
+        const task = store.leaseRemoteTask(worker, config.workerLeaseMs);
+        sendJson(res, 200, { task });
+        return;
+      }
+      const taskId = decodeParam(workerTaskMatch[3]!);
+      const action = workerTaskMatch[4]!;
+      if (taskId === null) throw new ProviderError("Invalid task id", 400);
+      if (action === "cancel-check") {
+        if (method !== "GET") throw new ProviderError("Method not allowed", 405);
+        const task = store.getRemoteTask(taskId);
+        if (!task || task.leaseWorkerId !== worker.id) {
+          sendJson(res, 404, { error: "Task not found for this worker" });
+          return;
+        }
+        sendJson(res, 200, { taskId: task.id, status: task.status, cancelRequested: task.cancelRequested });
+        return;
+      }
+      if (method !== "POST") throw new ProviderError("Method not allowed", 405);
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      if (action === "events") {
+        const type = getString(body, "type", { required: true, max: 80 })!;
+        const message = getString(body, "message", { max: 2000 }) ?? "";
+        const progressRaw = body.progress;
+        if (progressRaw !== undefined && progressRaw !== null && (typeof progressRaw !== "number" || !Number.isFinite(progressRaw))) {
+          throw new ProviderError('Field "progress" must be a number or null', 400);
+        }
+        try {
+          const task = store.addRemoteTaskEvent(taskId, worker.id, type, message, typeof progressRaw === "number" ? progressRaw : null, config.workerLeaseMs);
+          if (!task) {
+            sendJson(res, 404, { error: `Unknown remote task: ${taskId}` });
+            return;
+          }
+          sendJson(res, 200, { task, cancelRequested: task.cancelRequested });
+        } catch (err) {
+          throw new ProviderError(err instanceof Error ? err.message : String(err), 409);
+        }
+        return;
+      }
+      // result
+      const statusRaw = body.status;
+      if (statusRaw !== "completed" && statusRaw !== "failed" && statusRaw !== "cancelled" && statusRaw !== "timed_out") {
+        throw new ProviderError('Field "status" must be "completed", "failed", "cancelled" or "timed_out"', 400);
+      }
+      const resultRaw = body.result;
+      const evidenceRaw = body.evidence;
+      for (const [label, value] of [["result", resultRaw], ["evidence", evidenceRaw]] as const) {
+        if (value !== undefined && JSON.stringify(value).length > 200_000) {
+          throw new ProviderError(`Field "${label}" is too large (max ~200KB)`, 400);
+        }
+      }
+      const usageRaw = getObjectField(body, "usage") ?? {};
+      const usage: Record<string, unknown> = {};
+      for (const key of ["promptTokens", "completionTokens", "totalTokens", "costUsd", "durationMs"]) {
+        const v = usageRaw[key];
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) usage[key] = v;
+      }
+      if (typeof usageRaw.model === "string") usage.model = usageRaw.model.slice(0, 200);
+      let task;
+      try {
+        task = store.completeRemoteTask(taskId, worker.id, {
+          status: statusRaw,
+          result: resultRaw,
+          evidence: evidenceRaw,
+          usage,
+          error: typeof body.error === "string" ? body.error.slice(0, 2000) : "",
+        });
+      } catch (err) {
+        throw new ProviderError(err instanceof Error ? err.message : String(err), 409);
+      }
+      if (!task) {
+        sendJson(res, 404, { error: `Unknown remote task: ${taskId}` });
+        return;
+      }
+      budgetTracker.release(`remote-${task.id}`);
+      // Worker-reported cost/tokens are untrusted self-reports; record them as
+      // reported usage for the remote-worker source but keep the audit event.
+      const promptTokens = typeof usage.promptTokens === "number" ? usage.promptTokens : null;
+      const completionTokens = typeof usage.completionTokens === "number" ? usage.completionTokens : null;
+      const costUsd = typeof usage.costUsd === "number" ? Math.min(usage.costUsd, 10000) : null;
+      store.recordUsage({
+        requestId: `remote-${task.id}`,
+        taskId: task.projectTaskId ?? task.id,
+        provider: "remote-worker",
+        model: typeof usage.model === "string" ? usage.model : task.kind,
+        source: "remote-worker",
+        promptTokens,
+        completionTokens,
+        totalTokens: typeof usage.totalTokens === "number" ? usage.totalTokens : promptTokens !== null || completionTokens !== null ? (promptTokens ?? 0) + (completionTokens ?? 0) : null,
+        estimatedCostUsd: costUsd === null ? task.estimatedCostUsd : null,
+        reportedCostUsd: costUsd,
+        costSource: costUsd !== null ? "reported" : task.estimatedCostUsd !== null ? "estimated" : "unavailable",
+        latencyMs: typeof usage.durationMs === "number" ? Math.round(usage.durationMs) : null,
+        throughputTps: null,
+      });
+      if (statusRaw === "completed") {
+        store.createInbox("task_completed", `Remote task completed (${task.kind})`, `Worker ${worker.name} completed ${task.id}. Result is untrusted worker data.`);
+      } else if (statusRaw === "failed" || statusRaw === "timed_out") {
+        store.createInbox("task_failed", `Remote task ${statusRaw} (${task.kind})`, sanitizeMessage(typeof body.error === "string" ? body.error : statusRaw));
+      }
+      sendJson(res, 200, { task });
+      return;
+    }
+
+    if (path === "/api/workers" && method === "GET") {
+      store.reconcileRemoteLeases();
+      sendJson(res, 200, {
+        workers: store.listWorkers().map(enrichWorker),
+        onlineWindowMs: WORKER_ONLINE_WINDOW_MS,
+        remoteTaskCounts: store.remoteTaskCounts(),
+      });
+      return;
+    }
+
+    if (path === "/api/workers" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const input = parseWorkerCreateBody(body);
+      const token = generateWorkerToken();
+      const worker = store.createWorker({ ...input, tokenHash: hashWorkerToken(token), status: "active" });
+      const { tokenHash: _drop, ...publicWorker } = worker;
+      store.createInbox("system", `Worker registered: ${worker.name}`, `Worker ${worker.id} created by Mission Control admin. Token shown once.`);
+      sendJson(res, 201, { worker: enrichWorker(publicWorker), token });
+      return;
+    }
+
+    if (workerSimpleMatch && workerSimpleMatch[2] === "revoke") {
+      const workerId = decodeParam(workerSimpleMatch[1]!);
+      if (workerId === null) throw new ProviderError("Invalid worker id", 400);
+      if (method !== "POST") throw new ProviderError("Method not allowed", 405);
+      const updated = store.updateWorker(workerId, { status: "revoked" });
+      if (!updated) {
+        sendJson(res, 404, { error: `Unknown worker: ${workerId}` });
+        return;
+      }
+      store.createInbox("system", `Worker revoked: ${updated.name}`, `Worker ${workerId} can no longer authenticate, heartbeat or lease tasks.`);
+      sendJson(res, 200, { worker: enrichWorker(updated) });
+      return;
+    }
+
+    const workerMatch = /^\/api\/workers\/([^/]+)$/.exec(path);
+    if (workerMatch) {
+      const workerId = decodeParam(workerMatch[1]!);
+      if (workerId === null) throw new ProviderError("Invalid worker id", 400);
+      if (method === "GET") {
+        const worker = store.getWorker(workerId);
+        if (!worker) {
+          sendJson(res, 404, { error: `Unknown worker: ${workerId}` });
+          return;
+        }
+        sendJson(res, 200, { worker: enrichWorker(worker) });
+        return;
+      }
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const existing = store.getWorker(workerId);
+        if (!existing) {
+          sendJson(res, 404, { error: `Unknown worker: ${workerId}` });
+          return;
+        }
+        const changes: Parameters<ConversationStore["updateWorker"]>[1] = {};
+        if (body.status !== undefined) {
+          if (typeof body.status !== "string" || !(WORKER_STATUSES as readonly string[]).includes(body.status)) {
+            throw new ProviderError(`Field "status" must be one of: ${WORKER_STATUSES.join(", ")}`, 400);
+          }
+          changes.status = body.status as WorkerStatus;
+        }
+        if (body.name !== undefined) changes.name = getString(body, "name", { required: true, max: 120 });
+        if (body.capabilities !== undefined) changes.capabilities = parseWorkerCapabilities(body);
+        if (body.toolPermissions !== undefined) changes.toolPermissions = getObjectField(body, "toolPermissions");
+        if (body.workspaceRoots !== undefined) changes.workspaceRoots = getStringArray(body, "workspaceRoots");
+        if (body.dataClasses !== undefined) changes.dataClasses = getStringArray(body, "dataClasses");
+        if (body.networkType !== undefined) changes.networkType = getString(body, "networkType", { max: 40 });
+        if (body.networkAddress !== undefined) changes.networkAddress = getString(body, "networkAddress", { max: 500 });
+        if (body.endpoint !== undefined) changes.endpoint = getString(body, "endpoint", { max: 500 });
+        if (body.maxConcurrency !== undefined) {
+          const mc = getNumberField(body, "maxConcurrency", { min: 1, max: 32, integer: true });
+          if (mc !== undefined && mc !== null) changes.maxConcurrency = mc;
+        }
+        sendJson(res, 200, { worker: enrichWorker(store.updateWorker(workerId, changes)!) });
+        return;
+      }
+      throw new ProviderError("Method not allowed", 405);
+    }
+
+    if (path === "/api/remote-tasks" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const kindRaw = body.kind;
+      if (typeof kindRaw !== "string" || !(REMOTE_TASK_KINDS as readonly string[]).includes(kindRaw)) {
+        throw new ProviderError(`Field "kind" must be one of: ${REMOTE_TASK_KINDS.join(", ")}`, 400);
+      }
+      const kind = kindRaw as RemoteTaskKind;
+      const payload = getObjectField(body, "payload") ?? {};
+      const idempotencyKey = getString(body, "idempotencyKey", { max: 200 }) ?? null;
+      if (idempotencyKey) {
+        const existing = store.listRemoteTasks().find((t) => t.idempotencyKey === idempotencyKey);
+        if (existing) {
+          sendJson(res, 200, { task: store.getRemoteTask(existing.id), deduplicated: true });
+          return;
+        }
+      }
+      const workerId = getNullableId(body, "workerId") ?? null;
+      let assignedWorker: ReturnType<ConversationStore["getWorker"]> = null;
+      if (workerId) {
+        assignedWorker = store.getWorker(workerId);
+        if (!assignedWorker) throw new ProviderError(`Unknown worker: ${workerId}`, 400);
+        if (assignedWorker.status !== "active") {
+          throw new ProviderError(`Worker "${assignedWorker.name}" is ${assignedWorker.status}; only active workers can be assigned tasks`, 400);
+        }
+        if (!assignedWorker.capabilities.includes(kind)) {
+          throw new ProviderError(
+            `Worker "${assignedWorker.name}" is not authorised for capability "${kind}" (advertised: ${assignedWorker.capabilities.join(", ") || "none"})`,
+            400,
+          );
+        }
+      }
+      const projectTaskId = getNullableId(body, "projectTaskId") ?? null;
+      if (projectTaskId) {
+        const linked = store.getTask(projectTaskId);
+        if (!linked) throw new ProviderError(`Unknown project task: ${projectTaskId}`, 400);
+        if (linked.localOnly || linked.privacyRestricted) {
+          throw new ProviderError(
+            "Linked project task is local-only/privacy-restricted and cannot be executed by a remote worker",
+            400,
+          );
+        }
+      }
+      const containsPrivateData = getBooleanField(body, "containsPrivateData") ?? false;
+      const allowRemoteData = getBooleanField(body, "allowRemoteData") ?? false;
+      if (containsPrivateData && !allowRemoteData) {
+        throw new ProviderError(
+          "Payload contains private/project data: set allowRemoteData=true to explicitly authorise sending it to a remote worker",
+          400,
+        );
+      }
+      if (containsPrivateData && assignedWorker && !assignedWorker.dataClasses.includes("private-project")) {
+        throw new ProviderError(
+          `Worker "${assignedWorker.name}" is not authorised for private-project data (dataClasses must include "private-project")`,
+          400,
+        );
+      }
+      const settings = store.getOrchestrationSettings();
+      const timeoutMs =
+        getNumberField(body, "timeoutMs", { min: 1000, max: 600000, integer: true }) ??
+        Math.min(Math.max(settings.defaultTimeoutMs, 1000), 600000);
+      const estimatedCostUsd = getNumberField(body, "estimatedCostUsd", { min: 0, max: 100000, allowNull: true });
+      const taskId = randomUUID();
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        taskUsage: projectTaskId ? store.usageForTask(projectTaskId) : null,
+        settings,
+        reservedUsd: estimatedCostUsd ?? null,
+        taskId: projectTaskId,
+        requestKey: `remote-${taskId}`,
+        modelLabel: `remote-worker/${kind}`,
+      });
+      const { task } = store.createRemoteTask({
+        id: taskId,
+        kind,
+        payload,
+        workerId,
+        projectTaskId,
+        idempotencyKey,
+        timeoutMs,
+        estimatedCostUsd: estimatedCostUsd ?? null,
+        containsPrivateData,
+        allowRemoteData,
+      });
+      sendJson(res, 201, { task: store.getRemoteTask(task.id) });
+      return;
+    }
+
+    if (path === "/api/remote-tasks" && method === "GET") {
+      store.reconcileRemoteLeases();
+      const statusParam = url.searchParams.get("status") ?? undefined;
+      if (statusParam !== undefined && !(REMOTE_TASK_STATUSES as readonly string[]).includes(statusParam)) {
+        sendJson(res, 400, { error: `Invalid status. Use one of: ${REMOTE_TASK_STATUSES.join(", ")}` });
+        return;
+      }
+      const workerIdParam = url.searchParams.get("workerId") ?? undefined;
+      sendJson(res, 200, {
+        tasks: store.listRemoteTasks({
+          status: statusParam as (typeof REMOTE_TASK_STATUSES)[number] | undefined,
+          workerId: workerIdParam,
+        }),
+        counts: store.remoteTaskCounts(),
+      });
+      return;
+    }
+
+    const remoteTaskMatch = /^\/api\/remote-tasks\/([^/]+)(\/(cancel|reconcile))?$/.exec(path);
+    if (remoteTaskMatch) {
+      const taskId = decodeParam(remoteTaskMatch[1]!);
+      if (taskId === null) throw new ProviderError("Invalid remote task id", 400);
+      const action = remoteTaskMatch[3];
+      if (method === "GET" && !action) {
+        store.reconcileRemoteLeases();
+        const task = store.getRemoteTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: `Unknown remote task: ${taskId}` });
+          return;
+        }
+        sendJson(res, 200, { task });
+        return;
+      }
+      if (method !== "POST") throw new ProviderError("Method not allowed", 405);
+      if (action === "cancel") {
+        const task = store.cancelRemoteTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: `Unknown remote task: ${taskId}` });
+          return;
+        }
+        if (TERMINAL_REMOTE_TASK_STATUSES.includes(task.status)) budgetTracker.release(`remote-${task.id}`);
+        sendJson(res, 200, { task });
+        return;
+      }
+      if (action === "reconcile") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const reconcileAction = body.action;
+        if (reconcileAction !== "requeue" && reconcileAction !== "fail") {
+          throw new ProviderError('Field "action" must be "requeue" or "fail"', 400);
+        }
+        const reason = getString(body, "reason", { max: 1000 }) ?? "";
+        try {
+          const task =
+            reconcileAction === "requeue"
+              ? store.requeueRemoteTask(taskId)
+              : store.failRemoteTask(taskId, reason || "Marked failed by operator during reconciliation");
+          if (!task) {
+            sendJson(res, 404, { error: `Unknown remote task: ${taskId}` });
+            return;
+          }
+          if (TERMINAL_REMOTE_TASK_STATUSES.includes(task.status)) budgetTracker.release(`remote-${task.id}`);
+          sendJson(res, 200, { task });
+        } catch (err) {
+          throw new ProviderError(err instanceof Error ? err.message : String(err), 409);
+        }
+        return;
+      }
+      throw new ProviderError("Method not allowed", 405);
     }
 
     // --- Projects -------------------------------------------------------
@@ -4703,9 +5291,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 400, { error: `Unknown provider: ${providerId}` });
         return;
       }
-      if ((localOnly || privacyRestricted) && resolved.category !== "local") {
+      if ((localOnly || privacyRestricted) && effectiveLocationClass(resolved, resolved.runtime) !== "local") {
         throw new ProviderError(
-          `Blocked: ${privacyRestricted ? "privacy-restricted" : "local-only"} task cannot use remote/cloud provider "${resolved.id}" (${resolved.category}).`,
+          `Blocked: ${privacyRestricted ? "privacy-restricted" : "local-only"} task cannot use remote/cloud provider "${resolved.id}" (${effectiveLocationClass(resolved, resolved.runtime)}).`,
           400,
         );
       }

@@ -13,7 +13,8 @@
     "dev": "npm run build && npm start",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/test",
-    "benchmark": "npm run build && node dist/src/benchmark-cli.js"
+    "benchmark": "npm run build && node dist/src/benchmark-cli.js",
+    "worker": "npm run build && node dist/src/worker-cli.js"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

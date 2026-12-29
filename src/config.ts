@@ -22,6 +22,10 @@ export interface AppConfig {
   authToken: string;
   /** Must be explicitly true to bind a non-loopback HOST. */
   allowNonLoopback: boolean;
+  /** Optional enrolment token allowing a new worker to self-register as pending. */
+  workerEnrolmentToken: string;
+  /** Remote-task lease duration in ms (ZENAGENTIC_WORKER_LEASE_MS, default 60000). */
+  workerLeaseMs: number;
   /**
    * Merged .env + process environment (kept server-side only; used to resolve
    * API keys for custom registry providers by environment variable name).
@@ -165,6 +169,11 @@ export function loadConfig(env: Env = process.env): AppConfig {
       .map((s) => resolve(s)),
     authToken: value(merged, "ZENAGENTIC_AUTH_TOKEN", ""),
     allowNonLoopback: value(merged, "ALLOW_NON_LOOPBACK", "false").toLowerCase() === "true",
+    workerEnrolmentToken: value(merged, "ZENAGENTIC_WORKER_ENROLMENT_TOKEN", ""),
+    workerLeaseMs: (() => {
+      const n = Number.parseInt(value(merged, "ZENAGENTIC_WORKER_LEASE_MS", "60000"), 10);
+      return Number.isInteger(n) && n >= 1000 && n <= 600000 ? n : 60000;
+    })(),
     env: merged,
     providers,
   };

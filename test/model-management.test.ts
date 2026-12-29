@@ -251,6 +251,7 @@ function routeModel(overrides: Partial<RouteModelInput> & { id: string; price?: 
       description: "",
       apiKeyEnv: null,
       runtimeId: "runtime-local",
+      locationClass: null,
       isBuiltin: false,
       updatedAt: "",
       available: overrides.provider?.available ?? true,

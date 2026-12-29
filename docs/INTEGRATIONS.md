@@ -223,11 +223,21 @@ Controlled task trees:
 
 Not implemented yet: automatic dispatch from routing rules, parallel execution inside one tree, MCP/plugin tool execution, and independent verification execution.
 
+## Distributed execution: remote workers and private inference
+
+Full protocol, private-networking profile and VPS guidance: [DISTRIBUTED.md](DISTRIBUTED.md). Summary of the implemented surface:
+
+- **Workers registry** (`/api/workers*`, Devices view): admin-created (immediately active) or self-registered with `ZENAGENTIC_WORKER_ENROLMENT_TOKEN` (created `pending`, admin-approved before leasing). Per-worker tokens are random, shown once, stored only as SHA-256 hashes, and revocable (`POST /api/workers/:id/revoke`). Heartbeats report resources/latency/last-seen; capabilities are admin-controlled only — a worker cannot expand its own permissions.
+- **Reference worker** (`npm run worker`, `src/worker.ts`): leases tasks over HTTP with its own token; supports `echo`, `workspace-list`, `workspace-read` (confined to its configured roots; secret files and symlink escapes refused) and `inference` (its own local OpenAI-compatible endpoint). No arbitrary shell. Bounded-backoff reconnect loop.
+- **Remote tasks** (`/api/remote-tasks*`): persistent IDs, idempotency keys, lease + heartbeat renewal, persisted events, cancellation propagation, worker-side timeouts, shared-budget reservation at submission, and `uncertain` reconciliation after disconnect (explicit requeue bounded by `maxAttempts`, never silent rerun). Local-only/privacy-restricted project tasks and private payloads without explicit `allowRemoteData` + worker `private-project` authorisation are rejected.
+- **Provider location classes**: every provider/model is effectively `local`, `private-remote` (LAN/`self-hosted-gpu` runtime or explicit `locationClass`) or `public-cloud`. `localOnly`/`privacyRestricted` routing and chat accept only `local`; `allowPrivateRemote` opts into private-remote candidates. `GET /api/providers/:id/readiness` returns location class, connection/model state and measured check latency without spending tokens.
+- **Private networking**: Tailscale (or equivalent) is a transport only. The app never manages VPNs/firewalls and never uses public exposure (no Funnel, no public ports); tailnet membership alone grants nothing — per-worker tokens and provider keys are still required. Real remote deployment is blocked on user-provisioned infrastructure; local protocol behaviour is tested with disposable worker processes (`test/distributed.test.ts`).
+
 ## Future deployment (not provisioned)
 
-- Planned remote options: Hostinger VPS with private Tailscale access; rented GPU endpoints (e.g. an OpenAI-compatible server reachable over a private network).
-- Registering a future remote runtime does not provision infrastructure, download models or incur spending.
-- When implemented, credentials must remain in `.env`/runtime registration files, never in SQLite or Git, and the OpenCode/control server must never be publicly exposed.
+- Optional remote profile: lightweight Hostinger VPS for orchestration only (never large models), GPU inference on separate GPU hardware registered as private-remote providers/workers. See [DISTRIBUTED.md](DISTRIBUTED.md) §7. Nothing is provisioned by this project.
+- Registering a remote runtime does not provision infrastructure, download models or incur spending.
+- Credentials must remain in `.env`/runtime registration files, never in SQLite or Git, and the OpenCode/control server must never be publicly exposed.
 
 ## Secrets checklist
 

@@ -31,6 +31,7 @@ const VIEW_META = {
   models: { title: "Models", subtitle: "Providers, model profiles, capabilities, pricing and runtimes" },
   memory: { title: "Memory", subtitle: "Saved notes and project knowledge" },
   integrations: { title: "Integrations", subtitle: "MCP, OpenCode, plugins, local services and remote APIs" },
+  devices: { title: "Devices & Remote Execution", subtitle: "Remote workers, private-network endpoints, task placement and recovery" },
   inbox: { title: "Inbox", subtitle: "Task events, errors, approvals and system notices" },
   calendar: { title: "Calendar", subtitle: "Task activity timeline (external calendar integrations planned)" },
   settings: { title: "Settings", subtitle: "Registries, budgets, storage, backup and usage" },
@@ -91,6 +92,7 @@ const state = {
   routingPreview: null,
   relationships: null,
   calendarIntegrations: [],
+  devices: { workers: [], remoteTasks: [], counts: {}, newWorkerToken: null, taskDetails: {}, providers: [] },
   graphFilter: "all",
   graphSelected: null,
   taskDetails: {},
@@ -706,6 +708,18 @@ async function loadViewData(view) {
     state.calendarIntegrations = (integrations.integrations || []).filter((i) =>
       String(i.kind).includes("calendar") || (i.capabilities || []).includes("calendar"),
     );
+  } else if (view === "devices") {
+    const [workersData, tasksData, providersData, projectTasks] = await Promise.all([
+      api("/api/workers"),
+      api("/api/remote-tasks"),
+      api("/api/providers"),
+      api("/api/tasks"),
+    ]);
+    state.devices.workers = workersData.workers || [];
+    state.devices.remoteTasks = tasksData.tasks || [];
+    state.devices.counts = workersData.remoteTaskCounts || tasksData.counts || {};
+    state.devices.providers = providersData.providers || [];
+    state.tasks = projectTasks.tasks || [];
   } else if (view === "inbox") {
     const data = await api("/api/inbox");
     state.inbox = data;
@@ -738,6 +752,7 @@ function renderView(view) {
   else if (view === "models") renderModelsView();
   else if (view === "memory") renderMemory();
   else if (view === "integrations") renderIntegrationsView();
+  else if (view === "devices") renderDevices();
   else if (view === "inbox") renderInbox();
   else if (view === "calendar") renderCalendarView();
   else if (view === "settings") renderSettings();
@@ -824,6 +839,11 @@ function renderDashboard() {
         <div class="stat-label">Agents</div>
         <div class="stat-value">${formatTokens(c.agents)}</div>
         <div class="stat-hint">${agents.filter((a) => (activeByAgent.get(a.id) || 0) > 0).length} with active task(s)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Remote workers</div>
+        <div class="stat-value">${formatTokens(dash.devices?.onlineWorkers || 0)}<span class="muted"> / ${formatTokens((dash.devices?.workers || []).length)} online</span></div>
+        <div class="stat-hint">Remote tasks: ${esc(JSON.stringify(dash.devices?.remoteTaskCounts || {}))} — <button type="button" class="btn sm" data-goto="devices">Devices</button></div>
       </div>
       <div class="stat">
         <div class="stat-label">Memory notes</div>
@@ -2627,6 +2647,229 @@ async function downloadFile(url) {
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
   return filename;
+}
+
+function remoteTaskStatusPill(status) {
+  const cls =
+    status === "completed" ? "ok" : status === "failed" || status === "timed_out" ? "bad" : status === "uncertain" ? "warn" : "";
+  return `<span class="pill ${cls}">${esc(status)}</span>`;
+}
+
+function renderDevices() {
+  const d = state.devices;
+  const workers = d.workers || [];
+  const tasks = d.remoteTasks || [];
+  const counts = d.counts || {};
+  const online = workers.filter((w) => w.online).length;
+  const tokenNotice = d.newWorkerToken
+    ? `<div class="section card"><h3 class="card-title">New worker token (shown once)</h3>
+       <p class="muted">Store it on the worker machine now (environment variable <code>ZENAGENTIC_WORKER_TOKEN</code>). It cannot be retrieved again; revoke and recreate the worker if lost.</p>
+       <code class="mono">${esc(d.newWorkerToken)}</code>
+       <div class="row"><button type="button" class="btn sm" id="dwDismissToken">Dismiss</button></div></div>`
+    : "";
+  const workerRows = workers.length
+    ? workers
+        .map(
+          (w) => `<tr>
+            <td><strong>${esc(w.name)}</strong><br><span class="muted mono">${esc(w.id)}</span></td>
+            <td><span class="pill ${w.status === "active" ? "ok" : w.status === "revoked" ? "bad" : "warn"}">${esc(w.status)}</span>
+                <span class="pill ${w.online ? "ok" : ""}">${w.online ? "online" : "offline"}</span></td>
+            <td>${(w.capabilities || []).map((c) => `<span class="pill">${esc(c)}</span>`).join(" ") || '<span class="muted">none</span>'}
+                <br><span class="muted">data: ${esc((w.dataClasses || []).join(", ") || "public only")}</span></td>
+            <td>${esc(w.networkType || "none")}${w.networkAddress ? `<br><span class="mono">${esc(w.networkAddress)}</span>` : ""}</td>
+            <td>${w.lastSeenAt ? formatDate(w.lastSeenAt) : "never"}${w.lastLatencyMs !== null && w.lastLatencyMs !== undefined ? `<br><span class="muted">heartbeat ${esc(w.lastLatencyMs)} ms</span>` : ""}</td>
+            <td>${esc(JSON.stringify(w.resources || {}))}<br><span class="muted">active tasks ${esc(w.activeTaskCount || 0)} / max ${esc(w.maxConcurrency || 1)}</span></td>
+            <td>
+              ${w.status === "pending" ? `<button type="button" class="btn sm primary" data-worker-approve="${esc(w.id)}">Approve</button>` : ""}
+              ${w.status !== "revoked" ? `<button type="button" class="btn sm danger" data-worker-revoke="${esc(w.id)}">Revoke</button>` : ""}
+            </td>
+          </tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="7" class="muted">No workers registered. Create one below or run <code>npm run worker</code> on another device after registering it here. Local execution is unaffected.</td></tr>`;
+  const taskRows = tasks.length
+    ? tasks
+        .map((t) => {
+          const worker = workers.find((w) => w.id === (t.workerId || t.leaseWorkerId));
+          const uncertain = t.status === "uncertain";
+          return `<tr>
+            <td><strong>${esc(t.kind)}</strong><br><span class="mono muted">${esc(t.id)}</span>
+                ${t.idempotencyKey ? `<br><span class="muted">key: ${esc(t.idempotencyKey)}</span>` : ""}</td>
+            <td>${remoteTaskStatusPill(t.status)}${t.cancelRequested ? '<br><span class="muted">cancel requested</span>' : ""}</td>
+            <td>${worker ? esc(worker.name) : t.workerId || t.leaseWorkerId ? esc(t.workerId || t.leaseWorkerId) : '<span class="muted">any authorised worker</span>'}
+                <br><span class="muted">attempts ${esc(t.attempts)} / ${esc(t.maxAttempts)}</span></td>
+            <td>${t.projectTaskId ? esc(t.projectTaskId) : "—"}<br><span class="muted">${formatDate(t.createdAt)}</span></td>
+            <td>${t.error ? `<span class="muted">${esc(t.error)}</span>` : t.result ? `<span class="muted">${esc(JSON.stringify(t.result).slice(0, 220))}</span>` : "—"}</td>
+            <td>
+              <button type="button" class="btn sm" data-rt-details="${esc(t.id)}">Events</button>
+              ${["queued", "leased", "running", "uncertain"].includes(t.status) ? `<button type="button" class="btn sm danger" data-rt-cancel="${esc(t.id)}">Cancel</button>` : ""}
+              ${uncertain ? `<button type="button" class="btn sm primary" data-rt-requeue="${esc(t.id)}">Requeue (explicit)</button><button type="button" class="btn sm danger" data-rt-fail="${esc(t.id)}">Mark failed</button>` : ""}
+            </td>
+          </tr>
+          <tr class="rt-detail-row" id="rtd-${esc(t.id)}" hidden><td colspan="6"><span class="muted">Loading events…</span></td></tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="6" class="muted">No remote tasks yet. Queued tasks whose workers disconnect become <strong>uncertain</strong> and are never silently rerun.</td></tr>`;
+  const privateProviders = (d.providers || []).filter((p) => p.locationClass === "private-remote");
+  viewRoot.innerHTML = `
+    ${tokenNotice}
+    <div class="section grid stats-grid">
+      <div class="stat"><div class="stat-label">Workers online</div><div class="stat-value">${formatTokens(online)} / ${formatTokens(workers.length)}</div><div class="stat-hint">Heartbeat within 90s; private-network membership alone grants nothing — per-worker tokens required</div></div>
+      <div class="stat"><div class="stat-label">Remote tasks</div><div class="stat-value">${formatTokens(tasks.length)}</div><div class="stat-hint">queued ${esc(counts.queued || 0)} · running ${esc((counts.running || 0) + (counts.leased || 0))} · uncertain ${esc(counts.uncertain || 0)} · completed ${esc(counts.completed || 0)}</div></div>
+      <div class="stat"><div class="stat-label">Private-remote inference</div><div class="stat-value">${formatTokens(privateProviders.length)}</div><div class="stat-hint">${privateProviders.length ? esc(privateProviders.map((p) => p.label).join(", ")) : "No private-remote (LAN/Tailscale GPU) providers configured"}</div></div>
+    </div>
+
+    <div class="section card">
+      <h3 class="card-title">Remote workers</h3>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>Worker</th><th>Status</th><th>Capabilities</th><th>Network</th><th>Last heartbeat</th><th>Resources</th><th></th></tr></thead>
+        <tbody>${workerRows}</tbody>
+      </table></div>
+      <p class="muted">Workers are least-privilege: they hold only their own token, cannot expand their capabilities, and report results as untrusted data. Revoked workers fail authentication immediately.</p>
+    </div>
+
+    <div class="section card">
+      <h3 class="card-title">Register a worker (admin)</h3>
+      <form id="dwCreateForm" class="form-grid">
+        <label>Name<input id="dwName" required maxlength="120" placeholder="e.g. desktop-gpu or vps-orchestrator"></label>
+        <label>Network type<select id="dwNetworkType"><option value="none">none / loopback</option><option value="tailscale">tailscale</option><option value="lan">lan</option><option value="other-private">other private</option></select></label>
+        <label>Network address (MagicDNS/IP, informational)<input id="dwNetworkAddress" maxlength="500" placeholder="desktop.tailnet.ts.net"></label>
+        <label>Max concurrency<input id="dwMaxConcurrency" type="number" min="1" max="32" value="1"></label>
+        <fieldset><legend>Capabilities</legend>
+          ${["echo", "workspace-list", "workspace-read", "inference"].map((c) => `<label class="check"><input type="checkbox" class="dw-cap" value="${c}" ${c === "echo" ? "checked" : ""}> ${c}</label>`).join(" ")}
+        </fieldset>
+        <label class="check"><input type="checkbox" id="dwPrivateData"> Authorised for private-project data</label>
+        <button type="submit" class="btn primary">Create worker &amp; show token once</button>
+      </form>
+      <p class="muted">Then on the device: <code>ZENAGENTIC_WORKER_ID=… ZENAGENTIC_WORKER_TOKEN=… npm run worker</code> (see <code>docs/DISTRIBUTED.md</code>). Self-registration with an enrolment token creates a <em>pending</em> worker that needs approval above.</p>
+    </div>
+
+    <div class="section card">
+      <h3 class="card-title">Assign a remote task</h3>
+      <form id="rtCreateForm" class="form-grid">
+        <label>Kind<select id="rtKind"><option value="echo">echo</option><option value="workspace-list">workspace-list</option><option value="workspace-read">workspace-read</option><option value="inference">inference</option></select></label>
+        <label>Worker<select id="rtWorker"><option value="">any authorised worker</option>${workers.filter((w) => w.status === "active").map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></label>
+        <label>Payload (JSON)<textarea id="rtPayload" rows="3">{"text": "hello from mission control"}</textarea></label>
+        <label>Idempotency key<input id="rtIdem" maxlength="200" placeholder="optional — resubmission returns the same task"></label>
+        <label>Timeout (ms)<input id="rtTimeout" type="number" min="1000" max="600000" placeholder="default"></label>
+        <label>Estimated cost USD<input id="rtCost" type="number" min="0" step="any" placeholder="unknown if empty"></label>
+        <label class="check"><input type="checkbox" id="rtPrivate"> Payload contains private/project data</label>
+        <label class="check"><input type="checkbox" id="rtAllowRemote"> I authorise sending this data remotely</label>
+        <button type="submit" class="btn primary">Queue remote task</button>
+      </form>
+      <p class="muted">Local-only/privacy-restricted project tasks cannot be assigned remotely. Execution location is explicit: the selected worker (or pool) must advertise the capability.</p>
+    </div>
+
+    <div class="section card">
+      <h3 class="card-title">Remote tasks</h3>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>Task</th><th>Status</th><th>Worker / attempts</th><th>Linked task</th><th>Result / error</th><th></th></tr></thead>
+        <tbody>${taskRows}</tbody>
+      </table></div>
+    </div>`;
+  const dismiss = document.getElementById("dwDismissToken");
+  if (dismiss) dismiss.addEventListener("click", () => { d.newWorkerToken = null; renderDevices(); });
+  document.querySelectorAll("[data-worker-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/workers/${encodeURIComponent(btn.getAttribute("data-worker-approve"))}`, { method: "PATCH", body: { status: "active" } });
+        toast("Worker approved");
+        await reloadCurrentView();
+      } catch (err) { toast(err.message, "error"); }
+    });
+  });
+  document.querySelectorAll("[data-worker-revoke]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!window.confirm("Revoke this worker? It will immediately fail authentication.")) return;
+      try {
+        await api(`/api/workers/${encodeURIComponent(btn.getAttribute("data-worker-revoke"))}/revoke`, { method: "POST", body: {} });
+        toast("Worker revoked");
+        await reloadCurrentView();
+      } catch (err) { toast(err.message, "error"); }
+    });
+  });
+  const rtAction = async (path, body = {}) => {
+    try {
+      await api(path, { method: "POST", body });
+      await reloadCurrentView();
+    } catch (err) { toast(err.message, "error"); }
+  };
+  document.querySelectorAll("[data-rt-cancel]").forEach((btn) => btn.addEventListener("click", () => rtAction(`/api/remote-tasks/${encodeURIComponent(btn.getAttribute("data-rt-cancel"))}/cancel`)));
+  document.querySelectorAll("[data-rt-requeue]").forEach((btn) => btn.addEventListener("click", () => {
+    if (window.confirm("Requeue this uncertain task? The previous attempt may have partially executed; this is an explicit operator decision and is recorded.")) {
+      rtAction(`/api/remote-tasks/${encodeURIComponent(btn.getAttribute("data-rt-requeue"))}/reconcile`, { action: "requeue" });
+    }
+  }));
+  document.querySelectorAll("[data-rt-fail]").forEach((btn) => btn.addEventListener("click", () => rtAction(`/api/remote-tasks/${encodeURIComponent(btn.getAttribute("data-rt-fail"))}/reconcile`, { action: "fail", reason: "Marked failed by operator from Devices view" })));
+  document.querySelectorAll("[data-rt-details]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-rt-details");
+      const row = document.getElementById(`rtd-${CSS.escape(id)}`);
+      if (!row) return;
+      if (!row.hidden) { row.hidden = true; return; }
+      row.hidden = false;
+      try {
+        const data = await api(`/api/remote-tasks/${encodeURIComponent(id)}`);
+        const t = data.task;
+        const events = (t.events || []).map((e) => `<div><span class="mono">${esc(e.createdAt)}</span> <strong>${esc(e.type)}</strong> ${esc(e.message)}${e.progress !== null && e.progress !== undefined ? ` (${esc(e.progress)}%)` : ""}</div>`).join("");
+        row.innerHTML = `<td colspan="6"><div class="muted">Lease worker: ${esc(t.leaseWorkerId || "—")} · started ${esc(t.startedAt || "—")} · lease expires ${esc(t.leaseExpiresAt || "—")}</div>
+          <div>${events || '<span class="muted">no events</span>'}</div>
+          ${t.evidence ? `<div class="muted">evidence (untrusted): ${esc(JSON.stringify(t.evidence))}</div>` : ""}
+          ${t.usage && Object.keys(t.usage).length ? `<div class="muted">usage (worker-reported): ${esc(JSON.stringify(t.usage))}</div>` : ""}</td>`;
+      } catch (err) {
+        row.innerHTML = `<td colspan="6" class="notice">${esc(err.message)}</td>`;
+      }
+    });
+  });
+  const createForm = document.getElementById("dwCreateForm");
+  if (createForm) createForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const capabilities = [...document.querySelectorAll(".dw-cap:checked")].map((el) => el.value);
+    try {
+      const data = await api("/api/workers", {
+        method: "POST",
+        body: {
+          name: document.getElementById("dwName").value.trim(),
+          capabilities,
+          networkType: document.getElementById("dwNetworkType").value,
+          networkAddress: document.getElementById("dwNetworkAddress").value.trim(),
+          maxConcurrency: Number(document.getElementById("dwMaxConcurrency").value || 1),
+          dataClasses: document.getElementById("dwPrivateData").checked ? ["private-project"] : [],
+        },
+      });
+      d.newWorkerToken = data.token;
+      toast("Worker created — copy the token now");
+      await reloadCurrentView();
+    } catch (err) { toast(err.message, "error"); }
+  });
+  const rtForm = document.getElementById("rtCreateForm");
+  if (rtForm) rtForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    let payload;
+    try {
+      payload = JSON.parse(document.getElementById("rtPayload").value || "{}");
+    } catch {
+      toast("Payload must be valid JSON", "error");
+      return;
+    }
+    const body = {
+      kind: document.getElementById("rtKind").value,
+      workerId: document.getElementById("rtWorker").value || null,
+      payload,
+      idempotencyKey: document.getElementById("rtIdem").value.trim() || null,
+      containsPrivateData: document.getElementById("rtPrivate").checked,
+      allowRemoteData: document.getElementById("rtAllowRemote").checked,
+    };
+    const timeout = document.getElementById("rtTimeout").value;
+    if (timeout) body.timeoutMs = Number(timeout);
+    const cost = document.getElementById("rtCost").value;
+    if (cost) body.estimatedCostUsd = Number(cost);
+    try {
+      const data = await api("/api/remote-tasks", { method: "POST", body });
+      toast(data.deduplicated ? "Duplicate submission returned existing task" : "Remote task queued");
+      await reloadCurrentView();
+    } catch (err) { toast(err.message, "error"); }
+  });
 }
 
 function renderSettings() {

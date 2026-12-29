@@ -1,6 +1,8 @@
 import type { BudgetSnapshot } from "./budget.js";
 import type { ResolvedPrice } from "./pricing.js";
+import { effectiveLocationClass } from "./store.js";
 import type {
+  LocationClass,
   ModelObservations,
   ModelRecord,
   ProviderConfigRecord,
@@ -16,6 +18,8 @@ export interface RouteRequirements {
   minContextTokens?: number;
   localOnly?: boolean;
   privacyRestricted?: boolean;
+  /** Explicitly allow authorised private-remote (e.g. Tailscale/LAN GPU) endpoints. Never allows public-cloud for privacy tasks. */
+  allowPrivateRemote?: boolean;
 }
 
 export interface RouteModelInput {
@@ -33,6 +37,7 @@ export interface RouteCandidateResult {
   providerId: string;
   modelId: string;
   category: "local" | "cloud";
+  locationClass: LocationClass;
   runtimeId: string | null;
   runtimeKind: string | null;
   enabled: boolean;
@@ -102,6 +107,7 @@ function evaluateHardRequirements(
   provider: ProviderConfigRecord,
   requirements: RouteRequirements,
   strategy: RoutingStrategy,
+  locationClass: LocationClass,
 ): string[] {
   const reasons: string[] = [];
   const localRequired =
@@ -109,12 +115,19 @@ function evaluateHardRequirements(
     Boolean(requirements.privacyRestricted) ||
     strategy === "local_only" ||
     strategy === "privacy_restricted";
-  if (localRequired && provider.category !== "local") {
+  if (localRequired && locationClass !== "local") {
     reasons.push(
       requirements.privacyRestricted || strategy === "privacy_restricted"
-        ? "Blocked: privacy-restricted task cannot use a cloud/remote provider"
-        : "Blocked: local-only task cannot use a cloud/remote provider",
+        ? "Blocked: privacy-restricted task cannot use a remote/cloud provider"
+        : "Blocked: local-only task cannot use a remote/cloud provider",
     );
+  }
+  if (
+    locationClass === "private-remote" &&
+    requirements.allowPrivateRemote === false &&
+    !localRequired
+  ) {
+    reasons.push("Blocked: private-remote endpoints are not authorised for this task (allowPrivateRemote=false)");
   }
   if (requirements.needsTools && model.supportsTools !== true) {
     reasons.push("Requires tool calling; not declared/verified for this model");
@@ -204,7 +217,8 @@ export function selectRoute(input: RouteSelectionInput): RouteSelectionResult {
     modelInputsById.set(item.model.id, item);
     const excludedReasons: string[] = [];
     if (!item.model.enabled) excludedReasons.push("Model is disabled");
-    excludedReasons.push(...evaluateHardRequirements(item.model, item.provider, requirements, strategy));
+    const locationClass = effectiveLocationClass(item.provider, item.runtime);
+    excludedReasons.push(...evaluateHardRequirements(item.model, item.provider, requirements, strategy, locationClass));
     excludedReasons.push(...evaluateAvailability(item.provider, item.model, item.status));
     excludedReasons.push(...evaluateBudget(item.price, budget));
     const score = costScoreUsd(item.price);
@@ -214,6 +228,7 @@ export function selectRoute(input: RouteSelectionInput): RouteSelectionResult {
       providerId: item.model.providerId,
       modelId: item.model.modelId,
       category: item.provider.category,
+      locationClass,
       runtimeId: item.model.runtimeId ?? item.provider.runtimeId ?? null,
       runtimeKind: item.runtime?.kind ?? null,
       enabled: item.model.enabled,
@@ -394,7 +409,13 @@ export function selectRoute(input: RouteSelectionInput): RouteSelectionResult {
     const hardOk = candidates
       .map((c) => ({ c, item: modelInputsById.get(c.id)! }))
       .filter(({ item }) => {
-        const hard = evaluateHardRequirements(item.model, item.provider, requirements, strategy);
+        const hard = evaluateHardRequirements(
+          item.model,
+          item.provider,
+          requirements,
+          strategy,
+          effectiveLocationClass(item.provider, item.runtime),
+        );
         return hard.length === 0;
       })
       .map((x) => x.c);
