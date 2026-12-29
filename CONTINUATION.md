@@ -5,8 +5,9 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest foundation commit:** `b736de1` (`Consolidate repository intelligence and add safe workspace restore`)
-- **Previous commits:** `3accf57` (universal orchestration registries), `bf4e031` (OpenCode coding agent harness), `704be02` (Mission Control UI + persistent workspace), `306eb6e` (inference checks + conversation history), `d17701c` (rebrand + connection status), `9db8e8b` (initial v0.1 foundation)
+- **Latest commit:** `a075162` (`Record Mission Control completeness and orchestration invariants` — documentation requirements update)
+- **Foundation implementation commit:** `b736de1` (`Consolidate repository intelligence and add safe workspace restore`)
+- **Previous commits:** `5136b67` (continuation notes), `3accf57` (universal orchestration registries), `bf4e031` (OpenCode coding agent harness), `704be02` (Mission Control UI + persistent workspace), `306eb6e` (inference checks + conversation history), `d17701c` (rebrand + connection status), `9db8e8b` (initial v0.1 foundation)
 - **Remote:** none configured; nothing pushed
 - **Working tree:** clean after this milestone commit
 - **Running process:** an older server build is still running on `http://127.0.0.1:3000` (left untouched per "do not restart ZenAgentic"). The latest build is in `dist/` and takes effect on next `npm start`.
@@ -14,6 +15,7 @@ Last updated: 2026-12-29
 ## Actual validation results (this environment)
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3
+- Documentation authority update `a075162`: recorded complete Mission Control product vision, memory/context subsystem requirements, task lifecycle/runtime reconciliation/interrupted-task recovery, cross-request budget semantics, untrusted-content boundaries, and model-management/single-agent gates in `ARCHITECTURE.md` and `ROADMAP.md`; no source code changed, tests re-run after edits.
 - `npm run typecheck` → exit 0, no errors
 - `npm test` → **35 tests, 35 pass, 0 fail**
   - Existing 33 tests preserved and passing
