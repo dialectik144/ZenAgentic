@@ -89,6 +89,9 @@ const state = {
   registryModels: [],
   runtimes: [],
   modelChecks: {},
+  discovered: {},
+  discoveredSearch: "",
+  opencodeDiscovered: null,
   routingPreview: null,
   relationships: null,
   calendarIntegrations: [],
@@ -3171,6 +3174,7 @@ function registrySectionHtml(registry) {
                   <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
                   <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-provider="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
                   <button type="button" class="btn sm" data-check-provider="${esc(p.id)}">Check connection</button>
+                <button type="button" class="btn sm" data-discover-provider="${esc(p.id)}">Discover models</button>
                 </div>
               </div>
               <span class="item-meta">
@@ -3181,6 +3185,7 @@ function registrySectionHtml(registry) {
                 <span>${!p.requiresApiKey ? "no API key needed" : p.hasApiKey ? `API key via ${esc(p.apiKeyEnv)}` : `missing API key (${esc(p.apiKeyEnv || "not set")})`}</span>
               </span>
               ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
+              <div class="discovered-box" data-discovered-for="${esc(p.id)}">${discoveredHtmlFor(p.id)}</div>
             </div>`;
             })
             .join("")}
@@ -3708,6 +3713,56 @@ function bindRegistryEvents() {
       }
     });
   });
+
+  const renderDiscoveredBoxes = () => {
+    document.querySelectorAll("[data-discovered-for]").forEach((box) => {
+      box.innerHTML = discoveredHtmlFor(box.getAttribute("data-discovered-for"));
+    });
+    bindDiscoveredAddButtons();
+  };
+  function bindDiscoveredAddButtons() {
+    document.querySelectorAll("[data-add-discovered]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const providerId = btn.getAttribute("data-provider");
+        const modelId = btn.getAttribute("data-model");
+        try {
+          await api("/api/registry/models", {
+            method: "POST",
+            body: { providerId, modelId, label: modelId },
+          });
+          const entry = (state.discovered[providerId]?.models || []).find((m) => m.id === modelId);
+          if (entry) entry.configured = true;
+          toast(`Added ${modelId} to the model registry`, "ok");
+          renderDiscoveredBoxes();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
+  }
+  document.querySelectorAll("[data-discover-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-discover-provider");
+      state.discovered = state.discovered || {};
+      try {
+        state.discovered[id] = await api(`/api/providers/${encodeURIComponent(id)}/discovered-models`);
+      } catch (err) {
+        state.discovered[id] = { error: err.message, models: [] };
+      }
+      renderDiscoveredBoxes();
+    });
+  });
+  const discoveredSearch = document.getElementById("discoveredSearch");
+  if (discoveredSearch) {
+    discoveredSearch.addEventListener("input", () => {
+      state.discoveredSearch = discoveredSearch.value;
+      document.querySelectorAll("[data-discovered-for]").forEach((box) => {
+        box.innerHTML = discoveredHtmlFor(box.getAttribute("data-discovered-for"));
+      });
+      bindDiscoveredAddButtons();
+    });
+  }
+  bindDiscoveredAddButtons();
 
   document.querySelectorAll("[data-toggle-model]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -4896,6 +4951,37 @@ function integrationRegistryCardHtml(registry) {
     </div>`;
 }
 
+function discoveredHtmlFor(providerId) {
+  const d = (state.discovered || {})[providerId];
+  if (!d) return `<span class="hint">Not discovered yet — use “Discover models”.</span>`;
+  if (d.error) return `<span class="hint">Discovery failed: ${esc(d.error)}</span>`;
+  const q = (state.discoveredSearch || "").trim().toLowerCase();
+  const visible = (d.models || []).filter((m) => !q || m.id.toLowerCase().includes(q));
+  const rows = visible.length
+    ? visible
+        .map(
+          (m) => `<div class="row spread">
+            <span class="mono">${esc(m.id)}</span>
+            <span class="row">
+              <span class="chip COMPLETED">discovered</span>
+              <span class="chip ${m.configured ? "COMPLETED" : ""}">configured: ${m.configured ? "yes" : "no"}</span>
+              <span class="chip ${m.inferenceTested ? "COMPLETED" : ""}">inference-tested: ${m.inferenceTested ? "yes" : "no"}</span>
+              ${m.configured ? "" : `<button type="button" class="btn sm primary" data-add-discovered data-provider="${esc(providerId)}" data-model="${esc(m.id)}">Add to registry</button>`}
+            </span>
+          </div>`,
+        )
+        .join("")
+    : `<span class="hint">${q ? `No discovered models match “${esc(state.discoveredSearch)}”.` : "The endpoint listed no models."}</span>`;
+  return `
+    <span class="item-meta">
+      <span class="status ${esc(d.status || "")}">${esc(statusLabel(d.status))}</span>
+      <span>${esc(d.message || "")}</span>
+      <span>discovered: ${(d.models || []).length} · checked ${esc(d.checkedAt ? formatDate(d.checkedAt) : "—")} · ${esc(d.latencyMs ?? "—")} ms</span>
+      ${d.locationClass ? `<span>location: ${esc(d.locationClass)}</span>` : ""}
+    </span>
+    <div class="stack" style="margin-top: 0.4rem">${rows}</div>`;
+}
+
 function modelManagementHtml(registry) {
   const providers = (registry && registry.providers) || [];
   const models = (registry && registry.models) || [];
@@ -4917,7 +5003,8 @@ function modelManagementHtml(registry) {
         <h3 class="card-title">Provider registry (endpoints)</h3>
         <span class="pill">${providers.length} provider(s)</span>
       </div>
-      <p class="hint">Built-ins come from .env (toggle only); custom providers persist here. Keys are env-var references only, never stored.</p>
+      <p class="hint">Built-ins come from .env (toggle only); custom providers persist here. Keys are env-var references only, never stored. “Discover models” lists what the endpoint itself reports — nothing is guessed from names.</p>
+      <div class="field" style="margin-bottom: 0.6rem"><label for="discoveredSearch">Search discovered models</label><input id="discoveredSearch" type="search" placeholder="Filter by model id…" value="${esc(state.discoveredSearch || "")}" /></div>
       <div class="stack">
         ${providers
           .map((p) => {
@@ -4930,6 +5017,7 @@ function modelManagementHtml(registry) {
                 <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
                 <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-provider="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
                 <button type="button" class="btn sm" data-check-provider="${esc(p.id)}">Check connection</button>
+                <button type="button" class="btn sm" data-discover-provider="${esc(p.id)}">Discover models</button>
               </div>
             </div>
             <span class="item-meta">
@@ -4947,6 +5035,7 @@ function modelManagementHtml(registry) {
               <span>inference-ready: ${st === null || st === undefined ? "not tested" : st.inferenceReady ? "yes" : "no"}</span>
             </span>
             ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
+            <div class="discovered-box" data-discovered-for="${esc(p.id)}">${discoveredHtmlFor(p.id)}</div>
           </div>`;
           })
           .join("")}
@@ -5078,6 +5167,15 @@ function renderModelsView() {
     </div>
     ${modelManagementHtml(registry)}
     <div class="card section">
+      <div class="card-head"><h3 class="card-title">OpenCode models (live discovery)</h3></div>
+      <p class="hint">Lists chat models your running OpenCode service reports for a workspace. Selection happens in Coding Agent; nothing here is downloaded or inferred.</p>
+      <div class="form-grid">
+        <div class="field"><label for="ocDirectory">Workspace directory</label><input id="ocDirectory" type="text" placeholder="e.g. /path/to/workspace" /></div>
+      </div>
+      <div class="form-actions"><button type="button" class="btn sm primary" id="ocDiscoverBtn">Discover OpenCode models</button></div>
+      <div id="ocDiscoveredResults" style="margin-top: 0.6rem"><span class="hint">Not discovered yet.</span></div>
+    </div>
+    <div class="card section">
       <div class="card-head"><h3 class="card-title">Related controls</h3></div>
       <p class="hint">Task routing policies, orchestration limits (max parallel sessions, delegation depth, spending limits), verification policies and backup are in <strong>Settings</strong>. OpenCode models are listed live in <strong>Coding Agent</strong>.</p>
       <div class="form-actions">
@@ -5090,6 +5188,33 @@ function renderModelsView() {
   viewRoot.querySelectorAll("[data-goto]").forEach((el) => {
     el.addEventListener("click", () => navigate(el.getAttribute("data-goto")));
   });
+  const ocBtn = document.getElementById("ocDiscoverBtn");
+  const ocOut = document.getElementById("ocDiscoveredResults");
+  if (ocBtn && ocOut) {
+    ocBtn.addEventListener("click", async () => {
+      try {
+        let directory = document.getElementById("ocDirectory").value.trim();
+        if (!directory) {
+          const ws = await api("/api/coding/workspaces");
+          directory = ws.defaultDirectory || ws.workspaces?.[0]?.directory || "";
+          if (directory) document.getElementById("ocDirectory").value = directory;
+        }
+        if (!directory) throw new Error("Enter a workspace directory (or open Coding Agent once to populate workspaces)");
+        const data = await api(`/api/opencode/models?directory=${encodeURIComponent(directory)}`);
+        state.opencodeDiscovered = data;
+        const rows = (data.models || [])
+          .map(
+            (m) => `<div class="row spread"><span><span class="mono">${esc(m.providerID)}/${esc(m.id)}</span> <span class="muted">${esc(m.name)}</span></span><span class="row">${m.free ? '<span class="chip COMPLETED">free</span>' : ""}<span class="hint">select in Coding Agent</span></span></div>`,
+          )
+          .join("");
+        ocOut.innerHTML = data.models?.length
+          ? `<div class="stack">${rows}</div>`
+          : `<span class="hint">OpenCode listed no chat models for ${esc(data.directory)}.</span>`;
+      } catch (err) {
+        ocOut.innerHTML = `<span class="notice">${esc(err.message)}</span>`;
+      }
+    });
+  }
 }
 
 function renderIntegrationsView() {

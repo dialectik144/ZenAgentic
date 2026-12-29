@@ -726,6 +726,13 @@ textarea {
   min-width: 0;
 }
 
+.discovered-box {
+  margin-top: 0.45rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+
 /* Tables (Devices view): scroll horizontally instead of overflowing the page. */
 .table-wrap {
   overflow-x: auto;

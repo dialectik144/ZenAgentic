@@ -182,7 +182,8 @@ function evaluateModels(
       authenticated: true,
       modelAvailable: true,
       message: `Connected and authenticated at ${baseUrl}. Model "${provider.model}" is available.`,
-      availableModels: listed,
+      // Full discovered list (display in messages stays capped via `listed`).
+      availableModels: models,
     };
   }
   return {
@@ -191,7 +192,7 @@ function evaluateModels(
     authenticated: true,
     modelAvailable: false,
     message: `Connected and authenticated at ${baseUrl}, but model "${provider.model}" was not found. Available models: ${listed.join(", ")}${models.length > listed.length ? ", …" : ""}. Check the model name in .env.`,
-    availableModels: listed,
+    availableModels: models,
   };
 }
 

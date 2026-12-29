@@ -2660,7 +2660,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
-    const providerAction = /^\/api\/providers\/([^/]+)\/(test|status|infer|readiness)$/.exec(path);
+    const providerAction = /^\/api\/providers\/([^/]+)\/(test|status|infer|readiness|discovered-models)$/.exec(path);
     if (providerAction) {
       const providerId = decodeParam(providerAction[1]!);
       const action = providerAction[2]!;
@@ -2733,6 +2733,37 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         } finally {
           budgetTracker.release(requestId);
         }
+        return;
+      }
+      if (action === "discovered-models") {
+        if (method !== "GET") throw new ProviderError("Method not allowed", 405);
+        const startedAt = Date.now();
+        const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+        const registryModels = store.listModels().filter((m) => m.providerId === provider.id);
+        const discovered = (status.availableModels ?? []).map((modelId) => {
+          const rec = registryModels.find((m) => m.modelId === modelId);
+          return {
+            id: modelId,
+            configured: Boolean(rec),
+            inferenceTested: Boolean(rec?.verifiedCapabilities?.chat),
+            enabled: rec ? rec.enabled : null,
+          };
+        });
+        sendJson(res, 200, {
+          providerId: provider.id,
+          label: provider.label,
+          locationClass: effectiveLocationClass(provider, provider.runtime),
+          enabled: provider.enabled,
+          available: provider.available,
+          latencyMs: Date.now() - startedAt,
+          checkedAt: status.checkedAt,
+          status: status.status,
+          connected: status.connected,
+          authenticated: status.authenticated,
+          modelAvailable: status.modelAvailable,
+          message: status.message,
+          models: discovered,
+        });
         return;
       }
       if (action === "readiness") {
@@ -5412,6 +5443,42 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       } finally {
         budgetTracker.release(requestId);
       }
+      return;
+    }
+
+    // --- OpenCode model discovery (live list for a workspace) ----------
+    if (path === "/api/opencode/models") {
+      if (method !== "GET") throw new ProviderError("Method not allowed", 405);
+      const directoryParam = url.searchParams.get("directory");
+      if (!directoryParam) {
+        throw new ProviderError('Query parameter "directory" is required (an existing workspace directory)', 400);
+      }
+      const directory = resolveWorkspaceDirectory(directoryParam, config.workspaceRoots);
+      const client = await requireAppOpenCodeClient();
+      const resp = await client.listModels(directory);
+      const models = (resp.data ?? [])
+        .map((m) => asRecord(m))
+        .filter(
+          (m) =>
+            m.enabled !== false &&
+            m.type === "chat" &&
+            typeof m.providerID === "string" &&
+            typeof m.id === "string",
+        )
+        .map((m) => ({
+          providerID: String(m.providerID),
+          id: String(m.id),
+          modelID: String(m.modelID ?? m.id),
+          name: String(m.name ?? m.id),
+          free:
+            Array.isArray(m.cost) &&
+            m.cost.length > 0 &&
+            m.cost.every(
+              (c: unknown) =>
+                Number(asRecord(c).input ?? 0) === 0 && Number(asRecord(c).output ?? 0) === 0,
+            ),
+        }));
+      sendJson(res, 200, { directory, count: models.length, models });
       return;
     }
 
