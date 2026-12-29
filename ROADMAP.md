@@ -45,7 +45,7 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (48 tests).
+- [x] `npm test` exits 0 with no skipped tests (50 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
@@ -141,32 +141,37 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [ ] Project isolation and remote-privacy rules are enforced in retrieval and covered by automated tests.
 - [ ] Memory data is included in backup/export/restore and remains recoverable; derived indexes are rebuildable.
 - [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config (plugin responses treated as untrusted and never able to override permissions).
-- [ ] Visual relationship view only for real stored relationships (models ↔ agents ↔ tools ↔ projects ↔ memory); no fabricated graph data.
+- [x] Relationship view in Mission Control built only from real stored configuration (providers, models, runtimes, agents, tools, projects, memories, tasks, integrations) via `GET /api/relationships`; no fabricated graph data.
 - [ ] Calendar/integration entries only from real configured integrations (no simulated calendar data).
 - [ ] Mission Control surfaces cover Dashboard, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory relationships, Tools, Inbox and calendar integrations; each shows genuine state or an explicit empty/planned state.
 - [ ] Full browser CRUD for runtimes, routing rules and verification policies; providers editing.
 - [ ] No Prompt Studio or prompting-template subsystem.
 
-## 6. Controlled multi-agent execution — PLANNED
+## 6. Controlled multi-agent execution — PARTIAL (controlled foundation implemented)
 **Depends on:** milestones 3–5.
-**Hard gate:** single-agent Coding Agent reliability (milestone 2), model management (milestone 3), security foundations, and dedicated memory/context engineering (milestone 5) must be complete before controlled multi-agent execution.
+**Status:** bounded deterministic parent-child orchestration is implemented and verified (live and automated); routing-rule-driven automatic dispatch, parallel execution inside one tree and verification execution remain planned.
 
-**Implemented foundations**
-- `maxParallelSessions` (default 1) enforced for coding sessions (HTTP 429).
-- Per-session timeout enforced via interrupt (default 120000 ms from `defaultTimeoutMs`).
-- Cancellation via OpenCode `session.interrupt`; isolated workspace per session; `WORKSPACE_ROOTS` allowlist.
-- Four default agent roles (Planner, Builder, Researcher, Reviewer) with definitions/permissions and default routing rules.
+**Implemented foundations (verified in `test/multi-agent.test.ts` and live OpenCode run)**
+- Unified integration registry (`/api/integrations`) for MCP/OpenCode/local-executable/service/remote-api/plugin/custom entries with separate installed/configured/enabled/connected/authenticated/available/failed states, non-secret auth env references and test checks.
+- Agent profiles with purpose, instructions, runtime, provider/model/registered model, tool permissions, project ids, memory access, context budget, spending limit, verification policy and max concurrency; persisted across restarts.
+- Explicit delegation (`POST /api/tasks/:id/delegate`, `parentTaskId`), parent/child task relationships, handoffs, structured results (`result`, `resultData`), dependencies (`task_dependencies`), depth limit (`maxDelegationDepth`, default 2), inherited/narrowed workspace, budget, context, tool policy and memory scope.
+- Controlled task-tree execution (`POST /api/tasks/:id/execute`) through real OpenCode sessions; permission approvals remain manual; failure/dependency failure propagation and cancellation (`/api/tasks/:id/cancel`) mark descendants failed; restart reconciliation on task reads.
+- `maxParallelSessions` (default 1) enforced for separate task trees and manual coding sessions (HTTP 429); per-session timeout enforced via interrupt; one tree executes tasks deterministically one at a time.
+- Mission Control: Projects page delegation, task tree details/history/results/errors, run/cancel/open-session controls; Agents page full profile fields; Settings integration registry + relationship view.
+- Live real workflow demonstrated with OpenCode v2.7.0 and free model: Lead (plan, read-only) → Coder (edit + shell approvals, fix bug, `npm test` pass 1) → Reviewer (read-only verification); all completed, persisted across restart, private memory excluded from Coder prompt.
 
 **Remaining acceptance criteria**
-- [ ] Task dispatch assigns work to enabled agents according to routing rules.
-- [ ] Parallel execution respects `maxParallelSessions`, per-session timeout, cancellation and isolated workspaces, with no cross-session file leaks.
-- [ ] Agent execution is permission-gated and audited; no browser-run arbitrary terminal without approval.
-- [ ] Automatic verification runs only when its policy is enabled.
-- [ ] Usage, cost and errors are recorded per agent/session; spending limit blocks new runs, including pending concurrent spending and unknown-pricing handling.
-- [ ] Persistent task lifecycle states are defined and enforced separately from actual process/runtime state; stored task state is never displayed as live process activity.
-- [ ] Runtime reconciliation: after restart/backend disconnect, stored execution records are reconciled against actual backend activity; interrupted/orphaned tasks are surfaced for recovery (retry/resume, mark failed, or return to pending) and never silently completed.
-- [ ] Untrusted content (external documents, tool responses, plugin responses, model outputs) cannot override permissions or user instructions.
-- [ ] Automated integration tests demonstrate a multi-agent workflow end-to-end, including interrupted-task recovery.
+- [ ] Task dispatch automatically assigns work to enabled agents according to routing rules (`POST /api/chat routeTaskType` and `/api/routing/select` are implemented; project-task dispatch is not).
+- [x] Concurrency, timeout, cancellation and isolated workspace respect limits; no cross-session file leaks in the tested workflow.
+- [x] Agent execution is permission-gated and audited; no browser-run arbitrary terminal without approval.
+- [ ] Automatic verification runs only when its policy is enabled (verification execution is still planned).
+- [x] Usage, cost and errors are recorded per agent/session; spending limit blocks new runs; pending reservations and unknown pricing are handled for chat/test/coding requests.
+- [x] Persistent task lifecycle states are enforced separately from actual process/runtime state; stored state is never presented as live process activity.
+- [x] Runtime reconciliation after restart/backend disconnect reconciles stored ACTIVE tasks against OpenCode; interrupted/orphaned tasks are marked FAILED with events and never silently completed.
+- [ ] Dedicated recovery UI for interrupted tasks (retry/resume, mark failed, return to pending) and full task↔session recovery actions.
+- [x] Untrusted content (external documents, tool responses, plugin responses, model outputs) is treated as data and cannot override server/OpenCode permissions.
+- [x] Automated integration tests demonstrate a multi-agent workflow end-to-end, including failure propagation, cancellation and interrupted-task reconciliation.
+- [ ] Parallel execution of multiple tasks inside one tree (currently deterministic sequential within a tree; multiple trees limited by `maxParallelSessions`).
 
 ## 7. Windows migration and measured local inference — PLANNED
 **Depends on:** milestones 1–6.

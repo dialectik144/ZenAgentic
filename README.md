@@ -54,6 +54,9 @@ There is intentionally no Prompt Studio or prompting-template subsystem.
 - Per-model and per-provider `enabled` flags enforced on Chat/Test Prompt.
 - Model registry supports capabilities, settings, tags (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), optional USD pricing and runtime links.
 - Enforced execution controls: `maxParallelSessions` (HTTP 429), per-session timeout, cancellation, `spendingLimitUsd` (HTTP 402) when pricing/cost data is available, and optional `WORKSPACE_ROOTS` allowlist.
+- **Unified integration registry** (`/api/integrations`): MCP servers/tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters, each with identity, transport/endpoint/command, auth env reference (never a value), capabilities, permissions, config, installed/configured/enabled flags and persisted last state. Enabled integrations can be tested without inference charges; disabled integrations cannot execute (disabling OpenCode blocks new coding/orchestration runs).
+- **Controlled multi-agent task trees**: explicit delegation (`/api/tasks/:id/delegate`), parent/child tasks, handoffs/results, dependencies, depth limit, per-task workspace, and execution via OpenCode (`/api/tasks/:id/execute`). Children inherit or narrow project/workspace, budgets/context, tool permissions, memory access and privacy. Parent/dependency failure and cancellation propagate; active tasks reconcile on restart. One tree runs deterministically (sequential tasks); separate trees respect `maxParallelSessions`. No recursive agent spawning or unrestricted autonomy.
+- **Agent profiles**: name, role, purpose, description, instructions, provider/model/registered model, runtime, tool permissions (`name=allow|ask|deny`), project ids, memory access (`none`/`project`/`all`), context budget, spending limit, verification policy and concurrency.
 - Verification policies are optional and off by default; selecting a remote reviewer model requires explicit `allowRemoteReview: true`. Automatic verification execution is planned, not implemented.
 - Memory scoping: `GET /api/memories/context` returns only memories safe for the target (`private` never goes to remote targets; `project` only within its project).
 - Safe JSON **export and restore** in Settings/API (transactional, merge or confirmed replace, never replaces the active database file).
@@ -96,7 +99,7 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (48 tests)
+npm test              # build + node --test dist/test (50 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 ```
@@ -125,10 +128,12 @@ ZenAgentic/
 ## Known limitations / not yet implemented
 
 - No cloud API keys or local model server are configured in this workspace; live Chat inference is pending user credentials (Coding Agent live-tested through OpenCode with a free model).
-- Agent execution in the Agents page and autonomous multi-agent delegation are not implemented; Coding Agent runs one OpenCode session at a time.
+- Controlled multi-agent execution is implemented for explicit parent-child task trees via OpenCode; there is no autonomous/recursive spawning, and tasks inside one tree run sequentially (separate trees respect `maxParallelSessions`).
 - Automatic verification execution is not implemented (policy storage/consent only).
-- Task routing can be previewed and used for Chat via `routeTaskType`, but automatic multi-agent dispatch of project tasks is not implemented yet.
-- Plugin/MCP registry entries are stored configuration only; no plugin runtime.
+- Task routing can be previewed and used for Chat via `routeTaskType`; routing-rule-driven automatic dispatch of project tasks is not implemented yet.
+- Plugin/MCP registry entries support configuration, discovery and safety checks only; no MCP/plugin tool execution loop yet.
+- Local executables/services integrations are discovery-only; only OpenCode is executed as an agent runtime.
+- Full interrupted-task recovery UI is not implemented; active tasks are reconciled on read against OpenCode.
 - Coding Agent requires a running OpenCode v2 service; no streaming (UI polls every 1.5 s).
 - Browser UI supports adding custom providers/models/runtimes/tools/policies and enabling/disabling models, tools, policies and providers; editing/deleting some registry entries is still API-only.
 - No backup restore UI for the raw SQLite file (JSON restore is in the UI; SQLite restore is documented and offline).

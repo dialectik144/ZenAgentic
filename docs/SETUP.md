@@ -135,7 +135,7 @@ curl -s -X POST http://127.0.0.1:3000/api/restore \
 - `mode: "merge"` (default) keeps existing rows and inserts missing ones by id. Provider settings/registries in the export are upserted; existing conversations/projects/tasks/agents/memory are not replaced.
 - `mode: "replace"` clears workspace data first and requires `"confirm": "REPLACE"`. It is available through the API only; use it only with a verified backup.
 - Validation errors (wrong app name, missing collections, invalid enum values, foreign-key failures, invalid or newer `schemaVersion`) return HTTP 400 and roll back the entire transaction.
-- The SQLite database stores `schema_version` in its `meta` table (currently `2`). A database written by a newer unsupported schema is refused at open rather than modified; older databases are migrated in place on startup.
+- The SQLite database stores `schema_version` in its `meta` table (currently `3`). A database written by a newer unsupported schema is refused at open rather than modified; older databases are migrated in place on startup.
 - A system notification "Workspace restored" is added to the Inbox on success.
 
 ### B. SQLite backup restore (server must be stopped)

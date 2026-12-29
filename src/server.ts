@@ -18,6 +18,12 @@ import {
   OpenCodeError,
 } from "./opencode.js";
 import type { PermissionRule } from "./opencode.js";
+import { findExecutable } from "./platform.js";
+import {
+  buildDelegatedTaskPrompt,
+  computeEffectiveToolPolicy,
+  selectMemoriesForAgent,
+} from "./orchestrator.js";
 import { estimateCostFromPrice, estimateReservationUsd, resolveModelPrice } from "./pricing.js";
 import type { ResolvedPrice } from "./pricing.js";
 import { BudgetTracker, checkBudgetOrThrow } from "./budget.js";
@@ -31,8 +37,10 @@ import {
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
 import {
+  AGENT_MEMORY_ACCESS,
   AGENT_ROLES,
   ConversationStore,
+  INTEGRATION_KINDS,
   isAgentRole,
   isMemoryVisibility,
   isTaskStatus,
@@ -44,12 +52,17 @@ import {
   VERIFICATION_TRIGGERS,
 } from "./store.js";
 import type {
+  Agent,
+  AgentMemoryAccess,
   AgentRole,
   CodingSessionRecord,
+  IntegrationKind,
   ModelRecord,
   ProviderConfigRecord,
   RoutingStrategy,
   RuntimeKind,
+  Task,
+  TaskDetail,
   TaskStatus,
   ToolKind,
   VerificationTrigger,
@@ -203,6 +216,44 @@ function getStringArray(
     throw new ProviderError(`Field "${field}" can have at most 50 entries`, 400);
   }
   return cleaned;
+}
+
+function parseIntegrationKind(
+  value: unknown,
+  fallback?: IntegrationKind,
+): IntegrationKind {
+  if (value === undefined || value === null || value === "") {
+    if (fallback) return fallback;
+    throw new ProviderError(
+      `Field "kind" must be one of: ${INTEGRATION_KINDS.join(", ")}`,
+      400,
+    );
+  }
+  if (
+    typeof value !== "string" ||
+    !(INTEGRATION_KINDS as readonly string[]).includes(value)
+  ) {
+    throw new ProviderError(
+      `Field "kind" must be one of: ${INTEGRATION_KINDS.join(", ")}`,
+      400,
+    );
+  }
+  return value as IntegrationKind;
+}
+
+function parseOptionalAuthEnv(
+  body: Record<string, unknown>,
+  field = "authEnv",
+): string | null | undefined {
+  if (body[field] === undefined) return undefined;
+  if (body[field] === null || body[field] === "") return null;
+  if (typeof body[field] !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(body[field] as string)) {
+    throw new ProviderError(
+      `Field "${field}" must be an environment variable name (letters, digits, underscore)`,
+      400,
+    );
+  }
+  return body[field] as string;
 }
 
 function parseRoutingStrategy(value: unknown, fallback: RoutingStrategy): RoutingStrategy {
@@ -656,6 +707,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
   const budgetTracker = new BudgetTracker();
 
+  async function requireAppOpenCodeClient(): Promise<OpenCodeClient> {
+    const integration = store.getIntegration("opencode");
+    if (integration && !integration.enabled) {
+      throw new ProviderError(
+        "OpenCode integration is disabled in the integration registry.",
+        400,
+      );
+    }
+    return requireOpenCodeClient();
+  }
+
   function resolveProviders() {
     return store.listProviderConfigs().map((record) => {
       const configured = config.providers.find((p) => p.id === record.id);
@@ -769,9 +831,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   const enrichAgent = (agent: ReturnType<ConversationStore["getAgent"]> & object) => {
     const registryModel = agent.modelRegistryId ? store.getModel(agent.modelRegistryId) : null;
     const provider = store.getProviderConfig(registryModel?.providerId ?? agent.providerId);
+    const runtime = agent.runtimeId ? store.getRuntime(agent.runtimeId) : null;
     return {
       ...agent,
       providerLabel: provider ? provider.label : agent.providerId,
+      runtime: runtime
+        ? { id: runtime.id, name: runtime.name, kind: runtime.kind, enabled: runtime.enabled }
+        : null,
       effectiveModel:
         registryModel?.modelId ?? (agent.model.length > 0 ? agent.model : (provider?.model ?? "")),
       registryModel: registryModel
@@ -942,6 +1008,90 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (reviewerAgentId && !store.getAgent(reviewerAgentId)) {
       throw new ProviderError(`Unknown agent: ${reviewerAgentId}`, 400);
     }
+  }
+
+  function parseToolPermissionsBody(
+    body: Record<string, unknown>,
+  ): Record<string, "allow" | "ask" | "deny"> | undefined {
+    const raw = getObjectField(body, "toolPermissions");
+    if (raw === undefined) return undefined;
+    const out: Record<string, "allow" | "ask" | "deny"> = {};
+    for (const [tool, effect] of Object.entries(raw)) {
+      if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(tool)) {
+        throw new ProviderError(`Invalid tool name in "toolPermissions": ${tool}`, 400);
+      }
+      if (effect !== "allow" && effect !== "ask" && effect !== "deny") {
+        throw new ProviderError(
+          `Field "toolPermissions.${tool}" must be "allow", "ask" or "deny"`,
+          400,
+        );
+      }
+      out[tool] = effect;
+    }
+    return out;
+  }
+
+  function parseAgentRuntimeId(
+    body: Record<string, unknown>,
+  ): string | null | undefined {
+    if (body.runtimeId === undefined) return undefined;
+    if (body.runtimeId === null || body.runtimeId === "") return null;
+    if (typeof body.runtimeId !== "string") {
+      throw new ProviderError('Field "runtimeId" must be a string or null', 400);
+    }
+    const runtime = store.getRuntime(body.runtimeId.trim());
+    if (!runtime) throw new ProviderError(`Unknown runtime: ${body.runtimeId}`, 400);
+    return runtime.id;
+  }
+
+  function validateAgentProvider(providerId: string, runtimeId: string | null | undefined): void {
+    const runtime = runtimeId ? store.getRuntime(runtimeId) : null;
+    if (runtime && runtime.kind === "opencode") return; // OpenCode provider/model refs are validated at execution
+    if (!resolveProvider(providerId)) {
+      throw new ProviderError(`Unknown provider: ${providerId}`, 400);
+    }
+  }
+
+  function parseAgentProjectIds(body: Record<string, unknown>): string[] | undefined {
+    const ids = getStringArray(body, "projectIds");
+    if (ids === undefined) return undefined;
+    for (const id of ids) {
+      if (!store.getProject(id)) throw new ProviderError(`Unknown project: ${id}`, 400);
+    }
+    return ids;
+  }
+
+  function parseAgentMemoryAccess(
+    body: Record<string, unknown>,
+  ): AgentMemoryAccess | undefined {
+    if (body.memoryAccess === undefined) return undefined;
+    if (
+      typeof body.memoryAccess !== "string" ||
+      !(AGENT_MEMORY_ACCESS as readonly string[]).includes(body.memoryAccess)
+    ) {
+      throw new ProviderError(
+        `Field "memoryAccess" must be one of: ${AGENT_MEMORY_ACCESS.join(", ")}`,
+        400,
+      );
+    }
+    return body.memoryAccess as AgentMemoryAccess;
+  }
+
+  function parseAgentVerificationPolicyId(
+    body: Record<string, unknown>,
+  ): string | null | undefined {
+    if (body.verificationPolicyId === undefined) return undefined;
+    if (body.verificationPolicyId === null || body.verificationPolicyId === "") return null;
+    if (typeof body.verificationPolicyId !== "string") {
+      throw new ProviderError('Field "verificationPolicyId" must be a string or null', 400);
+    }
+    if (!store.getVerificationPolicy(body.verificationPolicyId)) {
+      throw new ProviderError(
+        `Unknown verification policy: ${body.verificationPolicyId}`,
+        400,
+      );
+    }
+    return body.verificationPolicyId;
   }
 
   function validateRoutingRefs(
@@ -1259,6 +1409,1049 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return { ...result, rule };
   }
 
+  interface IntegrationStatus {
+    id: string;
+    kind: IntegrationKind;
+    installed: boolean;
+    configured: boolean;
+    enabled: boolean;
+    connected: boolean;
+    authenticated: boolean;
+    available: boolean;
+    failed: boolean;
+    state: string;
+    message: string;
+    checkedAt: string;
+  }
+
+  async function testIntegration(record: ReturnType<ConversationStore["getIntegration"]> & object): Promise<IntegrationStatus> {
+    const checkedAt = new Date().toISOString();
+    const base: IntegrationStatus = {
+      id: record.id,
+      kind: record.kind,
+      installed: record.installed,
+      configured: record.configured,
+      enabled: record.enabled,
+      connected: false,
+      authenticated: false,
+      available: false,
+      failed: false,
+      state: "unchecked",
+      message: "",
+      checkedAt,
+    };
+    if (!record.enabled) {
+      return {
+        ...base,
+        state: "disabled",
+        message: "Integration is disabled. Enable it before testing or executing.",
+      };
+    }
+    if (!record.installed) {
+      return {
+        ...base,
+        state: "not-installed",
+        message: "Integration is marked as not installed.",
+      };
+    }
+    if (record.kind === "opencode" || record.authType === "opencode-service") {
+      const service = await discoverOpenCodeService();
+      if (!service) {
+        return {
+          ...base,
+          failed: true,
+          state: "failed",
+          message:
+            "OpenCode service not found. Start OpenCode or set OPENCODE_SERVER_URL / OPENCODE_PASSWORD.",
+        };
+      }
+      try {
+        const info = await new OpenCodeClient(service).info();
+        return {
+          ...base,
+          connected: true,
+          authenticated: true,
+          available: true,
+          failed: false,
+          state: "available",
+          message: `OpenCode ${info.version ?? service.version ?? "unknown"} reachable on loopback (PID ${info.pid ?? service.pid ?? "unknown"}).`,
+        };
+      } catch (err) {
+        return {
+          ...base,
+          connected: true,
+          authenticated: false,
+          failed: true,
+          state: "failed",
+          message: `OpenCode service did not respond: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    const providerId =
+      typeof record.config.providerId === "string" && record.config.providerId.length > 0
+        ? record.config.providerId
+        : null;
+    if (providerId) {
+      const provider = resolveProvider(providerId);
+      if (!provider) {
+        return {
+          ...base,
+          failed: true,
+          state: "failed",
+          message: `Referenced provider not found: ${providerId}`,
+        };
+      }
+      const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+      const available = status.authenticated && status.modelAvailable !== false;
+      const failed = status.status === "error" || status.status === "disconnected";
+      return {
+        ...base,
+        installed: true,
+        connected: status.connected,
+        authenticated: status.authenticated,
+        available,
+        failed,
+        state: available ? "available" : status.status,
+        message: status.message,
+      };
+    }
+    if (
+      record.kind === "local-executable" ||
+      (record.kind === "mcp" && record.command && !record.endpoint)
+    ) {
+      if (!record.command) {
+        return {
+          ...base,
+          configured: false,
+          state: "not-configured",
+          message: "No executable command is configured.",
+        };
+      }
+      const exe = findExecutable(record.command, config.env);
+      if (!exe) {
+        return {
+          ...base,
+          installed: false,
+          failed: true,
+          state: "not-installed",
+          message: `Executable not found: ${record.command}`,
+        };
+      }
+      return {
+        ...base,
+        installed: true,
+        connected: true,
+        authenticated: true,
+        available: true,
+        failed: false,
+        state: "available",
+        message: `Executable found: ${exe} (not executed by this check).`,
+      };
+    }
+    if (record.endpoint) {
+      let parsed: URL;
+      try {
+        parsed = new URL(record.endpoint);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error("bad protocol");
+        }
+      } catch {
+        return {
+          ...base,
+          configured: false,
+          failed: true,
+          state: "not-configured",
+          message: "Endpoint must be an http(s) URL.",
+        };
+      }
+      if (!record.configured) {
+        return {
+          ...base,
+          state: "not-configured",
+          message: "Integration is not marked as configured.",
+        };
+      }
+      const headers: Record<string, string> = {};
+      if (record.authEnv) {
+        const token = config.env[record.authEnv] ?? process.env[record.authEnv];
+        if (token) headers.authorization = `Bearer ${token}`;
+      }
+      try {
+        const resp = await fetchImpl(record.endpoint, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(3000),
+        });
+        const connected = true;
+        const authenticated = resp.status !== 401 && resp.status !== 403;
+        const failed = resp.status >= 500;
+        const available = authenticated && !failed;
+        return {
+          ...base,
+          connected,
+          authenticated,
+          available,
+          failed,
+          state: available
+            ? "available"
+            : resp.status === 401 || resp.status === 403
+              ? "unauthenticated"
+              : "connected",
+          message: `Endpoint answered HTTP ${resp.status}.`,
+        };
+      } catch (err) {
+        return {
+          ...base,
+          failed: true,
+          state: "failed",
+          message: `Could not reach endpoint: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    return {
+      ...base,
+      configured: false,
+      state: "not-configured",
+      message: "No endpoint, command or providerId is configured for this integration.",
+    };
+  }
+
+  function createTaskFromBody(
+    body: Record<string, unknown>,
+    forcedParentId?: string | null,
+  ): TaskDetail {
+    const title = getString(body, "title", { required: true, max: 200 })!;
+    const description = getString(body, "description", { max: 4000 }) ?? "";
+    const parentTaskId =
+      forcedParentId !== undefined
+        ? forcedParentId
+        : (getNullableId(body, "parentTaskId") ?? null);
+    const parent = parentTaskId ? store.getTask(parentTaskId) : null;
+    if (parentTaskId && !parent) {
+      throw new ProviderError(`Unknown parent task: ${parentTaskId}`, 400);
+    }
+    const orchestration = store.getOrchestrationSettings();
+    const depth = parent ? parent.depth + 1 : 0;
+    if (depth > orchestration.maxDelegationDepth) {
+      throw new ProviderError(
+        `Delegation depth limit reached (max ${orchestration.maxDelegationDepth})`,
+        400,
+      );
+    }
+    let projectId: string | null;
+    if (body.projectId !== undefined) projectId = getNullableId(body, "projectId") ?? null;
+    else projectId = parent?.projectId ?? null;
+    if (projectId && !store.getProject(projectId)) {
+      throw new ProviderError(`Unknown project: ${projectId}`, 400);
+    }
+    let agentId: string | null;
+    if (body.agentId !== undefined) agentId = getNullableId(body, "agentId") ?? null;
+    else agentId = parent?.agentId ?? null;
+    if (agentId && !store.getAgent(agentId)) {
+      throw new ProviderError(`Unknown agent: ${agentId}`, 400);
+    }
+    let workspace: string | null = parent?.workspace ?? null;
+    if (body.workspace !== undefined) {
+      const raw = getString(body, "workspace", { max: 1000 });
+      workspace =
+        raw && raw.length > 0
+          ? resolveWorkspaceDirectory(raw, config.workspaceRoots)
+          : null;
+    }
+    let status: TaskStatus = "PENDING";
+    if (body.status !== undefined) {
+      if (!isTaskStatus(body.status)) {
+        throw new ProviderError(`Invalid status. Use one of: ${TASK_STATUSES.join(", ")}`, 400);
+      }
+      status = body.status;
+    }
+    const handoff = getString(body, "handoff", { max: 20000 }) ?? "";
+    const requestedBudget = getNumberField(body, "budgetLimitUsd", {
+      min: 0,
+      max: 1_000_000,
+      allowNull: true,
+    });
+    let budgetLimitUsd: number | null;
+    if (parent && parent.budgetLimitUsd !== null) {
+      if (requestedBudget === undefined || requestedBudget === null) {
+        budgetLimitUsd = parent.budgetLimitUsd;
+      } else if (requestedBudget > parent.budgetLimitUsd) {
+        throw new ProviderError(
+          `Delegated task budget cannot exceed parent task budget (${parent.budgetLimitUsd} USD)`,
+          400,
+        );
+      } else {
+        budgetLimitUsd = requestedBudget;
+      }
+    } else {
+      budgetLimitUsd = requestedBudget ?? null;
+    }
+    const requestedContext = getNumberField(body, "contextBudget", {
+      min: 100,
+      max: 10_000_000,
+      integer: true,
+      allowNull: true,
+    });
+    let contextBudget: number | null;
+    if (parent && parent.contextBudget !== null) {
+      if (requestedContext === undefined || requestedContext === null) {
+        contextBudget = parent.contextBudget;
+      } else if (requestedContext > parent.contextBudget) {
+        throw new ProviderError(
+          `Delegated task context budget cannot exceed parent task context budget (${parent.contextBudget})`,
+          400,
+        );
+      } else {
+        contextBudget = requestedContext;
+      }
+    } else {
+      contextBudget = requestedContext ?? null;
+    }
+    let dependsOn: string[] | undefined;
+    if (body.dependsOn !== undefined) {
+      if (body.dependsOn === null) {
+        dependsOn = [];
+      } else if (
+        !Array.isArray(body.dependsOn) ||
+        !body.dependsOn.every((v) => typeof v === "string")
+      ) {
+        throw new ProviderError('Field "dependsOn" must be an array of task ids', 400);
+      } else {
+        dependsOn = (body.dependsOn as string[]).map((v) => v.trim()).filter(Boolean);
+      }
+      for (const depId of dependsOn) {
+        if (!store.getTask(depId)) {
+          throw new ProviderError(`Unknown dependency task: ${depId}`, 400);
+        }
+      }
+    }
+    try {
+      return store.createTask({
+        title,
+        description,
+        projectId,
+        agentId,
+        parentTaskId,
+        status,
+        workspace,
+        handoff,
+        budgetLimitUsd,
+        contextBudget,
+        depth,
+        dependsOn,
+      });
+    } catch (err) {
+      throw new ProviderError(err instanceof Error ? err.message : String(err), 400);
+    }
+  }
+
+  function buildRelationships() {
+    const providers = store.listProviderConfigs();
+    const runtimes = store.listRuntimes();
+    const models = store.listModels();
+    const agents = store.listAgents();
+    const tools = store.listTools();
+    const projects = store.listProjects();
+    const memories = store.listMemories();
+    const tasks = store.listTasks();
+    const integrations = store.listIntegrations();
+    const links: Array<Record<string, unknown>> = [];
+    const add = (from: string, to: string, type: string, extra: Record<string, unknown> = {}) =>
+      links.push({ from, to, type, ...extra });
+    for (const model of models) {
+      const provider = providers.find((p) => p.id === model.providerId);
+      if (provider) {
+        add(`model:${model.id}`, `provider:${provider.id}`, "hosted_on", {
+          enabled: model.enabled && provider.enabled,
+        });
+      }
+      const runtimeId = model.runtimeId ?? provider?.runtimeId ?? null;
+      if (runtimeId) add(`model:${model.id}`, `runtime:${runtimeId}`, "deployed_on");
+    }
+    for (const agent of agents) {
+      if (agent.modelRegistryId && models.some((m) => m.id === agent.modelRegistryId)) {
+        add(`agent:${agent.id}`, `model:${agent.modelRegistryId}`, "assigned_model");
+      }
+      if (agent.runtimeId && runtimes.some((r) => r.id === agent.runtimeId)) {
+        add(`agent:${agent.id}`, `runtime:${agent.runtimeId}`, "executes_on");
+      }
+      if (agent.providerId) add(`agent:${agent.id}`, `provider:${agent.providerId}`, "provider_preference");
+      for (const [toolName, effect] of Object.entries(agent.toolPermissions)) {
+        if (tools.some((t) => t.name === toolName)) {
+          add(`agent:${agent.id}`, `tool:${toolName}`, "tool_permission", { effect });
+        }
+      }
+      for (const projectId of agent.projectIds) {
+        if (projects.some((p) => p.id === projectId)) {
+          add(`agent:${agent.id}`, `project:${projectId}`, "project_access");
+        }
+      }
+      if (agent.verificationPolicyId) {
+        add(`agent:${agent.id}`, `verification_policy:${agent.verificationPolicyId}`, "verified_by");
+      }
+    }
+    for (const task of tasks) {
+      if (task.agentId) add(`task:${task.id}`, `agent:${task.agentId}`, "assigned_to", { status: task.status });
+      if (task.projectId) add(`task:${task.id}`, `project:${task.projectId}`, "part_of");
+      if (task.parentTaskId) add(`task:${task.id}`, `task:${task.parentTaskId}`, "delegated_from");
+    }
+    for (const memory of memories) {
+      if (memory.projectId) {
+        add(`memory:${memory.id}`, `project:${memory.projectId}`, "scoped_to", {
+          visibility: memory.visibility,
+        });
+      }
+    }
+    for (const integration of integrations) {
+      if (typeof integration.config.providerId === "string") {
+        add(`integration:${integration.id}`, `provider:${integration.config.providerId}`, "references_provider");
+      }
+      if (typeof integration.config.runtimeId === "string") {
+        add(`integration:${integration.id}`, `runtime:${integration.config.runtimeId}`, "references_runtime");
+      }
+    }
+    return {
+      nodes: {
+        providers: providers.map((p) => ({ id: p.id, label: p.label, enabled: p.enabled, category: p.category })),
+        models: models.map((m) => ({ id: m.id, label: m.label, enabled: m.enabled, providerId: m.providerId, runtimeId: m.runtimeId })),
+        runtimes: runtimes.map((r) => ({ id: r.id, name: r.name, kind: r.kind, enabled: r.enabled })),
+        agents: agents.map((a) => ({ id: a.id, name: a.name, role: a.role, enabled: true })),
+        tools: tools.map((t) => ({ id: t.name, name: t.name, kind: t.kind, enabled: t.enabled })),
+        projects: projects.map((p) => ({ id: p.id, name: p.name })),
+        memories: memories.map((m) => ({ id: m.id, title: m.title, projectId: m.projectId, visibility: m.visibility })),
+        tasks: tasks.map((t) => ({ id: t.id, title: t.title, status: t.status, parentTaskId: t.parentTaskId })),
+        integrations: integrations.map((i) => ({ id: i.id, name: i.name, kind: i.kind, enabled: i.enabled, lastState: i.lastState })),
+      },
+      links,
+    };
+  }
+
+  const activeOrchestrations = new Map<string, { rootTaskId: string }>();
+  const activeTaskExecutionIds = new Set<string>();
+
+  function completeTaskSafely(
+    taskId: string,
+    fields: Parameters<ConversationStore["updateTask"]>[1],
+  ): boolean {
+    const current = store.getTask(taskId);
+    if (!current) return false;
+    if (current.status === "COMPLETED") return false;
+    if (current.status === "PENDING") {
+      store.updateTask(taskId, { status: "ACTIVE", startedAt: new Date().toISOString() });
+    }
+    if (store.getTask(taskId)?.status === "ACTIVE") {
+      store.updateTask(taskId, { status: "REVIEW" });
+    }
+    const result = store.updateTask(taskId, { ...fields, status: "COMPLETED" });
+    return Boolean(result);
+  }
+
+  function propagateTaskFailure(parentTaskId: string, reason: string): number {
+    let count = 0;
+    for (const child of store.getTaskDescendants(parentTaskId)) {
+      if (child.status === "COMPLETED" || child.status === "FAILED") continue;
+      try {
+        store.updateTask(child.id, {
+          status: "FAILED",
+          error: `Parent task ${parentTaskId} failed: ${reason}`,
+          completedAt: new Date().toISOString(),
+        });
+        store.addTaskEvent(
+          child.id,
+          "blocked_by_parent_failure",
+          `Parent task ${parentTaskId} failed: ${reason}`,
+        );
+        count += 1;
+      } catch {
+        /* transition may no longer be valid */
+      }
+    }
+    return count;
+  }
+
+  async function executeTaskNode(
+    task: Task,
+  ): Promise<{ ok: boolean; error?: string; result?: string; resultData?: Record<string, unknown> }> {
+    const agent = task.agentId ? store.getAgent(task.agentId) : null;
+    if (!agent) return { ok: false, error: "No valid agent assigned to task" };
+    if (!task.workspace) {
+      return { ok: false, error: "No workspace directory configured for this task" };
+    }
+    let workspace: string;
+    try {
+      workspace = resolveWorkspaceDirectory(task.workspace, config.workspaceRoots);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (
+      task.projectId &&
+      agent.projectIds.length > 0 &&
+      !agent.projectIds.includes(task.projectId)
+    ) {
+      return {
+        ok: false,
+        error: `Agent "${agent.name}" is not authorised to access project ${task.projectId}`,
+      };
+    }
+
+    const ancestors = store.getTaskAncestors(task.id);
+    const chainTasks = [...ancestors, task];
+    const agentChain: Agent[] = [];
+    for (const chainTask of chainTasks) {
+      if (!chainTask.agentId) continue;
+      const chainAgent = store.getAgent(chainTask.agentId);
+      if (chainAgent && !agentChain.some((a) => a.id === chainAgent.id)) {
+        agentChain.push(chainAgent);
+      }
+    }
+    if (!agentChain.some((a) => a.id === agent.id)) agentChain.push(agent);
+    const effective = computeEffectiveToolPolicy({
+      globalTools: store.listTools(),
+      agentChain,
+    });
+    const permissions: PermissionRule[] = [
+      ...buildEffectiveCodingPermissions(),
+      ...effective.openCodeRules,
+    ];
+
+    const runtimeId = agent.runtimeId ?? "runtime-opencode";
+    const runtime = store.getRuntime(runtimeId);
+    if (!runtime) return { ok: false, error: `Unknown runtime: ${runtimeId}` };
+    if (runtime.kind !== "opencode") {
+      return {
+        ok: false,
+        error: `Runtime "${runtime.name}" (${runtime.kind}) execution adapter is not implemented; only OpenCode runtime is supported for task execution`,
+      };
+    }
+
+    let client: OpenCodeClient;
+    try {
+      client = await requireAppOpenCodeClient();
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    const optionsData = await getCodingOptions(client, workspace);
+    let model: (typeof optionsData.models)[number] | null = null;
+    if (agent.providerId && agent.model) {
+      model =
+        optionsData.models.find(
+          (m) => m.providerID === agent.providerId && m.id === agent.model,
+        ) ?? null;
+      if (!model) {
+        return {
+          ok: false,
+          error: `Configured OpenCode model "${agent.providerId}/${agent.model}" is not available in workspace ${workspace}`,
+        };
+      }
+    } else if (agent.providerId) {
+      model =
+        optionsData.models.find((m) => m.providerID === agent.providerId && m.free) ??
+        optionsData.models.find((m) => m.providerID === agent.providerId) ??
+        null;
+    }
+    if (!model) {
+      model =
+        optionsData.models.find(
+          (m) => m.providerID === "opencode" && m.id === "deepseek-v4.1-flash-free",
+        ) ??
+        optionsData.models.find((m) => m.free) ??
+        (optionsData.defaultModel
+          ? optionsData.models.find(
+              (m) =>
+                m.providerID === optionsData.defaultModel?.providerID &&
+                m.id === optionsData.defaultModel?.id,
+            )
+          : undefined) ??
+        optionsData.models[0] ??
+        null;
+    }
+    if (!model) return { ok: false, error: "No OpenCode model available for this workspace" };
+
+    const memorySelection = selectMemoriesForAgent({ store, agent, task, agentChain });
+    const rootTask = ancestors[0] ?? task;
+    const parentTask = ancestors[ancestors.length - 1] ?? null;
+    const prompt = buildDelegatedTaskPrompt({
+      rootTask,
+      parentTask,
+      task,
+      agent,
+      memories: memorySelection.memories,
+      effectivePolicy: effective.policy,
+      workspace,
+    });
+
+    const orchestration = store.getOrchestrationSettings();
+    const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
+    const activeMap = asRecord(activeResp.data);
+    const activeCount = store
+      .listCodingSessions()
+      .filter((s) => Object.prototype.hasOwnProperty.call(activeMap, s.id)).length;
+    if (activeCount >= orchestration.maxParallelSessions) {
+      return {
+        ok: false,
+        error: `Concurrency limit reached (${activeCount}/${orchestration.maxParallelSessions} active OpenCode sessions)`,
+      };
+    }
+
+    const localModelRecord =
+      store
+        .listModels()
+        .find((m) => m.providerId === model.providerID && m.modelId === model.id) ?? null;
+    const resolvedPrice = resolveModelPrice(localModelRecord, model.id, config.pricing);
+    // OpenCode's model catalog reports zero input/output cost for free models;
+    // that is observed pricing metadata (not a guess from the model name).
+    const effectivePrice =
+      resolvedPrice ??
+      (model.free
+        ? { inputPer1M: 0, outputPer1M: 0, currency: "USD", source: "opencode-model-catalog" }
+        : null);
+    const reservation = estimateReservationUsd(
+      effectivePrice,
+      prompt.length,
+      localModelRecord?.outputLimit ?? 2048,
+    );
+    const budgetCaps = [
+      orchestration.perTaskSpendingLimitUsd,
+      task.budgetLimitUsd,
+      agent.spendingLimitUsd,
+    ].filter((v): v is number => typeof v === "number");
+    const effectiveSettings = {
+      ...orchestration,
+      perTaskSpendingLimitUsd: budgetCaps.length > 0 ? Math.min(...budgetCaps) : null,
+    };
+    const pendingKey = `task-pending-${randomUUID()}`;
+    try {
+      checkBudgetOrThrow({
+        tracker: budgetTracker,
+        usage: store.usageSummary(),
+        taskUsage: store.usageForTask(task.id),
+        settings: effectiveSettings,
+        reservedUsd: reservation,
+        taskId: task.id,
+        requestKey: pendingKey,
+        modelLabel: `${model.providerID}/${model.id}`,
+      });
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    let sessionId = "";
+    try {
+      const created = await client.createSession({
+        title: `Task: ${task.title}`.slice(0, 80),
+        agent: "build",
+        model: { providerID: model.providerID, id: model.id },
+        directory: workspace,
+        permissions,
+        metadata: { zenagentic: true, taskId: task.id, parentTaskId: task.parentTaskId },
+      });
+      sessionId = String(asRecord(created.data).id ?? "");
+      if (!sessionId) throw new Error("OpenCode did not return a session id");
+      budgetTracker.release(pendingKey);
+      budgetTracker.reserve(`coding-${sessionId}`, reservation ?? 0, task.id);
+      store.createCodingSession({
+        id: sessionId,
+        title: `Task: ${task.title}`,
+        directory: workspace,
+        agent: "build",
+        providerId: model.providerID,
+        modelId: model.id,
+        status: "starting",
+        latestPrompt: prompt,
+        timeoutMs: orchestration.defaultTimeoutMs,
+      });
+      store.updateTask(task.id, {
+        executionSessionId: sessionId,
+        status: "ACTIVE",
+        startedAt: new Date().toISOString(),
+        error: "",
+      });
+      store.addTaskEvent(
+        task.id,
+        "context_selected",
+        `Context: ${memorySelection.memories.length} memory note(s) selected, ${memorySelection.skippedForBudget} skipped by budget (${memorySelection.totalChars}/${memorySelection.maxChars} chars); ${effective.deniedTools.length} tool(s) denied; runtime ${runtime.name}; model ${model.providerID}/${model.id}`,
+      );
+      store.addTaskEvent(
+        task.id,
+        "execution_started",
+        `OpenCode session ${sessionId} started (agent ${agent.name})`,
+      );
+      await client.prompt(sessionId, prompt);
+    } catch (err) {
+      budgetTracker.release(pendingKey);
+      if (sessionId) budgetTracker.release(`coding-${sessionId}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `Failed to start OpenCode session: ${msg}` };
+    }
+
+    const pollStarted = Date.now();
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const latestTask = store.getTask(task.id);
+      if (latestTask?.cancelled || latestTask?.status === "FAILED") {
+        await client.interrupt(sessionId).catch(() => {});
+        const pendingPerms = await client.listPermissions(sessionId).catch(() => ({ data: [] }));
+        for (const perm of pendingPerms.data ?? []) {
+          const permId = String(asRecord(perm).id ?? "");
+          if (permId) {
+            await client.replyPermission(sessionId, permId, "reject", "Task cancelled").catch(() => {});
+          }
+        }
+        budgetTracker.release(`coding-${sessionId}`);
+        return { ok: false, error: latestTask?.error || "Task cancelled" };
+      }
+
+      let sessionResp, activeResp2, msgResp, permResp, diffResp;
+      try {
+        [sessionResp, activeResp2, msgResp, permResp, diffResp] = await Promise.all([
+          client.getSession(sessionId),
+          client.listActiveSessions().catch(() => ({ data: {} })),
+          client.listMessages(sessionId),
+          client.listPermissions(sessionId).catch(() => ({ data: [] })),
+          client.getSessionDiff(sessionId).catch(() => ({ data: [] })),
+        ]);
+      } catch (err) {
+        budgetTracker.release(`coding-${sessionId}`);
+        return {
+          ok: false,
+          error: `OpenCode polling failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const sessionInfo = asRecord(sessionResp.data);
+      const activeMap = asRecord(activeResp2.data);
+      const active = Object.prototype.hasOwnProperty.call(activeMap, sessionId);
+      const rawMessages: unknown[] = Array.isArray(msgResp.data) ? msgResp.data : [];
+      const rawPermissions: Array<Record<string, any>> = Array.isArray(permResp.data)
+        ? permResp.data.map((p) => asRecord(p))
+        : [];
+      const status = deriveCodingStatus(active, sessionInfo, rawMessages, rawPermissions.length);
+      const lastIdle = [...rawMessages]
+        .reverse()
+        .map((m) => asRecord(m))
+        .find((m) => m.type === "idle");
+      const errorDetail = lastIdle?.error
+        ? extractErrorMessage(lastIdle.error, "OpenCode session failed")
+        : "OpenCode session failed";
+      const storedNow = store.getCodingSession(sessionId);
+      if (!storedNow) {
+        budgetTracker.release(`coding-${sessionId}`);
+        return { ok: false, error: "Coding session record disappeared during execution" };
+      }
+      if (Date.now() - pollStarted > storedNow.timeoutMs) {
+        await client.interrupt(sessionId).catch(() => {});
+        for (const perm of rawPermissions) {
+          const permId = String(perm.id ?? "");
+          if (permId) {
+            await client.replyPermission(sessionId, permId, "reject", "Timed out").catch(() => {});
+          }
+        }
+        syncCodingSession(
+          storedNow,
+          "interrupted",
+          sessionInfo,
+          rawPermissions,
+          errorDetail,
+          `Timed out after ${storedNow.timeoutMs} ms and was interrupted.`,
+        );
+        return { ok: false, error: `Task timed out after ${storedNow.timeoutMs} ms` };
+      }
+      syncCodingSession(storedNow, status, sessionInfo, rawPermissions, errorDetail);
+      if (status === "running" || status === "waiting_approval" || status === "starting") {
+        continue;
+      }
+      const normalized = normalizeOpenCodeMessages(rawMessages);
+      const assistantTexts = normalized
+        .filter((m) => m.role === "assistant" && m.text)
+        .map((m) => String(m.text));
+      const finalText = assistantTexts.length > 0 ? assistantTexts[assistantTexts.length - 1]! : "";
+      const tools = normalized.flatMap((m) =>
+        (m.tools || []).map((t: any) => `${t.name}:${t.status}`),
+      );
+      if (status === "completed") {
+        return {
+          ok: true,
+          result: finalText || "(agent completed without text)",
+          resultData: {
+            sessionId,
+            provider: model.providerID,
+            model: model.id,
+            status,
+            outcome: sessionInfo.outcome ?? "succeeded",
+            tools,
+            diffFiles: (Array.isArray(diffResp.data) ? diffResp.data : [])
+              .map((d: any) => asRecord(d).file)
+              .filter(Boolean),
+            memoriesUsed: memorySelection.memories.map((m) => ({
+              id: m.id,
+              title: m.title,
+              visibility: m.visibility,
+            })),
+            effectiveToolsDenied: effective.deniedTools,
+            contextChars: memorySelection.totalChars,
+            contextBudgetChars: memorySelection.maxChars,
+          },
+        };
+      }
+      return {
+        ok: false,
+        error: `OpenCode session ended with status ${status}${
+          status === "failed" && errorDetail ? `: ${errorDetail}` : ""
+        }`,
+      };
+    }
+  }
+
+  async function runTaskTree(rootTaskId: string): Promise<void> {
+    const initialRoot = store.getTask(rootTaskId);
+    if (!initialRoot) return;
+    if (initialRoot.status === "FAILED") {
+      propagateTaskFailure(rootTaskId, initialRoot.error || "Root task failed");
+      return;
+    }
+    store.addTaskEvent(
+      rootTaskId,
+      "orchestration_started",
+      "Controlled task-tree execution started",
+    );
+    for (;;) {
+      const all = [rootTaskId, ...store.getTaskDescendants(rootTaskId).map((t) => t.id)]
+        .map((id) => store.getTask(id))
+        .filter((t): t is TaskDetail => t !== null);
+      const pending = all
+        .filter((t) => t.status === "PENDING" && !t.cancelled)
+        .sort(
+          (a, b) =>
+            a.depth - b.depth ||
+            a.createdAt.localeCompare(b.createdAt) ||
+            a.id.localeCompare(b.id),
+        );
+      if (pending.length === 0) break;
+
+      let ready: TaskDetail | null = null;
+      for (const candidate of pending) {
+        const deps = store.getTaskDependencies(candidate.id);
+        const brokenDep = deps
+          .map((depId) => store.getTask(depId))
+          .find((dep) => dep && dep.status === "FAILED");
+        if (brokenDep) {
+          const cancelled = Boolean(brokenDep.cancelled);
+          try {
+            store.updateTask(candidate.id, {
+              status: "FAILED",
+              error: cancelled
+                ? `Dependency task ${brokenDep.id} was cancelled`
+                : `Dependency task ${brokenDep.id} failed`,
+              cancelled,
+              completedAt: new Date().toISOString(),
+            });
+            store.addTaskEvent(
+              candidate.id,
+              cancelled ? "cancelled" : "blocked_by_dependency_failure",
+              cancelled
+                ? `Dependency task ${brokenDep.id} was cancelled`
+                : `Dependency task ${brokenDep.id} failed`,
+            );
+          } catch {
+            /* ignore transition error */
+          }
+          propagateTaskFailure(candidate.id, `Dependency task ${brokenDep.id} failed`);
+          continue;
+        }
+        if (candidate.parentTaskId) {
+          const parent = store.getTask(candidate.parentTaskId);
+          if (parent?.status === "FAILED") {
+            const cancelled = Boolean(parent.cancelled);
+            try {
+              store.updateTask(candidate.id, {
+                status: "FAILED",
+                error: `Parent task ${parent.id} failed`,
+                cancelled,
+                completedAt: new Date().toISOString(),
+              });
+              store.addTaskEvent(
+                candidate.id,
+                cancelled ? "cancelled" : "blocked_by_parent_failure",
+                `Parent task ${parent.id} failed`,
+              );
+            } catch {
+              /* ignore transition error */
+            }
+            propagateTaskFailure(candidate.id, `Parent task ${parent.id} failed`);
+            continue;
+          }
+          if (!parent || parent.status !== "COMPLETED") continue;
+        }
+        const depsOk = deps.every((depId) => store.getTask(depId)?.status === "COMPLETED");
+        if (!depsOk) continue;
+        ready = candidate;
+        break;
+      }
+      if (!ready) break;
+
+      activeTaskExecutionIds.add(ready.id);
+      try {
+        const outcome = await executeTaskNode(ready);
+        const latest = store.getTask(ready.id);
+        if (outcome.ok) {
+          completeTaskSafely(ready.id, {
+            result: outcome.result ?? "",
+            resultData: outcome.resultData ?? {},
+            error: "",
+            completedAt: new Date().toISOString(),
+          });
+          store.addTaskEvent(
+            ready.id,
+            "execution_result",
+            `Task completed: ${String(outcome.result ?? "").replace(/\s+/g, " ").slice(0, 300)}`,
+          );
+        } else if (!latest?.cancelled) {
+          try {
+            store.updateTask(ready.id, {
+              status: "FAILED",
+              error: outcome.error ?? "Task failed",
+              completedAt: new Date().toISOString(),
+            });
+            store.addTaskEvent(
+              ready.id,
+              "execution_failed",
+              outcome.error ?? "Task failed",
+            );
+          } catch {
+            /* already terminal */
+          }
+          propagateTaskFailure(ready.id, outcome.error ?? "Task failed");
+        } else {
+          propagateTaskFailure(ready.id, outcome.error ?? "Task cancelled");
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        try {
+          store.updateTask(ready.id, {
+            status: "FAILED",
+            error: message,
+            completedAt: new Date().toISOString(),
+          });
+          store.addTaskEvent(ready.id, "execution_failed", message);
+        } catch {
+          /* already terminal */
+        }
+        propagateTaskFailure(ready.id, message);
+      } finally {
+        activeTaskExecutionIds.delete(ready.id);
+      }
+    }
+    const finalTree = [rootTaskId, ...store.getTaskDescendants(rootTaskId).map((t) => t.id)]
+      .map((id) => store.getTask(id))
+      .filter((t): t is TaskDetail => t !== null);
+    const completed = finalTree.filter((t) => t.status === "COMPLETED").length;
+    const failed = finalTree.filter((t) => t.status === "FAILED").length;
+    store.addTaskEvent(
+      rootTaskId,
+      "orchestration_completed",
+      `Task tree finished: ${completed} completed, ${failed} failed`,
+    );
+  }
+
+  async function reconcileTaskExecutions(): Promise<void> {
+    const candidates = store
+      .listTasks()
+      .filter(
+        (t) =>
+          t.status === "ACTIVE" &&
+          t.executionSessionId &&
+          !activeTaskExecutionIds.has(t.id),
+      );
+    if (candidates.length === 0) return;
+    let client: OpenCodeClient;
+    try {
+      client = await requireAppOpenCodeClient();
+    } catch {
+      return;
+    }
+    for (const task of candidates) {
+      const sessionId = task.executionSessionId!;
+      try {
+        const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
+        if (Object.prototype.hasOwnProperty.call(asRecord(activeResp.data), sessionId)) {
+          continue; // still active in OpenCode; do not fabricate state
+        }
+        const [sessionResp, msgResp, permResp] = await Promise.all([
+          client.getSession(sessionId),
+          client.listMessages(sessionId),
+          client.listPermissions(sessionId).catch(() => ({ data: [] })),
+        ]);
+        const info = asRecord(sessionResp.data);
+        const rawMessages: unknown[] = Array.isArray(msgResp.data) ? msgResp.data : [];
+        const rawPermissions: Array<Record<string, any>> = Array.isArray(permResp.data)
+          ? permResp.data.map((p) => asRecord(p))
+          : [];
+        const status = deriveCodingStatus(false, info, rawMessages, rawPermissions.length);
+        const lastIdle = [...rawMessages]
+          .reverse()
+          .map((m) => asRecord(m))
+          .find((m) => m.type === "idle");
+        const errorDetail = lastIdle?.error
+          ? extractErrorMessage(lastIdle.error, "OpenCode session failed")
+          : "OpenCode session failed";
+        const storedCoding = store.getCodingSession(sessionId);
+        if (storedCoding) {
+          syncCodingSession(storedCoding, status, info, rawPermissions, errorDetail);
+        }
+        const normalized = normalizeOpenCodeMessages(rawMessages);
+        if (status === "completed") {
+          const texts = normalized
+            .filter((m) => m.role === "assistant" && m.text)
+            .map((m) => String(m.text));
+          const result = texts.length > 0 ? texts[texts.length - 1]! : "(reconciled: no assistant text)";
+          try {
+            completeTaskSafely(task.id, {
+              result,
+              completedAt: new Date().toISOString(),
+              error: "",
+            });
+            store.addTaskEvent(
+              task.id,
+              "reconciled_completed",
+              "Completed while ZenAgentic was restarting",
+            );
+          } catch {
+            /* ignore */
+          }
+        } else {
+          const error = `Interrupted during server restart (session status: ${status}${
+            status === "failed" ? `: ${errorDetail}` : ""
+          })`;
+          try {
+            store.updateTask(task.id, {
+              status: "FAILED",
+              error,
+              completedAt: new Date().toISOString(),
+            });
+            store.addTaskEvent(task.id, "reconciled_interrupted", error);
+            propagateTaskFailure(task.id, error);
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch (err) {
+        const error = `Interrupted during server restart: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        try {
+          store.updateTask(task.id, {
+            status: "FAILED",
+            error,
+            completedAt: new Date().toISOString(),
+          });
+          store.addTaskEvent(task.id, "reconciled_interrupted", error);
+          propagateTaskFailure(task.id, error);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
       if (res.headersSent) {
@@ -1418,6 +2611,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         verificationPolicies: store.listVerificationPolicies(),
         routingRules: store.listRoutingRules(),
         orchestration: store.getOrchestrationSettings(),
+        integrations: store.listIntegrations(),
       });
       return;
     }
@@ -2254,7 +3448,153 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           max: 1_000_000,
         });
       }
+      if (body.maxDelegationDepth !== undefined) {
+        const depth = getNumberField(body, "maxDelegationDepth", {
+          min: 0,
+          max: 10,
+          integer: true,
+        });
+        if (depth !== null && depth !== undefined) changes.maxDelegationDepth = depth;
+      }
       sendJson(res, 200, store.updateOrchestrationSettings(changes));
+      return;
+    }
+
+    // --- Unified integration registry -----------------------------------
+    if (path === "/api/integrations" && method === "GET") {
+      sendJson(res, 200, { integrations: store.listIntegrations() });
+      return;
+    }
+
+    if (path === "/api/integrations" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const name = getString(body, "name", { required: true, max: 120 })!;
+      const rawId = getString(body, "id", { max: 80 });
+      const id = rawId && rawId.length > 0 ? rawId : slugify(name);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+        throw new ProviderError(
+          'Integration id must start with a lowercase letter/digit and contain only a-z, 0-9, dot, underscore or hyphen',
+          400,
+        );
+      }
+      const kind = parseIntegrationKind(body.kind);
+      const transport = getString(body, "transport", { max: 60 }) ?? "none";
+      const endpoint = getString(body, "endpoint", { max: 500 }) ?? "";
+      const command = getString(body, "command", { max: 500 }) ?? "";
+      const authType = getString(body, "authType", { max: 60 }) ?? "none";
+      const authEnv = parseOptionalAuthEnv(body) ?? null;
+      const capabilities = getStringArray(body, "capabilities") ?? [];
+      const permissions = getObjectField(body, "permissions") ?? {};
+      const integrationConfig = getObjectField(body, "config") ?? {};
+      const installed = getBooleanField(body, "installed");
+      const configured = getBooleanField(body, "configured");
+      const enabled = getBooleanField(body, "enabled");
+      try {
+        const created = store.createIntegration({
+          id,
+          name,
+          kind,
+          transport,
+          endpoint,
+          command,
+          authType,
+          authEnv,
+          capabilities,
+          permissions,
+          config: integrationConfig,
+          installed,
+          configured,
+          enabled,
+        });
+        sendJson(res, 201, created);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Integration already exists")) {
+          throw new ProviderError(err.message, 409);
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const integrationTestMatch = /^\/api\/integrations\/([^/]+)\/test$/.exec(path);
+    if (integrationTestMatch && (method === "POST" || method === "GET")) {
+      const id = decodeParam(integrationTestMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid integration id", 400);
+      const record = store.getIntegration(id);
+      if (!record) {
+        sendJson(res, 404, { error: `Unknown integration: ${id}` });
+        return;
+      }
+      const status = await testIntegration(record);
+      const updated = store.updateIntegration(id, {
+        lastState: status.state,
+        lastMessage: status.message,
+        lastCheckedAt: status.checkedAt,
+      });
+      sendJson(res, 200, { integration: updated, status });
+      return;
+    }
+
+    const integrationMatch = /^\/api\/integrations\/([^/]+)$/.exec(path);
+    if (integrationMatch) {
+      const id = decodeParam(integrationMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid integration id", 400);
+      const existing = store.getIntegration(id);
+      if (!existing) {
+        sendJson(res, 404, { error: `Unknown integration: ${id}` });
+        return;
+      }
+      if (method === "GET") {
+        sendJson(res, 200, existing);
+        return;
+      }
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const changes: Parameters<ConversationStore["updateIntegration"]>[1] = {};
+        if (body.name !== undefined) {
+          changes.name = getString(body, "name", { required: true, max: 120 });
+        }
+        if (body.kind !== undefined) changes.kind = parseIntegrationKind(body.kind);
+        if (body.transport !== undefined) {
+          changes.transport = getString(body, "transport", { max: 60 });
+        }
+        if (body.endpoint !== undefined) {
+          changes.endpoint = getString(body, "endpoint", { max: 500 });
+        }
+        if (body.command !== undefined) {
+          changes.command = getString(body, "command", { max: 500 });
+        }
+        if (body.authType !== undefined) {
+          changes.authType = getString(body, "authType", { max: 60 });
+        }
+        if (body.authEnv !== undefined) changes.authEnv = parseOptionalAuthEnv(body);
+        if (body.capabilities !== undefined) {
+          changes.capabilities = getStringArray(body, "capabilities") ?? [];
+        }
+        if (body.permissions !== undefined) {
+          changes.permissions = getObjectField(body, "permissions");
+        }
+        if (body.config !== undefined) changes.config = getObjectField(body, "config");
+        if (body.installed !== undefined) changes.installed = getBooleanField(body, "installed");
+        if (body.configured !== undefined) changes.configured = getBooleanField(body, "configured");
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        sendJson(res, 200, store.updateIntegration(id, changes));
+        return;
+      }
+      if (method === "DELETE") {
+        if (id === "opencode") {
+          throw new ProviderError(
+            'Built-in "opencode" integration cannot be deleted; disable it instead',
+            400,
+          );
+        }
+        store.deleteIntegration(id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
       return;
     }
 
@@ -2343,8 +3683,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     // --- Tasks ----------------------------------------------------------
     if (path === "/api/tasks" && method === "GET") {
+      await reconcileTaskExecutions();
       const projectId = url.searchParams.get("projectId") ?? undefined;
       const statusParam = url.searchParams.get("status") ?? undefined;
+      const parentParam = url.searchParams.get("parentTaskId");
       let status: TaskStatus | undefined;
       if (statusParam !== undefined) {
         if (!isTaskStatus(statusParam)) {
@@ -2355,36 +3697,132 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         status = statusParam;
       }
-      sendJson(res, 200, { tasks: store.listTasks({ projectId, status }) });
+      const parentTaskId =
+        parentParam === null ? undefined : parentParam === "null" || parentParam === "" ? null : parentParam;
+      sendJson(res, 200, { tasks: store.listTasks({ projectId, status, parentTaskId }) });
       return;
     }
 
     if (path === "/api/tasks" && method === "POST") {
       const body = await readJsonObject(req, res);
       if (body === null) return;
-      const title = getString(body, "title", { required: true, max: 200 })!;
-      const description = getString(body, "description", { max: 4000 }) ?? "";
-      const projectId = getNullableId(body, "projectId") ?? null;
-      const agentId = getNullableId(body, "agentId") ?? null;
-      let status: TaskStatus = "PENDING";
-      if (body.status !== undefined) {
-        if (!isTaskStatus(body.status)) {
-          throw new ProviderError(`Invalid status. Use one of: ${TASK_STATUSES.join(", ")}`, 400);
-        }
-        status = body.status;
+      sendJson(res, 201, createTaskFromBody(body));
+      return;
+    }
+
+    const taskDelegateMatch = /^\/api\/tasks\/([^/]+)\/delegate$/.exec(path);
+    if (taskDelegateMatch && method === "POST") {
+      const parentId = decodeParam(taskDelegateMatch[1]!);
+      if (parentId === null) throw new ProviderError("Invalid task id", 400);
+      const parent = store.getTask(parentId);
+      if (!parent) {
+        sendJson(res, 404, { error: `Unknown task: ${parentId}` });
+        return;
       }
-      try {
-        sendJson(
-          res,
-          201,
-          store.createTask({ title, description, projectId, agentId, status }),
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      sendJson(res, 201, createTaskFromBody(body, parentId));
+      return;
+    }
+
+    const taskExecuteMatch = /^\/api\/tasks\/([^/]+)\/execute$/.exec(path);
+    if (taskExecuteMatch && method === "POST") {
+      const id = decodeParam(taskExecuteMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid task id", 400);
+      const root = store.getTask(id);
+      if (!root) {
+        sendJson(res, 404, { error: `Unknown task: ${id}` });
+        return;
+      }
+      const orchestration = store.getOrchestrationSettings();
+      if (activeOrchestrations.has(id)) {
+        sendJson(res, 409, { error: "Task tree is already executing" });
+        return;
+      }
+      if (activeOrchestrations.size >= orchestration.maxParallelSessions) {
+        throw new ProviderError(
+          `Concurrency limit reached (${activeOrchestrations.size}/${orchestration.maxParallelSessions} task trees active). Wait for one to finish or increase maxParallelSessions in Settings.`,
+          429,
         );
-      } catch (err) {
-        if (err instanceof Error && /^Unknown (project|agent)/.test(err.message)) {
-          throw new ProviderError(err.message, 400);
-        }
-        throw err;
       }
+      await requireAppOpenCodeClient();
+      activeOrchestrations.set(id, { rootTaskId: id });
+      void runTaskTree(id)
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          try {
+            store.addTaskEvent(id, "orchestration_error", message);
+          } catch {
+            /* ignore */
+          }
+        })
+        .finally(() => {
+          activeOrchestrations.delete(id);
+        });
+      sendJson(res, 202, {
+        ok: true,
+        rootTaskId: id,
+        message: "Controlled task-tree execution started",
+      });
+      return;
+    }
+
+    const taskCancelMatch = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(path);
+    if (taskCancelMatch && method === "POST") {
+      const id = decodeParam(taskCancelMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid task id", 400);
+      const task = store.getTask(id);
+      if (!task) {
+        sendJson(res, 404, { error: `Unknown task: ${id}` });
+        return;
+      }
+      const body = await readJsonObject(req, res, true);
+      const reason =
+        body && typeof body.reason === "string" && body.reason.trim()
+          ? body.reason.trim().slice(0, 500)
+          : "Cancelled by user";
+      const targets = [task, ...store.getTaskDescendants(id)];
+      let client: OpenCodeClient | null = null;
+      try {
+        client = await requireAppOpenCodeClient();
+      } catch {
+        client = null;
+      }
+      let cancelledCount = 0;
+      const affected: string[] = [];
+      for (const target of targets) {
+        if (target.status === "COMPLETED") continue;
+        if (target.executionSessionId && client) {
+          await client.interrupt(target.executionSessionId).catch(() => {});
+          const pending = await client
+            .listPermissions(target.executionSessionId)
+            .catch(() => ({ data: [] }));
+          for (const perm of pending.data ?? []) {
+            const permId = String(asRecord(perm).id ?? "");
+            if (permId) {
+              await client
+                .replyPermission(target.executionSessionId, permId, "reject", reason)
+                .catch(() => {});
+            }
+          }
+        }
+        if (target.status !== "FAILED" || !target.cancelled) {
+          try {
+            store.updateTask(target.id, {
+              status: "FAILED",
+              error: reason,
+              cancelled: true,
+              completedAt: new Date().toISOString(),
+            });
+            store.addTaskEvent(target.id, "cancelled", reason);
+            cancelledCount += 1;
+            affected.push(target.id);
+          } catch {
+            /* ignore invalid transition */
+          }
+        }
+      }
+      sendJson(res, 200, { ok: true, cancelled: cancelledCount, taskIds: affected });
       return;
     }
 
@@ -2396,6 +3834,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       if (method === "GET") {
+        await reconcileTaskExecutions();
         const task = store.getTask(id);
         if (!task) {
           sendJson(res, 404, { error: `Unknown task: ${id}` });
@@ -2407,13 +3846,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (method === "PATCH") {
         const body = await readJsonObject(req, res);
         if (body === null) return;
-        const changes: {
-          title?: string;
-          description?: string;
-          projectId?: string | null;
-          agentId?: string | null;
-          status?: TaskStatus;
-        } = {};
+        const changes: Parameters<ConversationStore["updateTask"]>[1] = {};
         if (body.title !== undefined) {
           changes.title = getString(body, "title", { required: true, max: 200 });
         }
@@ -2432,11 +3865,63 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           }
           changes.status = body.status;
         }
+        if (body.workspace !== undefined) {
+          const raw = getString(body, "workspace", { max: 1000 });
+          changes.workspace =
+            raw && raw.length > 0
+              ? resolveWorkspaceDirectory(raw, config.workspaceRoots)
+              : null;
+        }
+        if (body.handoff !== undefined) {
+          changes.handoff = getString(body, "handoff", { max: 20000 });
+        }
+        if (body.result !== undefined) {
+          changes.result = getString(body, "result", { max: 50000 });
+        }
+        if (body.resultData !== undefined) {
+          changes.resultData = getObjectField(body, "resultData");
+        }
+        if (body.error !== undefined) {
+          changes.error = getString(body, "error", { max: 4000 });
+        }
+        if (body.cancelled !== undefined) {
+          changes.cancelled = getBooleanField(body, "cancelled");
+        }
+        if (body.budgetLimitUsd !== undefined) {
+          changes.budgetLimitUsd = getNumberField(body, "budgetLimitUsd", {
+            min: 0,
+            max: 1_000_000,
+            allowNull: true,
+          });
+        }
+        if (body.contextBudget !== undefined) {
+          changes.contextBudget = getNumberField(body, "contextBudget", {
+            min: 100,
+            max: 10_000_000,
+            integer: true,
+            allowNull: true,
+          });
+        }
+        let depsToSet: string[] | undefined;
+        if (body.dependsOn !== undefined) {
+          if (
+            body.dependsOn === null ||
+            (Array.isArray(body.dependsOn) &&
+              body.dependsOn.every((v) => typeof v === "string"))
+          ) {
+            depsToSet = body.dependsOn === null ? [] : (body.dependsOn as string[]);
+          } else {
+            throw new ProviderError('Field "dependsOn" must be an array of task ids', 400);
+          }
+        }
         let updated;
         try {
           updated = store.updateTask(id, changes);
         } catch (err) {
-          if (err instanceof Error && /^(Unknown (project|agent)|Invalid task transition)/.test(err.message)) {
+          if (
+            err instanceof Error &&
+            /^(Unknown (project|agent)|Invalid task transition)/.test(err.message)
+          ) {
             throw new ProviderError(err.message, 400);
           }
           throw err;
@@ -2444,6 +3929,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (!updated) {
           sendJson(res, 404, { error: `Unknown task: ${id}` });
           return;
+        }
+        if (depsToSet !== undefined) {
+          try {
+            store.setTaskDependencies(id, depsToSet);
+          } catch (err) {
+            throw new ProviderError(err instanceof Error ? err.message : String(err), 400);
+          }
+          updated = store.getTask(id)!;
         }
         if (changes.status !== undefined) {
           if (changes.status === "REVIEW") {
@@ -2481,6 +3974,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    if (path === "/api/relationships" && method === "GET") {
+      sendJson(res, 200, buildRelationships());
+      return;
+    }
+
     // --- Agents ---------------------------------------------------------
     if (path === "/api/agents" && method === "GET") {
       sendJson(res, 200, { agents: store.listAgents().map(enrichAgent) });
@@ -2495,27 +3993,58 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         throw new ProviderError(`Field "role" must be one of: ${AGENT_ROLES.join(", ")}`, 400);
       }
       const role: AgentRole = body.role;
+      const purpose = getString(body, "purpose", { max: 2000 }) ?? "";
       const description = getString(body, "description", { max: 2000 }) ?? "";
+      const instructions = getString(body, "instructions", { max: 10000 }) ?? "";
       const modelRegistryId = getNullableId(body, "modelRegistryId") ?? null;
       const registryModel = modelRegistryId ? store.getModel(modelRegistryId) : null;
       if (modelRegistryId && !registryModel) {
         throw new ProviderError(`Unknown model profile: ${modelRegistryId}`, 400);
       }
+      const runtimeId = parseAgentRuntimeId(body) ?? null;
+      const runtime = runtimeId ? store.getRuntime(runtimeId) : null;
       const providerId =
-        getString(body, "providerId", { max: 80 }) ?? registryModel?.providerId ?? "local-qwen";
-      if (!resolveProvider(providerId)) {
-        throw new ProviderError(`Unknown provider: ${providerId}`, 400);
-      }
+        getString(body, "providerId", { max: 80 }) ??
+        registryModel?.providerId ??
+        (runtime?.kind === "opencode" ? "opencode" : "local-qwen");
+      validateAgentProvider(providerId, runtimeId);
       const model = getString(body, "model", { max: 120 }) ?? registryModel?.modelId ?? "";
       const permissions = getStringArray(body, "permissions") ?? [];
+      const toolPermissions = parseToolPermissionsBody(body) ?? {};
+      const projectIds = parseAgentProjectIds(body) ?? [];
+      const memoryAccess = parseAgentMemoryAccess(body) ?? "project";
+      const contextBudget = getNumberField(body, "contextBudget", {
+        min: 100,
+        max: 10_000_000,
+        integer: true,
+        allowNull: true,
+      });
+      const spendingLimitUsd = getNumberField(body, "spendingLimitUsd", {
+        min: 0,
+        max: 1_000_000,
+        allowNull: true,
+      });
+      const verificationPolicyId = parseAgentVerificationPolicyId(body) ?? null;
+      const maxConcurrency =
+        getNumberField(body, "maxConcurrency", { min: 1, max: 8, integer: true }) ?? 1;
       const created = store.createAgent({
         name,
         role,
+        purpose,
         description,
+        instructions,
         providerId,
         model,
         modelRegistryId,
+        runtimeId,
         permissions,
+        toolPermissions,
+        projectIds,
+        memoryAccess,
+        contextBudget,
+        spendingLimitUsd,
+        verificationPolicyId,
+        maxConcurrency,
       });
       sendJson(res, 201, enrichAgent(created));
       return;
@@ -2540,15 +4069,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (method === "PATCH") {
         const body = await readJsonObject(req, res);
         if (body === null) return;
-        const changes: {
-          name?: string;
-          role?: AgentRole;
-          description?: string;
-          providerId?: string;
-          model?: string;
-          modelRegistryId?: string | null;
-          permissions?: string[];
-        } = {};
+        const existingAgent = store.getAgent(id);
+        if (!existingAgent) {
+          sendJson(res, 404, { error: `Unknown agent: ${id}` });
+          return;
+        }
+        const changes: Parameters<ConversationStore["updateAgent"]>[1] = {};
         if (body.name !== undefined) {
           changes.name = getString(body, "name", { required: true, max: 80 });
         }
@@ -2558,15 +4084,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           }
           changes.role = body.role;
         }
+        if (body.purpose !== undefined) {
+          changes.purpose = getString(body, "purpose", { max: 2000 });
+        }
         if (body.description !== undefined) {
           changes.description = getString(body, "description", { max: 2000 });
         }
+        if (body.instructions !== undefined) {
+          changes.instructions = getString(body, "instructions", { max: 10000 });
+        }
         if (body.providerId !== undefined) {
-          const providerId = getString(body, "providerId", { required: true, max: 80 })!;
-          if (!resolveProvider(providerId)) {
-            throw new ProviderError(`Unknown provider: ${providerId}`, 400);
-          }
-          changes.providerId = providerId;
+          changes.providerId = getString(body, "providerId", { required: true, max: 80 });
         }
         if (body.model !== undefined) {
           changes.model = getString(body, "model", { max: 120 });
@@ -2585,9 +4113,51 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             changes.modelRegistryId = null;
           }
         }
+        if (body.runtimeId !== undefined) {
+          changes.runtimeId = parseAgentRuntimeId(body) ?? null;
+        }
         if (body.permissions !== undefined) {
           changes.permissions = getStringArray(body, "permissions") ?? [];
         }
+        if (body.toolPermissions !== undefined) {
+          changes.toolPermissions = parseToolPermissionsBody(body) ?? {};
+        }
+        if (body.projectIds !== undefined) {
+          changes.projectIds = parseAgentProjectIds(body) ?? [];
+        }
+        if (body.memoryAccess !== undefined) {
+          changes.memoryAccess = parseAgentMemoryAccess(body);
+        }
+        if (body.contextBudget !== undefined) {
+          changes.contextBudget = getNumberField(body, "contextBudget", {
+            min: 100,
+            max: 10_000_000,
+            integer: true,
+            allowNull: true,
+          });
+        }
+        if (body.spendingLimitUsd !== undefined) {
+          changes.spendingLimitUsd = getNumberField(body, "spendingLimitUsd", {
+            min: 0,
+            max: 1_000_000,
+            allowNull: true,
+          });
+        }
+        if (body.verificationPolicyId !== undefined) {
+          changes.verificationPolicyId = parseAgentVerificationPolicyId(body) ?? null;
+        }
+        if (body.maxConcurrency !== undefined) {
+          changes.maxConcurrency =
+            getNumberField(body, "maxConcurrency", {
+              min: 1,
+              max: 8,
+              integer: true,
+            }) ?? undefined;
+        }
+        validateAgentProvider(
+          changes.providerId ?? existingAgent.providerId,
+          changes.runtimeId !== undefined ? changes.runtimeId : existingAgent.runtimeId,
+        );
         const updated = store.updateAgent(id, changes);
         if (!updated) {
           sendJson(res, 404, { error: `Unknown agent: ${id}` });
@@ -3233,7 +4803,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         url.searchParams.get("directory"),
         config.workspaceRoots,
       );
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       const optionsData = await getCodingOptions(client, directory);
       sendJson(res, 200, { directory, ...optionsData });
       return;
@@ -3253,7 +4823,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const providerID = getString(body, "providerID", { required: true, max: 120 })!;
       const modelId = getString(body, "modelId", { required: true, max: 200 })!;
       const agent = getString(body, "agent", { max: 80 }) || "build";
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       const optionsData = await getCodingOptions(client, directory);
       const model = optionsData.models.find(
         (m) => m.providerID === providerID && m.id === modelId,
@@ -3365,7 +4935,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 404, { error: `Unknown coding session: ${id}` });
         return;
       }
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       let [sessionResp, activeResp, msgResp, permResp, diffResp] = await Promise.all([
         client.getSession(id),
         client.listActiveSessions().catch(() => ({ data: {} })),
@@ -3480,7 +5050,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const body = await readJsonObject(req, res);
       if (body === null) return;
       const text = getString(body, "text", { required: true, max: 20000 })!;
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       const orchestration = store.getOrchestrationSettings();
       const modelRecord = store.findModel(stored.providerId, stored.modelId);
       const price = resolveModelPrice(modelRecord, stored.modelId, config.pricing);
@@ -3540,7 +5110,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         message = body.message.slice(0, 1000);
       }
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       await client.replyPermission(id, requestId, decision, message);
       sendJson(res, 200, { ok: true, decision, requestId });
       return;
@@ -3555,7 +5125,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 404, { error: `Unknown coding session: ${id}` });
         return;
       }
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       const result = await client.interrupt(id);
       let rejectedPermissions = 0;
       // Always clear any pending approvals so a cancelled run cannot stay
@@ -3584,7 +5154,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 404, { error: `Unknown coding session: ${id}` });
         return;
       }
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       const diff = await client.getSessionDiff(id);
       sendJson(res, 200, { diff: Array.isArray(diff.data) ? diff.data : [] });
       return;
@@ -3599,7 +5169,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 404, { error: `Unknown coding session: ${id}` });
         return;
       }
-      const client = await requireOpenCodeClient();
+      const client = await requireAppOpenCodeClient();
       if (codingGitMatch[2] === "status") {
         const data = await client.vcsStatus(stored.directory);
         sendJson(res, 200, { status: Array.isArray(data.data) ? data.data : [] });

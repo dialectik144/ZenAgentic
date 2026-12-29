@@ -88,9 +88,22 @@ export interface Task {
   projectName: string | null;
   agentId: string | null;
   agentName: string | null;
+  parentTaskId: string | null;
   title: string;
   description: string;
   status: TaskStatus;
+  workspace: string | null;
+  handoff: string;
+  result: string;
+  resultData: Record<string, unknown>;
+  error: string;
+  executionSessionId: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  cancelled: boolean;
+  budgetLimitUsd: number | null;
+  contextBudget: number | null;
+  depth: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -105,17 +118,41 @@ export interface TaskEvent {
 
 export interface TaskDetail extends Task {
   history: TaskEvent[];
+  children: Array<{
+    id: string;
+    title: string;
+    status: TaskStatus;
+    agentId: string | null;
+    agentName: string | null;
+  }>;
+  dependencies: string[];
 }
+
+export type AgentMemoryAccess = "none" | "project" | "all";
+
+export const AGENT_MEMORY_ACCESS = ["none", "project", "all"] as const;
 
 export interface Agent {
   id: string;
   name: string;
   role: AgentRole;
+  purpose: string;
   description: string;
+  instructions: string;
   providerId: string;
   model: string;
   modelRegistryId: string | null;
+  runtimeId: string | null;
   permissions: string[];
+  /** Per-tool policy overrides: { "edit": "ask", "shell": "deny", ... }. Can only narrow global policy. */
+  toolPermissions: Record<string, "allow" | "ask" | "deny">;
+  /** Allowed project ids for shared project context; empty = no project restriction. */
+  projectIds: string[];
+  memoryAccess: AgentMemoryAccess;
+  contextBudget: number | null;
+  spendingLimitUsd: number | null;
+  verificationPolicyId: string | null;
+  maxConcurrency: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -373,6 +410,40 @@ export interface OrchestrationSettings {
   defaultTimeoutMs: number;
   spendingLimitUsd: number | null;
   perTaskSpendingLimitUsd: number | null;
+  maxDelegationDepth: number;
+  updatedAt: string;
+}
+
+export const INTEGRATION_KINDS = [
+  "mcp",
+  "opencode",
+  "local-executable",
+  "service",
+  "remote-api",
+  "plugin",
+  "custom",
+] as const;
+export type IntegrationKind = (typeof INTEGRATION_KINDS)[number];
+
+export interface IntegrationRecord {
+  id: string;
+  name: string;
+  kind: IntegrationKind;
+  transport: string;
+  endpoint: string;
+  command: string;
+  authType: string;
+  authEnv: string | null;
+  capabilities: string[];
+  permissions: Record<string, unknown>;
+  config: Record<string, unknown>;
+  installed: boolean;
+  configured: boolean;
+  enabled: boolean;
+  lastState: string;
+  lastMessage: string;
+  lastCheckedAt: string | null;
+  createdAt: string;
   updatedAt: string;
 }
 
@@ -394,6 +465,7 @@ export interface ImportCounts {
   tools: number;
   verificationPolicies: number;
   routingRules: number;
+  integrations: number;
 }
 
 function importText(row: Record<string, unknown>, key: string, table: string): string {
@@ -430,7 +502,7 @@ function importJson(value: unknown, fallback: unknown): string {
 }
 
 /** Current SQLite schema version stored in meta.schema_version. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
@@ -453,6 +525,17 @@ function parseStringArray(raw: string | null | undefined): string[] {
 
 function emptyTaskCounts(): Record<TaskStatus, number> {
   return { PENDING: 0, ACTIVE: 0, REVIEW: 0, COMPLETED: 0, FAILED: 0 };
+}
+
+function parseToolPermissions(
+  raw: string | null | undefined,
+): Record<string, "allow" | "ask" | "deny"> {
+  const obj = parseJsonObject(raw);
+  const out: Record<string, "allow" | "ask" | "deny"> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === "allow" || value === "ask" || value === "deny") out[key] = value;
+  }
+  return out;
 }
 
 function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
@@ -546,11 +629,21 @@ export class ConversationStore {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         role TEXT NOT NULL CHECK (role IN ('planner', 'builder', 'researcher', 'reviewer')),
+        purpose TEXT NOT NULL DEFAULT '',
         description TEXT NOT NULL DEFAULT '',
+        instructions TEXT NOT NULL DEFAULT '',
         provider_id TEXT NOT NULL DEFAULT 'local-qwen',
         model TEXT NOT NULL DEFAULT '',
         model_registry_id TEXT,
+        runtime_id TEXT,
         permissions TEXT NOT NULL DEFAULT '[]',
+        tool_permissions TEXT NOT NULL DEFAULT '{}',
+        project_ids TEXT NOT NULL DEFAULT '[]',
+        memory_access TEXT NOT NULL DEFAULT 'project',
+        context_budget INTEGER,
+        spending_limit_usd REAL,
+        verification_policy_id TEXT,
+        max_concurrency INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -559,9 +652,22 @@ export class ConversationStore {
         id TEXT PRIMARY KEY,
         project_id TEXT,
         agent_id TEXT,
+        parent_task_id TEXT,
         title TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL CHECK (status IN ('PENDING', 'ACTIVE', 'REVIEW', 'COMPLETED', 'FAILED')),
+        workspace TEXT,
+        handoff TEXT NOT NULL DEFAULT '',
+        result TEXT NOT NULL DEFAULT '',
+        result_data TEXT NOT NULL DEFAULT '{}',
+        error TEXT NOT NULL DEFAULT '',
+        execution_session_id TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        cancelled INTEGER NOT NULL DEFAULT 0,
+        budget_limit_usd REAL,
+        context_budget INTEGER,
+        depth INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
@@ -569,6 +675,15 @@ export class ConversationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks (updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id);
+
+      CREATE TABLE IF NOT EXISTS task_dependencies (
+        task_id TEXT NOT NULL,
+        depends_on_task_id TEXT NOT NULL,
+        PRIMARY KEY (task_id, depends_on_task_id),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (depends_on_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
 
       CREATE TABLE IF NOT EXISTS task_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -703,6 +818,29 @@ export class ConversationStore {
         default_timeout_ms INTEGER NOT NULL DEFAULT 120000,
         spending_limit_usd REAL,
         per_task_spending_limit_usd REAL,
+        max_delegation_depth INTEGER NOT NULL DEFAULT 2,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS integrations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('mcp', 'opencode', 'local-executable', 'service', 'remote-api', 'plugin', 'custom')),
+        transport TEXT NOT NULL DEFAULT 'none',
+        endpoint TEXT NOT NULL DEFAULT '',
+        command TEXT NOT NULL DEFAULT '',
+        auth_type TEXT NOT NULL DEFAULT 'none',
+        auth_env TEXT,
+        capabilities TEXT NOT NULL DEFAULT '[]',
+        permissions TEXT NOT NULL DEFAULT '{}',
+        config TEXT NOT NULL DEFAULT '{}',
+        installed INTEGER NOT NULL DEFAULT 1,
+        configured INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_state TEXT NOT NULL DEFAULT 'unchecked',
+        last_message TEXT NOT NULL DEFAULT '',
+        last_checked_at TEXT,
+        created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
@@ -774,6 +912,30 @@ export class ConversationStore {
     this.ensureColumn("provider_configs", "runtime_id", "TEXT");
     this.ensureColumn("provider_configs", "is_builtin", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("agents", "model_registry_id", "TEXT");
+    this.ensureColumn("agents", "purpose", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("agents", "instructions", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("agents", "runtime_id", "TEXT");
+    this.ensureColumn("agents", "tool_permissions", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn("agents", "project_ids", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("agents", "memory_access", "TEXT NOT NULL DEFAULT 'project'");
+    this.ensureColumn("agents", "context_budget", "INTEGER");
+    this.ensureColumn("agents", "spending_limit_usd", "REAL");
+    this.ensureColumn("agents", "verification_policy_id", "TEXT");
+    this.ensureColumn("agents", "max_concurrency", "INTEGER NOT NULL DEFAULT 1");
+    this.ensureColumn("tasks", "parent_task_id", "TEXT");
+    this.ensureColumn("tasks", "workspace", "TEXT");
+    this.ensureColumn("tasks", "handoff", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "result", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "result_data", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn("tasks", "error", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tasks", "execution_session_id", "TEXT");
+    this.ensureColumn("tasks", "started_at", "TEXT");
+    this.ensureColumn("tasks", "completed_at", "TEXT");
+    this.ensureColumn("tasks", "cancelled", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "budget_limit_usd", "REAL");
+    this.ensureColumn("tasks", "context_budget", "INTEGER");
+    this.ensureColumn("tasks", "depth", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("orchestration_settings", "max_delegation_depth", "INTEGER NOT NULL DEFAULT 2");
     this.ensureColumn("models", "verified_capabilities", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("models", "last_verified_at", "TEXT");
     this.ensureColumn("models", "context_limit", "INTEGER");
@@ -1085,9 +1247,22 @@ export class ConversationStore {
     project_name: string | null;
     agent_id: string | null;
     agent_name: string | null;
+    parent_task_id: string | null;
     title: string;
     description: string;
     status: TaskStatus;
+    workspace: string | null;
+    handoff: string;
+    result: string;
+    result_data: string;
+    error: string;
+    execution_session_id: string | null;
+    started_at: string | null;
+    completed_at: string | null;
+    cancelled: number;
+    budget_limit_usd: number | null;
+    context_budget: number | null;
+    depth: number;
     created_at: string;
     updated_at: string;
   }): Task {
@@ -1097,9 +1272,22 @@ export class ConversationStore {
       projectName: row.project_name,
       agentId: row.agent_id,
       agentName: row.agent_name,
+      parentTaskId: row.parent_task_id,
       title: row.title,
       description: row.description,
       status: row.status,
+      workspace: row.workspace,
+      handoff: row.handoff,
+      result: row.result,
+      resultData: parseJsonObject(row.result_data),
+      error: row.error,
+      executionSessionId: row.execution_session_id,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+      cancelled: Number(row.cancelled) === 1,
+      budgetLimitUsd: row.budget_limit_usd === null ? null : Number(row.budget_limit_usd),
+      contextBudget: row.context_budget === null ? null : Number(row.context_budget),
+      depth: Number(row.depth ?? 0),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1107,13 +1295,18 @@ export class ConversationStore {
 
   private static TASK_SELECT = `
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
-           t.title, t.description, t.status, t.created_at, t.updated_at
+           t.parent_task_id, t.title, t.description, t.status, t.workspace, t.handoff,
+           t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
+           t.completed_at, t.cancelled, t.budget_limit_usd, t.context_budget, t.depth,
+           t.created_at, t.updated_at
     FROM tasks t
     LEFT JOIN projects p ON p.id = t.project_id
     LEFT JOIN agents a ON a.id = t.agent_id
   `;
 
-  listTasks(filters: { projectId?: string; status?: TaskStatus } = {}): Task[] {
+  listTasks(
+    filters: { projectId?: string; status?: TaskStatus; parentTaskId?: string | null } = {},
+  ): Task[] {
     const clauses: string[] = [];
     const params: string[] = [];
     if (filters.projectId !== undefined) {
@@ -1124,11 +1317,62 @@ export class ConversationStore {
       clauses.push("t.status = ?");
       params.push(filters.status);
     }
+    if (filters.parentTaskId !== undefined) {
+      if (filters.parentTaskId === null) {
+        clauses.push("t.parent_task_id IS NULL");
+      } else {
+        clauses.push("t.parent_task_id = ?");
+        params.push(filters.parentTaskId);
+      }
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
-      .prepare(`${ConversationStore.TASK_SELECT} ${where} ORDER BY t.updated_at DESC, t.created_at DESC`)
+      .prepare(
+        `${ConversationStore.TASK_SELECT} ${where} ORDER BY t.updated_at DESC, t.created_at DESC, t.id ASC`,
+      )
       .all(...params) as Array<Parameters<ConversationStore["mapTask"]>[0]>;
     return rows.map((row) => this.mapTask(row));
+  }
+
+  getTaskDependencies(taskId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_task_id ASC")
+      .all(taskId) as Array<{ depends_on_task_id: string }>;
+    return rows.map((r) => r.depends_on_task_id);
+  }
+
+  setTaskDependencies(taskId: string, dependsOn: string[]): void {
+    if (!this.db.prepare("SELECT 1 FROM tasks WHERE id = ?").get(taskId)) {
+      throw new Error(`Unknown task: ${taskId}`);
+    }
+    const cleaned = [...new Set(dependsOn.map((v) => v.trim()).filter(Boolean))];
+    if (cleaned.includes(taskId)) {
+      throw new Error("A task cannot depend on itself");
+    }
+    for (const depId of cleaned) {
+      if (!this.db.prepare("SELECT 1 FROM tasks WHERE id = ?").get(depId)) {
+        throw new Error(`Unknown dependency task: ${depId}`);
+      }
+    }
+    // Prevent direct/indirect dependency cycles involving taskId.
+    const tasks = this.listTasks();
+    const parentOf = new Map(tasks.map((t) => [t.id, t.parentTaskId]));
+    for (const depId of cleaned) {
+      let cursor: string | null | undefined = depId;
+      const seen = new Set<string>();
+      while (cursor && !seen.has(cursor)) {
+        seen.add(cursor);
+        if (cursor === taskId) {
+          throw new Error(`Dependency cycle detected: ${taskId} cannot depend on ${depId}`);
+        }
+        cursor = parentOf.get(cursor) ?? null;
+      }
+    }
+    this.db.prepare("DELETE FROM task_dependencies WHERE task_id = ?").run(taskId);
+    const stmt = this.db.prepare(
+      "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)",
+    );
+    for (const depId of cleaned) stmt.run(taskId, depId);
   }
 
   getTask(id: string): TaskDetail | null {
@@ -1147,6 +1391,19 @@ export class ConversationStore {
       message: string;
       created_at: string;
     }>;
+    const children = this.db
+      .prepare(
+        `SELECT t.id, t.title, t.status, t.agent_id, a.name AS agent_name
+         FROM tasks t LEFT JOIN agents a ON a.id = t.agent_id
+         WHERE t.parent_task_id = ? ORDER BY t.created_at ASC, t.id ASC`,
+      )
+      .all(id) as Array<{
+      id: string;
+      title: string;
+      status: TaskStatus;
+      agent_id: string | null;
+      agent_name: string | null;
+    }>;
     return {
       ...this.mapTask(row),
       history: events.map((e) => ({
@@ -1156,6 +1413,14 @@ export class ConversationStore {
         message: e.message,
         createdAt: e.created_at,
       })),
+      children: children.map((c) => ({
+        id: c.id,
+        title: c.title,
+        status: c.status,
+        agentId: c.agent_id,
+        agentName: c.agent_name,
+      })),
+      dependencies: this.getTaskDependencies(id),
     };
   }
 
@@ -1164,30 +1429,85 @@ export class ConversationStore {
     description?: string;
     projectId?: string | null;
     agentId?: string | null;
+    parentTaskId?: string | null;
     status?: TaskStatus;
+    workspace?: string | null;
+    handoff?: string;
+    result?: string;
+    resultData?: Record<string, unknown>;
+    error?: string;
+    executionSessionId?: string | null;
+    startedAt?: string | null;
+    completedAt?: string | null;
+    cancelled?: boolean;
+    budgetLimitUsd?: number | null;
+    contextBudget?: number | null;
+    depth?: number;
+    dependsOn?: string[];
   }): TaskDetail {
     const id = randomUUID();
     const now = new Date().toISOString();
     const status = input.status ?? "PENDING";
     const projectId = input.projectId ?? null;
     const agentId = input.agentId ?? null;
+    const parentTaskId = input.parentTaskId ?? null;
     if (projectId && !this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId)) {
       throw new Error(`Unknown project: ${projectId}`);
     }
     if (agentId && !this.db.prepare("SELECT 1 FROM agents WHERE id = ?").get(agentId)) {
       throw new Error(`Unknown agent: ${agentId}`);
     }
+    if (parentTaskId && !this.db.prepare("SELECT 1 FROM tasks WHERE id = ?").get(parentTaskId)) {
+      throw new Error(`Unknown parent task: ${parentTaskId}`);
+    }
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       this.db
         .prepare(
-          `INSERT INTO tasks (id, project_id, agent_id, title, description, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO tasks
+             (id, project_id, agent_id, parent_task_id, title, description, status,
+              workspace, handoff, result, result_data, error, execution_session_id,
+              started_at, completed_at, cancelled, budget_limit_usd, context_budget,
+              depth, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, projectId, agentId, input.title, input.description ?? "", status, now, now);
+        .run(
+          id,
+          projectId,
+          agentId,
+          parentTaskId,
+          input.title,
+          input.description ?? "",
+          status,
+          input.workspace ?? null,
+          input.handoff ?? "",
+          input.result ?? "",
+          JSON.stringify(input.resultData ?? {}),
+          input.error ?? "",
+          input.executionSessionId ?? null,
+          input.startedAt ?? null,
+          input.completedAt ?? null,
+          input.cancelled ? 1 : 0,
+          input.budgetLimitUsd ?? null,
+          input.contextBudget ?? null,
+          input.depth ?? 0,
+          now,
+          now,
+        );
       this.db
         .prepare("INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)")
         .run(id, "created", `Task created with status ${status}`, now);
+      if (parentTaskId) {
+        this.db
+          .prepare("INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)")
+          .run(id, "delegated", `Delegated as child of task ${parentTaskId}`, now);
+      }
+      if (input.dependsOn && input.dependsOn.length > 0) {
+        this.setTaskDependencies(id, input.dependsOn);
+        this.db
+          .prepare("INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)")
+          .run(id, "dependencies_set", `Depends on: ${input.dependsOn.join(", ")}`, now);
+      }
       this.db.exec("COMMIT;");
     } catch (err) {
       this.db.exec("ROLLBACK;");
@@ -1204,6 +1524,17 @@ export class ConversationStore {
       projectId?: string | null;
       agentId?: string | null;
       status?: TaskStatus;
+      workspace?: string | null;
+      handoff?: string;
+      result?: string;
+      resultData?: Record<string, unknown>;
+      error?: string;
+      executionSessionId?: string | null;
+      startedAt?: string | null;
+      completedAt?: string | null;
+      cancelled?: boolean;
+      budgetLimitUsd?: number | null;
+      contextBudget?: number | null;
     },
   ): TaskDetail | null {
     const existing = this.getTask(id);
@@ -1231,16 +1562,54 @@ export class ConversationStore {
     try {
       this.db
         .prepare(
-          `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?, status = ?, updated_at = ?
+          `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?, status = ?,
+             workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
+             execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
+             budget_limit_usd = ?, context_budget = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(projectId, agentId, title, description, status, now, id);
+        .run(
+          projectId,
+          agentId,
+          title,
+          description,
+          status,
+          changes.workspace !== undefined ? changes.workspace : existing.workspace,
+          changes.handoff ?? existing.handoff,
+          changes.result ?? existing.result,
+          JSON.stringify(changes.resultData ?? existing.resultData),
+          changes.error ?? existing.error,
+          changes.executionSessionId !== undefined
+            ? changes.executionSessionId
+            : existing.executionSessionId,
+          changes.startedAt !== undefined ? changes.startedAt : existing.startedAt,
+          changes.completedAt !== undefined ? changes.completedAt : existing.completedAt,
+          changes.cancelled !== undefined ? (changes.cancelled ? 1 : 0) : existing.cancelled ? 1 : 0,
+          changes.budgetLimitUsd !== undefined ? changes.budgetLimitUsd : existing.budgetLimitUsd,
+          changes.contextBudget !== undefined ? changes.contextBudget : existing.contextBudget,
+          now,
+          id,
+        );
       if (status !== existing.status) {
-        const eventType = status === "REVIEW" ? "status_review" : status === "COMPLETED" ? "status_completed" : status === "FAILED" ? "status_failed" : "status_changed";
+        const eventType =
+          status === "REVIEW"
+            ? "status_review"
+            : status === "COMPLETED"
+              ? "status_completed"
+              : status === "FAILED"
+                ? "status_failed"
+                : "status_changed";
         this.db
           .prepare("INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)")
           .run(id, eventType, `Status changed: ${existing.status} -> ${status}`, now);
-      } else if (title !== existing.title || description !== existing.description || projectId !== existing.projectId || agentId !== existing.agentId) {
+      } else if (
+        title !== existing.title ||
+        description !== existing.description ||
+        projectId !== existing.projectId ||
+        agentId !== existing.agentId ||
+        (changes.result !== undefined && changes.result !== existing.result) ||
+        (changes.error !== undefined && changes.error !== existing.error)
+      ) {
         this.db
           .prepare("INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)")
           .run(id, "updated", "Task details updated", now);
@@ -1254,6 +1623,45 @@ export class ConversationStore {
       throw err;
     }
     return this.getTask(id);
+  }
+
+  getTaskAncestors(taskId: string): Task[] {
+    const all = this.listTasks();
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const chain: Task[] = [];
+    let current = byId.get(taskId);
+    const seen = new Set<string>();
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      if (current.parentTaskId) {
+        const parent = byId.get(current.parentTaskId);
+        if (!parent) break;
+        chain.unshift(parent);
+        current = parent;
+      } else {
+        break;
+      }
+    }
+    return chain;
+  }
+
+  getTaskDescendants(rootId: string): Task[] {
+    const all = this.listTasks();
+    const result: Task[] = [];
+    const queue = [rootId];
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const t of all) {
+        if (t.parentTaskId === current && !seen.has(t.id)) {
+          result.push(t);
+          queue.push(t.id);
+        }
+      }
+    }
+    return result;
   }
 
   deleteTask(id: string): boolean {
@@ -1342,10 +1750,20 @@ export class ConversationStore {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO orchestration_settings
-           (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at)
-         VALUES ('default', 1, 120000, NULL, ?)`,
+           (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, max_delegation_depth, updated_at)
+         VALUES ('default', 1, 120000, NULL, NULL, 2, ?)`,
       )
       .run(now);
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO integrations
+           (id, name, kind, transport, endpoint, command, auth_type, auth_env, capabilities,
+            permissions, config, installed, configured, enabled, created_at, updated_at)
+         VALUES ('opencode', 'OpenCode engine', 'opencode', 'opencode-http', '', '', 'opencode-service', NULL,
+                 '["coding","tools","agent-execution"]', '{}', '{}', 1, 1, 1, ?, ?)`,
+      )
+      .run(now, now);
 
     this.db
       .prepare(
@@ -1448,11 +1866,21 @@ export class ConversationStore {
     id: string;
     name: string;
     role: AgentRole;
+    purpose: string;
     description: string;
+    instructions: string;
     provider_id: string;
     model: string;
     model_registry_id: string | null;
+    runtime_id: string | null;
     permissions: string;
+    tool_permissions: string;
+    project_ids: string;
+    memory_access: AgentMemoryAccess;
+    context_budget: number | null;
+    spending_limit_usd: number | null;
+    verification_policy_id: string | null;
+    max_concurrency: number;
     created_at: string;
     updated_at: string;
   }): Agent {
@@ -1460,30 +1888,45 @@ export class ConversationStore {
       id: row.id,
       name: row.name,
       role: row.role,
+      purpose: row.purpose,
       description: row.description,
+      instructions: row.instructions,
       providerId: row.provider_id,
       model: row.model,
       modelRegistryId: row.model_registry_id,
+      runtimeId: row.runtime_id,
       permissions: parseStringArray(row.permissions),
+      toolPermissions: parseToolPermissions(row.tool_permissions),
+      projectIds: parseStringArray(row.project_ids),
+      memoryAccess: AGENT_MEMORY_ACCESS.includes(row.memory_access) ? row.memory_access : "project",
+      contextBudget: row.context_budget === null ? null : Number(row.context_budget),
+      spendingLimitUsd:
+        row.spending_limit_usd === null ? null : Number(row.spending_limit_usd),
+      verificationPolicyId: row.verification_policy_id,
+      maxConcurrency: Number(row.max_concurrency) || 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   }
 
+  private static AGENT_SELECT = `
+    SELECT id, name, role, purpose, description, instructions, provider_id, model,
+           model_registry_id, runtime_id, permissions, tool_permissions, project_ids,
+           memory_access, context_budget, spending_limit_usd, verification_policy_id,
+           max_concurrency, created_at, updated_at
+    FROM agents
+  `;
+
   listAgents(): Agent[] {
     const rows = this.db
-      .prepare(
-        "SELECT id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at FROM agents ORDER BY created_at ASC",
-      )
+      .prepare(`${ConversationStore.AGENT_SELECT} ORDER BY created_at ASC`)
       .all() as Array<Parameters<ConversationStore["mapAgent"]>[0]>;
     return rows.map((row) => this.mapAgent(row));
   }
 
   getAgent(id: string): Agent | null {
     const row = this.db
-      .prepare(
-        "SELECT id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at FROM agents WHERE id = ?",
-      )
+      .prepare(`${ConversationStore.AGENT_SELECT} WHERE id = ?`)
       .get(id) as Parameters<ConversationStore["mapAgent"]>[0] | undefined;
     return row ? this.mapAgent(row) : null;
   }
@@ -1492,28 +1935,52 @@ export class ConversationStore {
     id?: string;
     name: string;
     role: AgentRole;
+    purpose?: string;
     description?: string;
+    instructions?: string;
     providerId?: string;
     model?: string;
     modelRegistryId?: string | null;
+    runtimeId?: string | null;
     permissions?: string[];
+    toolPermissions?: Record<string, "allow" | "ask" | "deny">;
+    projectIds?: string[];
+    memoryAccess?: AgentMemoryAccess;
+    contextBudget?: number | null;
+    spendingLimitUsd?: number | null;
+    verificationPolicyId?: string | null;
+    maxConcurrency?: number;
   }): Agent {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO agents (id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents
+           (id, name, role, purpose, description, instructions, provider_id, model,
+            model_registry_id, runtime_id, permissions, tool_permissions, project_ids,
+            memory_access, context_budget, spending_limit_usd, verification_policy_id,
+            max_concurrency, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.role,
+        input.purpose ?? "",
         input.description ?? "",
+        input.instructions ?? "",
         input.providerId ?? "local-qwen",
         input.model ?? "",
         input.modelRegistryId ?? null,
+        input.runtimeId ?? null,
         JSON.stringify(input.permissions ?? []),
+        JSON.stringify(input.toolPermissions ?? {}),
+        JSON.stringify(input.projectIds ?? []),
+        input.memoryAccess ?? "project",
+        input.contextBudget ?? null,
+        input.spendingLimitUsd ?? null,
+        input.verificationPolicyId ?? null,
+        input.maxConcurrency ?? 1,
         now,
         now,
       );
@@ -1525,11 +1992,21 @@ export class ConversationStore {
     changes: {
       name?: string;
       role?: AgentRole;
+      purpose?: string;
       description?: string;
+      instructions?: string;
       providerId?: string;
       model?: string;
       modelRegistryId?: string | null;
+      runtimeId?: string | null;
       permissions?: string[];
+      toolPermissions?: Record<string, "allow" | "ask" | "deny">;
+      projectIds?: string[];
+      memoryAccess?: AgentMemoryAccess;
+      contextBudget?: number | null;
+      spendingLimitUsd?: number | null;
+      verificationPolicyId?: string | null;
+      maxConcurrency?: number;
     },
   ): Agent | null {
     const existing = this.getAgent(id);
@@ -1537,17 +2014,34 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE agents SET name = ?, role = ?, description = ?, provider_id = ?, model = ?, model_registry_id = ?, permissions = ?, updated_at = ?
+        `UPDATE agents SET name = ?, role = ?, purpose = ?, description = ?, instructions = ?,
+           provider_id = ?, model = ?, model_registry_id = ?, runtime_id = ?, permissions = ?,
+           tool_permissions = ?, project_ids = ?, memory_access = ?, context_budget = ?,
+           spending_limit_usd = ?, verification_policy_id = ?, max_concurrency = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         changes.name ?? existing.name,
         changes.role ?? existing.role,
+        changes.purpose ?? existing.purpose,
         changes.description ?? existing.description,
+        changes.instructions ?? existing.instructions,
         changes.providerId ?? existing.providerId,
         changes.model ?? existing.model,
         changes.modelRegistryId !== undefined ? changes.modelRegistryId : existing.modelRegistryId,
+        changes.runtimeId !== undefined ? changes.runtimeId : existing.runtimeId,
         JSON.stringify(changes.permissions ?? existing.permissions),
+        JSON.stringify(changes.toolPermissions ?? existing.toolPermissions),
+        JSON.stringify(changes.projectIds ?? existing.projectIds),
+        changes.memoryAccess ?? existing.memoryAccess,
+        changes.contextBudget !== undefined ? changes.contextBudget : existing.contextBudget,
+        changes.spendingLimitUsd !== undefined
+          ? changes.spendingLimitUsd
+          : existing.spendingLimitUsd,
+        changes.verificationPolicyId !== undefined
+          ? changes.verificationPolicyId
+          : existing.verificationPolicyId,
+        changes.maxConcurrency ?? existing.maxConcurrency,
         now,
         id,
       );
@@ -2971,6 +3465,182 @@ export class ConversationStore {
   }
 
   // -------------------------------------------------------------------------
+  // Unified integration registry (MCP, OpenCode, local executables, services, remote APIs, plugins)
+  // -------------------------------------------------------------------------
+
+  private mapIntegration(row: {
+    id: string;
+    name: string;
+    kind: IntegrationKind;
+    transport: string;
+    endpoint: string;
+    command: string;
+    auth_type: string;
+    auth_env: string | null;
+    capabilities: string;
+    permissions: string;
+    config: string;
+    installed: number;
+    configured: number;
+    enabled: number;
+    last_state: string;
+    last_message: string;
+    last_checked_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }): IntegrationRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      transport: row.transport,
+      endpoint: row.endpoint,
+      command: row.command,
+      authType: row.auth_type,
+      authEnv: row.auth_env,
+      capabilities: parseStringArray(row.capabilities),
+      permissions: parseJsonObject(row.permissions),
+      config: parseJsonObject(row.config),
+      installed: Number(row.installed) === 1,
+      configured: Number(row.configured) === 1,
+      enabled: Number(row.enabled) === 1,
+      lastState: row.last_state,
+      lastMessage: row.last_message,
+      lastCheckedAt: row.last_checked_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private static INTEGRATION_SELECT = `
+    SELECT id, name, kind, transport, endpoint, command, auth_type, auth_env, capabilities,
+           permissions, config, installed, configured, enabled, last_state, last_message,
+           last_checked_at, created_at, updated_at
+    FROM integrations
+  `;
+
+  listIntegrations(): IntegrationRecord[] {
+    const rows = this.db
+      .prepare(`${ConversationStore.INTEGRATION_SELECT} ORDER BY created_at ASC, id ASC`)
+      .all() as Array<Parameters<ConversationStore["mapIntegration"]>[0]>;
+    return rows.map((row) => this.mapIntegration(row));
+  }
+
+  getIntegration(id: string): IntegrationRecord | null {
+    const row = this.db
+      .prepare(`${ConversationStore.INTEGRATION_SELECT} WHERE id = ?`)
+      .get(id) as Parameters<ConversationStore["mapIntegration"]>[0] | undefined;
+    return row ? this.mapIntegration(row) : null;
+  }
+
+  createIntegration(input: {
+    id?: string;
+    name: string;
+    kind: IntegrationKind;
+    transport?: string;
+    endpoint?: string;
+    command?: string;
+    authType?: string;
+    authEnv?: string | null;
+    capabilities?: string[];
+    permissions?: Record<string, unknown>;
+    config?: Record<string, unknown>;
+    installed?: boolean;
+    configured?: boolean;
+    enabled?: boolean;
+  }): IntegrationRecord {
+    const id = input.id ?? randomUUID();
+    if (this.getIntegration(id)) throw new Error(`Integration already exists: ${id}`);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO integrations
+           (id, name, kind, transport, endpoint, command, auth_type, auth_env, capabilities,
+            permissions, config, installed, configured, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.kind,
+        input.transport ?? "none",
+        input.endpoint ?? "",
+        input.command ?? "",
+        input.authType ?? "none",
+        input.authEnv ?? null,
+        JSON.stringify(input.capabilities ?? []),
+        JSON.stringify(input.permissions ?? {}),
+        JSON.stringify(input.config ?? {}),
+        input.installed === false ? 0 : 1,
+        input.configured === false ? 0 : 1,
+        input.enabled === false ? 0 : 1,
+        now,
+        now,
+      );
+    return this.getIntegration(id)!;
+  }
+
+  updateIntegration(
+    id: string,
+    changes: {
+      name?: string;
+      kind?: IntegrationKind;
+      transport?: string;
+      endpoint?: string;
+      command?: string;
+      authType?: string;
+      authEnv?: string | null;
+      capabilities?: string[];
+      permissions?: Record<string, unknown>;
+      config?: Record<string, unknown>;
+      installed?: boolean;
+      configured?: boolean;
+      enabled?: boolean;
+      lastState?: string;
+      lastMessage?: string;
+      lastCheckedAt?: string | null;
+    },
+  ): IntegrationRecord | null {
+    const existing = this.getIntegration(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE integrations SET name = ?, kind = ?, transport = ?, endpoint = ?, command = ?,
+           auth_type = ?, auth_env = ?, capabilities = ?, permissions = ?, config = ?,
+           installed = ?, configured = ?, enabled = ?, last_state = ?, last_message = ?,
+           last_checked_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.name ?? existing.name,
+        changes.kind ?? existing.kind,
+        changes.transport ?? existing.transport,
+        changes.endpoint ?? existing.endpoint,
+        changes.command ?? existing.command,
+        changes.authType ?? existing.authType,
+        changes.authEnv !== undefined ? changes.authEnv : existing.authEnv,
+        JSON.stringify(changes.capabilities ?? existing.capabilities),
+        JSON.stringify(changes.permissions ?? existing.permissions),
+        JSON.stringify(changes.config ?? existing.config),
+        changes.installed !== undefined ? (changes.installed ? 1 : 0) : existing.installed ? 1 : 0,
+        changes.configured !== undefined ? (changes.configured ? 1 : 0) : existing.configured ? 1 : 0,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        changes.lastState ?? existing.lastState,
+        changes.lastMessage ?? existing.lastMessage,
+        changes.lastCheckedAt !== undefined ? changes.lastCheckedAt : existing.lastCheckedAt,
+        now,
+        id,
+      );
+    return this.getIntegration(id);
+  }
+
+  deleteIntegration(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM integrations WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
   // Verification policies
   // -------------------------------------------------------------------------
 
@@ -3261,7 +3931,7 @@ export class ConversationStore {
   getOrchestrationSettings(): OrchestrationSettings {
     const row = this.db
       .prepare(
-        "SELECT id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, updated_at FROM orchestration_settings WHERE id = 'default'",
+        "SELECT id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, max_delegation_depth, updated_at FROM orchestration_settings WHERE id = 'default'",
       )
       .get() as
       | {
@@ -3270,6 +3940,7 @@ export class ConversationStore {
           default_timeout_ms: number;
           spending_limit_usd: number | null;
           per_task_spending_limit_usd: number | null;
+          max_delegation_depth: number;
           updated_at: string;
         }
       | undefined;
@@ -3277,8 +3948,8 @@ export class ConversationStore {
       const now = new Date().toISOString();
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO orchestration_settings (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, updated_at)
-           VALUES ('default', 1, 120000, NULL, NULL, ?)`,
+          `INSERT OR IGNORE INTO orchestration_settings (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, per_task_spending_limit_usd, max_delegation_depth, updated_at)
+           VALUES ('default', 1, 120000, NULL, NULL, 2, ?)`,
         )
         .run(now);
       return {
@@ -3287,6 +3958,7 @@ export class ConversationStore {
         defaultTimeoutMs: 120000,
         spendingLimitUsd: null,
         perTaskSpendingLimitUsd: null,
+        maxDelegationDepth: 2,
         updatedAt: now,
       };
     }
@@ -3300,6 +3972,7 @@ export class ConversationStore {
         row.per_task_spending_limit_usd === null
           ? null
           : Number(row.per_task_spending_limit_usd),
+      maxDelegationDepth: Number(row.max_delegation_depth ?? 2),
       updatedAt: row.updated_at,
     };
   }
@@ -3309,6 +3982,7 @@ export class ConversationStore {
     defaultTimeoutMs?: number;
     spendingLimitUsd?: number | null;
     perTaskSpendingLimitUsd?: number | null;
+    maxDelegationDepth?: number;
   }): OrchestrationSettings {
     const existing = this.getOrchestrationSettings();
     const now = new Date().toISOString();
@@ -3316,7 +3990,7 @@ export class ConversationStore {
       .prepare(
         `UPDATE orchestration_settings
          SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?,
-             per_task_spending_limit_usd = ?, updated_at = ?
+             per_task_spending_limit_usd = ?, max_delegation_depth = ?, updated_at = ?
          WHERE id = 'default'`,
       )
       .run(
@@ -3328,6 +4002,7 @@ export class ConversationStore {
         changes.perTaskSpendingLimitUsd !== undefined
           ? changes.perTaskSpendingLimitUsd
           : existing.perTaskSpendingLimitUsd,
+        changes.maxDelegationDepth ?? existing.maxDelegationDepth,
         now,
       );
     return this.getOrchestrationSettings();
@@ -3374,6 +4049,7 @@ export class ConversationStore {
       "verificationPolicies",
       "routingRules",
       "orchestrationSettings",
+      "integrations",
     ];
     if (!knownKeys.some((key) => key in data)) {
       throw new Error("Invalid export data: no recognized ZenAgentic collections found");
@@ -3411,6 +4087,7 @@ export class ConversationStore {
       tools: 0,
       verificationPolicies: 0,
       routingRules: 0,
+      integrations: 0,
     };
 
     const conversations = collection("conversations");
@@ -3428,6 +4105,7 @@ export class ConversationStore {
     const tools = collection("tools");
     const verificationPolicies = collection("verificationPolicies");
     const routingRules = collection("routingRules");
+    const integrations = collection("integrations");
 
     this.db.exec("BEGIN IMMEDIATE;");
     try {
@@ -3452,6 +4130,7 @@ export class ConversationStore {
         if (verificationPolicies !== null) this.db.exec("DELETE FROM verification_policies;");
         if (routingRules !== null) this.db.exec("DELETE FROM routing_rules;");
         if (providerConfigs !== null) this.db.exec("DELETE FROM provider_configs;");
+        if (integrations !== null) this.db.exec("DELETE FROM integrations;");
       }
 
       // Runtimes
@@ -3569,8 +4248,11 @@ export class ConversationStore {
       if (agents) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO agents
-             (id, name, role, description, provider_id, model, model_registry_id, permissions, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, name, role, purpose, description, instructions, provider_id, model,
+              model_registry_id, runtime_id, permissions, tool_permissions, project_ids,
+              memory_access, context_budget, spending_limit_usd, verification_policy_id,
+              max_concurrency, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of agents) {
           const id = importText(row, "id", "agents");
@@ -3584,11 +4266,26 @@ export class ConversationStore {
               id,
               name,
               row.role,
+              importTextOr(row.purpose, ""),
               importTextOr(row.description, ""),
+              importTextOr(row.instructions, ""),
               importTextOr(row.providerId, "local-qwen"),
               importTextOr(row.model, ""),
               importOptText(row.modelRegistryId),
+              importOptText(row.runtimeId),
               importJson(Array.isArray(row.permissions) ? row.permissions : [], []),
+              importJson(
+                typeof row.toolPermissions === "object" && row.toolPermissions !== null
+                  ? row.toolPermissions
+                  : {},
+                {},
+              ),
+              importJson(Array.isArray(row.projectIds) ? row.projectIds : [], []),
+              importTextOr(row.memoryAccess, "project"),
+              importOptNumber(row.contextBudget),
+              importOptNumber(row.spendingLimitUsd),
+              importOptText(row.verificationPolicyId),
+              importNumber(row.maxConcurrency, 1),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
             ).changes,
@@ -3663,11 +4360,16 @@ export class ConversationStore {
       if (tasks) {
         const taskStmt = this.db.prepare(
           `INSERT OR IGNORE INTO tasks
-             (id, project_id, agent_id, title, description, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, project_id, agent_id, parent_task_id, title, description, status, workspace,
+              handoff, result, result_data, error, execution_session_id, started_at,
+              completed_at, cancelled, budget_limit_usd, context_budget, depth, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
+        );
+        const depStmt = this.db.prepare(
+          `INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)`,
         );
         for (const row of tasks) {
           const id = importText(row, "id", "tasks");
@@ -3680,9 +4382,22 @@ export class ConversationStore {
               id,
               importOptText(row.projectId),
               importOptText(row.agentId),
+              importOptText(row.parentTaskId),
               importText(row, "title", "tasks"),
               importTextOr(row.description, ""),
               row.status,
+              importOptText(row.workspace),
+              importTextOr(row.handoff, ""),
+              importTextOr(row.result, ""),
+              importJson(row.resultData, {}),
+              importTextOr(row.error, ""),
+              importOptText(row.executionSessionId),
+              importOptText(row.startedAt),
+              importOptText(row.completedAt),
+              importBoolInt(row.cancelled, false),
+              importOptNumber(row.budgetLimitUsd),
+              importOptNumber(row.contextBudget),
+              importNumber(row.depth, 0),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
             ).changes,
@@ -3700,6 +4415,10 @@ export class ConversationStore {
                 importTextOr(ev.createdAt, now),
               ).changes,
             );
+          }
+          const deps = Array.isArray(row.dependencies) ? row.dependencies : [];
+          for (const dep of deps) {
+            if (typeof dep === "string" && dep.length > 0) depStmt.run(id, dep);
           }
         }
       }
@@ -3866,6 +4585,43 @@ export class ConversationStore {
         }
       }
 
+      // Integrations
+      if (integrations) {
+        const stmt = this.db.prepare(
+          `INSERT OR IGNORE INTO integrations
+             (id, name, kind, transport, endpoint, command, auth_type, auth_env, capabilities,
+              permissions, config, installed, configured, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const row of integrations) {
+          const kind = importText(row, "kind", "integrations");
+          if (!INTEGRATION_KINDS.includes(kind as IntegrationKind)) {
+            throw new Error(`Invalid export data: unknown integration kind "${kind}"`);
+          }
+          const now = new Date().toISOString();
+          counts.integrations += Number(
+            stmt.run(
+              importText(row, "id", "integrations"),
+              importText(row, "name", "integrations"),
+              kind,
+              importTextOr(row.transport, "none"),
+              importTextOr(row.endpoint, ""),
+              importTextOr(row.command, ""),
+              importTextOr(row.authType, "none"),
+              importOptText(row.authEnv),
+              importJson(Array.isArray(row.capabilities) ? row.capabilities : [], []),
+              importJson(row.permissions, {}),
+              importJson(row.config, {}),
+              importBoolInt(row.installed, true),
+              importBoolInt(row.configured, true),
+              importBoolInt(row.enabled, true),
+              importTextOr(row.createdAt, now),
+              importTextOr(row.updatedAt, now),
+            ).changes,
+          );
+        }
+      }
+
       // Verification policies
       if (verificationPolicies) {
         const stmt = this.db.prepare(
@@ -3939,7 +4695,7 @@ export class ConversationStore {
           .prepare(
             `UPDATE orchestration_settings
              SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?,
-                 per_task_spending_limit_usd = ?, updated_at = ?
+                 per_task_spending_limit_usd = ?, max_delegation_depth = ?, updated_at = ?
              WHERE id = 'default'`,
           )
           .run(
@@ -3947,6 +4703,7 @@ export class ConversationStore {
             defaultTimeout,
             importOptNumber(os.spendingLimitUsd),
             importOptNumber(os.perTaskSpendingLimitUsd),
+            importNumber(os.maxDelegationDepth, 2),
             new Date().toISOString(),
           );
       }
@@ -3978,6 +4735,7 @@ export class ConversationStore {
       verificationPolicies: this.listVerificationPolicies(),
       routingRules: this.listRoutingRules(),
       orchestrationSettings: this.getOrchestrationSettings(),
+      integrations: this.listIntegrations(),
     };
   }
 

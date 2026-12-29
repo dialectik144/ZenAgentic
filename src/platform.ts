@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 export interface SystemEnvironment {
   platform: NodeJS.Platform;
@@ -29,6 +29,49 @@ export function openCodeStateDirs(env: NodeJS.ProcessEnv = process.env): string[
   // Legacy OpenCode config directory (password only in old versions).
   dirs.push(join(home, ".config", "opencode"));
   return [...new Set(dirs)];
+}
+
+/**
+ * Locate an executable on this platform without running it. Used for
+ * integration discovery/safety checks (local executables, stdio MCP servers).
+ */
+export function findExecutable(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const first = command.trim().split(/\s+/)[0] ?? "";
+  if (!first) return null;
+  const candidates: string[] = [];
+  const looksLikePath =
+    first.includes("/") || first.includes("\\") || /^[A-Za-z]:/.test(first);
+  if (looksLikePath) {
+    candidates.push(first);
+  } else {
+    const pathValue = env.PATH || env.Path || process.env.PATH || process.env.Path || "";
+    const exts =
+      process.platform === "win32"
+        ? (env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+        : [""];
+    for (const dir of pathValue.split(delimiter)) {
+      if (!dir) continue;
+      for (const ext of exts.length > 0 ? exts : [""]) {
+        candidates.push(join(dir, first + (first.toLowerCase().endsWith(ext.toLowerCase()) ? "" : ext)));
+      }
+      candidates.push(join(dir, first));
+    }
+  }
+  const mode = process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK;
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) {
+        accessSync(candidate, mode);
+        return candidate;
+      }
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
 }
 
 export function detectEnvironment(env: NodeJS.ProcessEnv = process.env): SystemEnvironment {

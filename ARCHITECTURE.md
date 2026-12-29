@@ -65,7 +65,11 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Coding Agent session persistence and resume across restart | **Tested** | Live: stopped/restarted temp server, session detail survived, follow-up prompt returned `RESUMED`; store tests |
 | Persistent task lifecycle (`PENDING→ACTIVE→REVIEW→COMPLETED\|FAILED`) + history | **Tested** | `test/workspace.test.ts`, `test/orchestration.test.ts` |
 | Coding session list reconciliation (stale stored status vs OpenCode) | **Tested** | `test/security.test.ts`: stale `running` becomes `completed`/`interrupted` from OpenCode outcome/404; still-active sessions stay `running` |
-| Full task↔session runtime reconciliation + interrupted-task recovery UI | **Planned** | Requirements in §4a; no UI recovery actions or task↔coding-session linkage yet |
+| Unified integration registry (MCP/OpenCode/local executable/service/remote API/plugin) with lifecycle state and free test checks | **Tested** | `test/multi-agent.test.ts`: seeded OpenCode test; disabled blocks coding; executable discovery; remote endpoint; disabled makes no request; provider-backed check; validation; secret non-exposure |
+| Agent profiles (purpose, instructions, runtime, model, tool permissions, project/memory scope, budgets, verification policy, concurrency) + persistence | **Tested** | `test/multi-agent.test.ts`: CRUD/validation, tool-policy intersection, memory scope narrowing, reopen persistence |
+| Controlled parent-child task tree: explicit delegation, handoff, results, dependencies, depth limits, budget/context inheritance | **Tested** | `test/multi-agent.test.ts`; live workflow with OpenCode v2.7.0 (3 agents, 3 sessions, all completed) |
+| Cancellation and failure propagation across task trees | **Tested** | `test/multi-agent.test.ts`: parent failure and dependency failure mark descendants failed; cancel interrupts session and cancels descendants |
+| Restart reconciliation of active tasks + interrupted-task recovery UI | **Tested** (reconciliation) / **Planned** (UI recovery actions) | `test/multi-agent.test.js`: stale ACTIVE task with interrupted session reconciled to FAILED and child propagated; dedicated recovery UI planned |
 | Orchestration registries (providers, models, runtimes, tools/plugins/MCP, verification policies, routing rules) | **Tested** | `test/orchestration.test.ts`, `test/model-management.test.ts`; browser UI supports provider/model/runtime/tool/policy add, enable/disable, connection checks and routing preview |
 | Model/provider enable-disable enforcement | **Tested** | `test/orchestration.test.ts`, `test/model-management.test.ts` (HTTP 400 on disabled) |
 | Model registry profiles (capabilities, limits, tool/structured support, pricing/currency/source, observed metrics, verification state) | **Tested** | `test/model-management.test.ts`: CRUD, unknown stays null, observations from usage/errors, verified `chat` after real reply, persistence across reopen |
@@ -77,9 +81,10 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Verification policies + remote-review consent validation | **Tested** | `test/orchestration.test.ts` |
 | Verification execution (`POST /api/verify`) | **Planned** | Milestone 4; not implemented |
 | Task routing resolution (`/api/routing/resolve`) | **Tested** | `test/orchestration.test.ts`; automatic dispatch is Planned |
-| Automatic task routing / dispatch | **Planned** | Milestone 6 |
-| Plugin/MCP runtime execution | **Planned** | Registry only; no plugin execution loop |
-| Multi-agent concurrent execution and delegation | **Planned** | Milestone 6; gated after model management + memory/context engineering |
+| Automatic task routing / dispatch | **Planned** | Manual task-tree execution implemented; routing-rule-driven dispatch is planned |
+| Plugin/MCP runtime execution | **Planned** | Unified integration registry exists with lifecycle/test checks; no MCP/plugin tool execution loop yet |
+| Controlled multi-agent execution and explicit delegation | **Tested** | `test/multi-agent.test.ts` with deterministic fake OpenCode; live workflow with OpenCode v2.7.0 free model (Lead → Coder → Reviewer) |
+| Unrestricted autonomous agent hierarchies / recursive spawning | **Planned** (intentionally not implemented) | Hard depth limit (`maxDelegationDepth` default 2), explicit delegation only |
 | Untrusted external content boundaries (server-enforced permissions, one-time approvals, escaped UI output) | **Tested** | `test/coding.test.ts`, `test/orchestration.test.ts`; prompt-injection wrappers for future verification/plugin/tool loops are Planned |
 | Loopback-only binding guard, Host allowlist, Origin/Sec-Fetch-Site rejection, security headers | **Tested** | `test/security.test.ts`: `createApp` refuses non-loopback HOST without `ALLOW_NON_LOOPBACK=true`; non-loopback Host and cross-origin/cross-site mutating requests return 403; `nosniff`/`DENY`/`no-referrer` headers |
 | Optional server authentication for `/api/*` (`ZENAGENTIC_AUTH_TOKEN`) | **Tested** | `test/security.test.ts`: 401 without/wrong token, Bearer and `X-ZenAgentic-Token` accepted, static UI still loads; UI prompts and sends token. Single-user token only (no multi-user accounts/roles) |
@@ -101,6 +106,7 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
    ├── providers.ts   Backend registry: openai-compatible + anthropic (chat + check, bounded retries)
    ├── routing.ts     Deterministic eligibility/strategy routing engine (no AI call)
    ├── budget.ts      In-flight budget reservations + spending-limit checks
+   ├── orchestrator.ts Agent-chain tool-policy intersection, scoped memory selection, delegated prompt builder
    ├── store.ts       SQLite persistence (node:sqlite): workspace, conversations, coding sessions, registries, usage
    ├── opencode.ts    OpenCode v2 HTTP client, service discovery, permissions, env detection
    └── types.ts       Shared types (ChatMessage, ProviderConfig, ProviderStatus, ...)
@@ -163,12 +169,36 @@ All registries are persisted in SQLite and exported by `GET /api/registry` (no s
 - Effective coding permissions: `CODING_PERMISSIONS` baseline plus an appended rule for each built-in whose enabled state/effect differs (last-match-wins in OpenCode), so toggling a built-in off adds `{ action: name, resource: "*", effect: "deny" }` to new coding sessions.
 - Plugin/MCP registry entries are persisted configuration only; there is no plugin runtime execution yet.
 
+### 3.0 Agent profiles (`agents`)
+Each persistent agent profile (`/api/agents`) can independently configure:
+- `name`, `role` (`planner`/`builder`/`researcher`/`reviewer`), `purpose`, `description`, `instructions`
+- `providerId`, `model`, `modelRegistryId` (registered model assignment; validated)
+- `runtimeId` (execution runtime; defaults to `runtime-opencode` in orchestration)
+- `toolPermissions` JSON (`toolName: "allow" | "ask" | "deny"`) — can only narrow the global tool registry and ancestor agents; never widen
+- `permissions` labels (legacy descriptive labels)
+- `projectIds` JSON (allowed projects for project context; empty = any), `memoryAccess` (`none` | `project` | `all`, default `project`)
+- `contextBudget` (tokens, approx. chars × 4), `spendingLimitUsd`, `maxConcurrency`, `verificationPolicyId`
+
+Effective orchestration applies the most restrictive policy across the root→task agent chain: tool effects, memory access, project scope and context budget. Changes persist in SQLite across restarts.
+
 ### 3.6 Verification models and review policies (`verification_policies`)
 - Fields: `id`, `name`, `enabled`, `trigger` (`on_request` | `on_code_change` | `always`), `model_registry_id`, `reviewer_agent_id`, `evidence_required`, `allow_remote_review`, `timeout_ms`, `notes`, timestamps.
 - Seeded default policy `verify-default` is **disabled** and requires no model. Verification is optional and does not require a frontier model.
 - Remote reviewer guard: selecting a cloud/remote model for review is rejected unless `allowRemoteReview: true` is explicitly set.
 - API: `GET/POST /api/registry/verification-policies`, `PATCH/DELETE /api/registry/verification-policies/:id`.
 - Actual automatic verification calls are **planned** (the policy storage, consent invariant and evidence fields are implemented).
+
+### 3.7 Unified integration registry (`integrations`)
+Persistent registry for MCP servers/tools, OpenCode, local executables and services, remote APIs, plugins and future custom adapters (`/api/integrations`, `/api/integrations/:id`, `/api/integrations/:id/test`):
+- Identity and connection settings: `id`, `name`, `kind` (`mcp` | `opencode` | `local-executable` | `service` | `remote-api` | `plugin` | `custom`), `transport`, `endpoint`, `command`, `authType`, `authEnv` (environment variable name only; values are never stored or returned), `capabilities` JSON, `permissions` JSON, `config` JSON.
+- Lifecycle flags: `installed`, `configured`, `enabled`; plus persisted last check results `lastState`, `lastMessage`, `lastCheckedAt`.
+- Test endpoint distinguishes all requested states in its `status` object: `installed`, `configured`, `enabled`, `connected`, `authenticated`, `available`, `failed`, `state`, `message`, `checkedAt`.
+  - `opencode` / `opencode-service`: discovers the existing loopback OpenCode service and calls `/api/info`; never starts/restarts it; uses no credentials beyond the runtime registration file already documented in `docs/INTEGRATIONS.md`.
+  - `local-executable` / stdio-style MCP with `command`: locates the executable (`findExecutable`, cross-platform PATH) without executing it.
+  - `remote-api`/`plugin`/`custom` with `config.providerId`: uses the provider connection check (`GET /models` or `/v1/models`; never inference).
+  - `mcp`/`service`/`remote-api` with `endpoint`: performs a 3-second HTTP GET (optional `Authorization: Bearer` resolved from `authEnv` at runtime) and maps HTTP/network results to connected/authenticated/available/failed.
+  - Disabled integrations return `state: "disabled"` and no check/request is made. Disabling the `opencode` integration blocks new Coding Agent and orchestration actions (`400 OpenCode integration is disabled`).
+- Runtime execution through integration protocols: only OpenCode is executed today (via the documented OpenCode HTTP API). MCP/plugin/local-executable entries are discovery/configuration records only until their adapters are implemented.
 
 ## 4. State invariants
 
@@ -202,6 +232,18 @@ There are two separate concepts that must never be conflated:
 - Interrupted or orphaned tasks must be recoverable: an interrupted session leaves the task in its last verified state with an explicit recovery action (retry/resume, mark failed, or return to pending), never silently marked completed.
 - Task activity UI and Inbox events must come from persisted task transitions and real backend events.
 - The Coding Agent concurrency limit must count actual active sessions in the backend (already implemented for creation) and future multi-agent scheduling must do the same.
+
+### 4b. Controlled task-tree orchestration (implemented foundation)
+
+The server provides bounded, deterministic parent→child execution via `POST /api/tasks/:id/execute` (plus explicit delegation via `POST /api/tasks/:id/delegate` or `POST /api/tasks` with `parentTaskId`):
+
+- **Task fields added:** `parentTaskId`, `workspace` (validated/canonicalised), `handoff`, `result`, `resultData` JSON, `error`, `executionSessionId` (OpenCode session), `startedAt`, `completedAt`, `cancelled`, `budgetLimitUsd`, `contextBudget`, `depth`; dependencies are stored in `task_dependencies` (cycle-checked).
+- **Delegation inheritance:** child inherits parent project/workspace when omitted; child `budgetLimitUsd` and `contextBudget` cannot exceed the parent's (omitted = inherit); global `maxDelegationDepth` (default 2) prevents recursive spawning; tool policy is the most restrictive intersection across the root→task agent chain; memory access/project scope/context budget are similarly narrowed along the chain.
+- **Execution flow per task:** resolve agent → compute effective tool policy → resolve runtime (OpenCode supported) → select model (must match configured OpenCode provider/model, or deterministic free/default fallback when unspecified) → select scoped memory and build delegated prompt (parent result + handoff + authorised memory, all marked untrusted data) → create OpenCode session with the computed permission ruleset → wait while polling (approvals handled through the existing permission UI; cancellation and timeouts interrupt the session) → persist result/resultData and task history.
+- **Graph rules:** a task runs only when its parent is `COMPLETED` and all `dependsOn` tasks are `COMPLETED`; a failed parent or dependency marks descendants `FAILED` with `blocked_by_parent_failure` / `blocked_by_dependency_failure` events; cancellation (`POST /api/tasks/:id/cancel`) interrupts active OpenCode sessions and marks the task + descendants `FAILED` with `cancelled: true`.
+- **Concurrency:** tasks inside one tree run sequentially; separate task trees are limited by `maxParallelSessions` (HTTP 429). Agents may configure `maxConcurrency` for future schedulers.
+- **Restart reconciliation:** `GET /api/tasks` / `GET /api/tasks/:id` reconcile `ACTIVE` tasks that have an `executionSessionId` against OpenCode's active map and outcome: still-active stays `ACTIVE`; completed becomes `COMPLETED`; interrupted/failed/missing becomes `FAILED` with a `reconciled_interrupted` event and failure propagation.
+- **Not implemented:** recursive/automatic agent spawning (explicit delegation only), parallel execution inside one tree, automatic verification, and MCP/plugin adapters. These remain planned.
 
 ## 5. Parallel execution, cancellation, timeouts and isolation
 
@@ -288,7 +330,7 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 - `POST /api/restore` accepts `{ export: <exported JSON>, mode?: "merge" | "replace", confirm?: "REPLACE" }`. It imports inside one SQLite transaction and never replaces the active database file. `merge` keeps existing rows and inserts missing ones by id; `replace` clears workspace data first and requires `confirm: "REPLACE"`. Invalid payloads return HTTP 400 and roll back. Imported data never contains secrets because none are stored or exported.
 - The browser Settings page exposes JSON export, SQLite backup download and merge restore. SQLite file restore is a documented offline procedure (`docs/SETUP.md`).
 - Automated tests in `test/foundation.test.ts` verify merge, replace, rollback on invalid data, preservation of existing rows, absence of secrets using disposable databases, schema-version guard/migration, and WAL-consistent backups.
-- **Schema versioning:** `meta.schema_version` (currently `2`, exported as `SCHEMA_VERSION` in `src/store.ts`) is stored in the database and included in exports. Unsupported newer database versions are refused on open; newer export `schemaVersion` values are rejected by restore with HTTP 400; older/legacy exports without a version remain importable. Migrations are idempotent (`CREATE TABLE IF NOT EXISTS`, `ensureColumn`, explicit data migrations) and preserve existing data.
+- **Schema versioning:** `meta.schema_version` (currently `3`, exported as `SCHEMA_VERSION` in `src/store.ts`) is stored in the database and included in exports. Unsupported newer database versions are refused on open; newer export `schemaVersion` values are rejected by restore with HTTP 400; older/legacy exports without a version remain importable. Migrations are idempotent (`CREATE TABLE IF NOT EXISTS`, `ensureColumn`, explicit data migrations) and preserve existing data.
 - **Backup consistency:** `VACUUM INTO` includes committed WAL frames; a test verifies a backup taken while the source connection is open contains projects, tasks, memory, usage and errors and opens cleanly as a new store. Backups/exports exclude `.env`, OpenCode `service.json`/passwords, `ZENAGENTIC_AUTH_TOKEN` and API keys.
 
 ## 11. Implementation order
@@ -305,8 +347,9 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 | 5 | Universal orchestration foundations: separate registries, model enable/disable, tool/plugin registry, verification policies + remote consent, routing rules, memory privacy scoping, concurrency limit, timeout, spending limit | Done |
 | 5.5 | Foundation & repository intelligence: audit, Node >= 22.13 + cross-platform test script, Windows/Ubuntu CI, hardening `.gitignore`, safe JSON export/restore, documentation consolidation (AGENTS/README/ARCHITECTURE/ROADMAP/CONTINUATION/docs) | Done |
 | 5.6 | Execution-foundation security & reliability: optional bearer auth, Host/Origin/cross-site guards, non-loopback bind guard, symlink-safe workspace and static containment, cancellation permission cleanup, coding-session list reconciliation, OpenCode per-location snapshot retry | Done |
-| 5.7 | Universal model management & deterministic routing: Ollama + custom provider registry, expanded model profiles (capabilities/limits/pricing/observed metrics), routing engine (manual/low-cost/low-latency/local-only/privacy/fallbacks/escalation), concurrent budget reservations, per-task limits, usage latency/throughput/retries, Mission Control registry UI | Done (this milestone) |
-| 6 | Browser CRUD polish for registries, automatic verification execution endpoint, task→agent→model dispatch, multi-agent execution | Planned |
+| 5.7 | Universal model management & deterministic routing: Ollama + custom provider registry, expanded model profiles (capabilities/limits/pricing/observed metrics), routing engine (manual/low-cost/low-latency/local-only/privacy/fallbacks/escalation), concurrent budget reservations, per-task limits, usage latency/throughput/retries, Mission Control registry UI | Done |
+| 5.8 | Plugins/MCP integration registry, expanded agent profiles, controlled parent-child multi-agent orchestration via OpenCode, permission/memory/budget inheritance, cancellation/failure propagation, restart reconciliation, relationship view | Done (this milestone) |
+| 6 | Browser CRUD polish for registries, automatic verification execution endpoint, routing-rule-driven dispatch, plugin/MCP runtime adapters, parallel execution inside one tree | Planned |
 | 7 | Agent execution and tool loop (OpenCode/own providers), per-agent model routing, independent verification with evidence and test results | Planned |
 | 8 | Multi-agent orchestration, parallel scheduling, shared project memory injection with privacy checks, cost-aware selection | Planned |
 | 9 | Optional self-hosted VPS/rented GPU runtimes and Windows 11 verification | Planned |

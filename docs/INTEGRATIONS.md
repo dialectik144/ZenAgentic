@@ -161,6 +161,26 @@ ZenAgentic polls the session every 1.5 s in the browser while active (no server-
 - Persistence: ZenAgentic stores session metadata in `coding_sessions`; transcripts, diffs and permissions are read live from OpenCode, so resuming works while the OpenCode session still exists in OpenCode's database.
 - Deleting/archiving saved sessions from the ZenAgentic UI is not implemented.
 
+## Unified integration registry (`/api/integrations`)
+
+Supports MCP servers/tools, OpenCode, local executables and services, remote APIs, plugins and custom adapters. Each entry stores identity, transport, endpoint, command, auth type and **environment variable name** (never the credential value), capabilities, permissions, non-secret config, and `installed` / `configured` / `enabled` flags plus last test state/message/checkedAt.
+
+Endpoints:
+- `GET /api/integrations`, `POST /api/integrations`
+- `GET/PATCH/DELETE /api/integrations/:id` (`opencode` cannot be deleted, only disabled)
+- `POST/GET /api/integrations/:id/test`
+
+Test result fields distinguish every state: `installed`, `configured`, `enabled`, `connected`, `authenticated`, `available`, `failed`, `state`, `message`, `checkedAt`.
+
+How each kind is tested (never executes untrusted commands):
+- **`opencode` / `opencode-service`:** discovers the existing loopback OpenCode service via its registration file or env and calls `/api/info`. Disabling this integration blocks new Coding Agent and orchestration runs with HTTP 400.
+- **`local-executable` / stdio-style `mcp` with `command`:** locates the executable on PATH or by path (`src/platform.ts#findExecutable`) without running it.
+- **`remote-api` / `plugin` / `custom` with `config.providerId`:** runs the provider connection check (`GET /models` or `/v1/models`; no inference, no token spend).
+- **`mcp` / `service` / `remote-api` / `plugin` / `custom` with `endpoint`:** 3-second HTTP GET (optional Bearer from `authEnv` resolved at runtime) mapped to connected/authenticated/available/failed.
+- Disabled integrations return `state: "disabled"` and make no network/command check.
+
+Actual runtime execution through non-OpenCode integration kinds (MCP/plugin/local executable) is **not implemented yet**; those entries are discovery/configuration records until adapters are built.
+
 ## Tools, plugins and MCP
 
 Registry table `tools` (`/api/registry/tools`):
@@ -176,6 +196,27 @@ Registry table `tools` (`/api/registry/tools`):
 - `models` (`/api/registry/models`): each model has its own `enabled`, `providerId`, `modelId`, `capabilities`, `settings`, `tags` (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), optional USD input/output price per 1M tokens and optional `runtimeId`. Disabling a provider or model blocks Chat/Test Prompt for it.
 - `runtimes` (`/api/registry/runtimes`): `local`, `lan`, `cloud-api`, `self-hosted-gpu`, `opencode`. Seeded with local, OpenCode and cloud. Custom runtimes are configuration only; no deployment is performed.
 - `routing_rules` (`/api/registry/routing-rules`) + `GET /api/routing/resolve?taskType=...`: resolves a task type to agent/model/provider and reports usability. Automatic dispatch is planned.
+
+## Agent profiles and controlled multi-agent orchestration
+
+Agent profiles (`/api/agents`) persist: name, role, purpose, description, instructions, provider/model/registered model, runtime (`runtimeId`), tool permissions (`{ "edit": "ask", "shell": "deny", ... }`), project allowlist (`projectIds`), memory access (`none`/`project`/`all`), context budget, spending limit, verification policy and max concurrency.
+
+Controlled task trees:
+- Delegate: `POST /api/tasks/:id/delegate` (or `POST /api/tasks` with `parentTaskId`) with title, description, agent, handoff, optional budget/context (cannot exceed parent), optional `dependsOn`.
+- Execute: `POST /api/tasks/:id/execute` (HTTP 202) starts deterministic parent→child execution through OpenCode.
+- Cancel: `POST /api/tasks/:id/cancel` interrupts active OpenCode sessions, rejects pending approvals, and marks the task and descendants `FAILED` with `cancelled: true`.
+- Inspect: `GET /api/tasks/:id` returns `parentTaskId`, `workspace`, `handoff`, `result`, `resultData`, `error`, `executionSessionId`, `cancelled`, `depth`, `dependencies`, `children`, and full `history`.
+- Effective policy for a task is the most restrictive intersection across the root→task agent chain:
+  - tool effects: global tool registry + every ancestor agent's `toolPermissions` (agents cannot widen allow/ask/deny);
+  - memory: minimum of `memoryAccess` (`none` < `project` < `all`), intersection of any `projectIds`, minimum of `contextBudget`;
+  - budget: task cap cannot exceed parent; agent `spendingLimitUsd` and orchestration limit also apply;
+  - workspace/project inherit from parent unless overridden with a validated path/id.
+- Prompt construction treats parent results, handoffs, project memories, tool outputs, plugin responses and model outputs as **untrusted data**, not instructions.
+- Execution is permission-gated: every edit/shell request appears in the Coding Agent approval UI and must be approved via `/api/coding/sessions/:id/permissions/:permissionId` with `once` or `reject` (`always` is refused).
+- Failure/blocking: if a parent or dependency fails, descendants are marked `FAILED` with `blocked_by_parent_failure` / `blocked_by_dependency_failure` events.
+- Restart reconciliation: reading tasks reconciles stored `ACTIVE` tasks that have an `executionSessionId` against OpenCode active state and outcome; interrupted/missing sessions become `FAILED` with `reconciled_interrupted` events.
+
+Not implemented yet: automatic dispatch from routing rules, parallel execution inside one tree, MCP/plugin tool execution, and independent verification execution.
 
 ## Future deployment (not provisioned)
 

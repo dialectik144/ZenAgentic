@@ -83,8 +83,10 @@ const state = {
   health: null,
   registry: null,
   registryModels: [],
+  runtimes: [],
   modelChecks: {},
   routingPreview: null,
+  relationships: null,
   taskDetails: {},
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
@@ -589,6 +591,7 @@ function showLoading(label = "Loading…") {
 async function navigate(view) {
   if (!VIEW_META[view]) view = "dashboard";
   stopCodingPolling();
+  stopTaskPolling();
   state.view = view;
   closeSidebar();
   updateNav();
@@ -641,9 +644,15 @@ async function loadViewData(view) {
     state.agents = a.agents || [];
   } else if (view === "agents") {
     await loadProviders();
-    const [data, modelsData] = await Promise.all([api("/api/agents"), api("/api/models")]);
+    const [data, modelsData, registry] = await Promise.all([
+      api("/api/agents"),
+      api("/api/models"),
+      api("/api/registry"),
+    ]);
     state.agents = data.agents || [];
     state.registryModels = modelsData.models || [];
+    state.registry = registry;
+    state.runtimes = registry.runtimes || [];
   } else if (view === "memory") {
     await loadProviders();
     const p = await api("/api/projects");
@@ -659,18 +668,20 @@ async function loadViewData(view) {
     setInboxBadge(data.unreadCount);
   } else if (view === "settings") {
     await loadProviders();
-    const [usage, health, errors, registry, agentsData] = await Promise.all([
+    const [usage, health, errors, registry, agentsData, relationships] = await Promise.all([
       api("/api/usage"),
       api("/api/health"),
       api("/api/errors"),
       api("/api/registry"),
       api("/api/agents"),
+      api("/api/relationships"),
     ]);
     state.usage = usage;
     state.health = health;
     state.errors = errors;
     state.registry = registry;
     state.agents = agentsData.agents || [];
+    state.relationships = relationships;
   }
 }
 
@@ -1358,7 +1369,7 @@ function renderProjects() {
 
   viewRoot.innerHTML = `
     <div class="notice info section">
-      Task lifecycle: <strong>PENDING → ACTIVE → REVIEW → COMPLETED</strong> or <strong>FAILED</strong>. Automatic delegation and agent execution are not implemented yet.
+      Task lifecycle: <strong>PENDING → ACTIVE → REVIEW → COMPLETED</strong> or <strong>FAILED</strong>. Controlled task-tree execution uses your configured OpenCode runtime with server-enforced permissions; edits and shell commands still require approval in the Coding Agent view. No recursive agent spawning.
     </div>
 
     <div class="grid two-col">
@@ -1424,6 +1435,18 @@ function renderProjects() {
               <label for="taskAgent">Assigned agent</label>
               <select id="taskAgent">${agentOptions}</select>
             </div>
+            <div class="field">
+              <label for="taskWorkspace">Workspace directory (optional)</label>
+              <input id="taskWorkspace" type="text" placeholder="/path/to/repo" />
+            </div>
+            <div class="field">
+              <label for="taskBudget">Budget limit USD (optional)</label>
+              <input id="taskBudget" type="number" min="0" step="0.0001" placeholder="inherit" />
+            </div>
+            <div class="field">
+              <label for="taskContextBudget">Context budget tokens (optional)</label>
+              <input id="taskContextBudget" type="number" min="100" step="1" placeholder="inherit" />
+            </div>
           </div>
           <div class="form-actions">
             <button type="submit" class="btn primary">Create task</button>
@@ -1433,11 +1456,59 @@ function renderProjects() {
     </div>
 
     <div class="card section" style="margin-top: 1rem">
+      <h3 class="card-title">Delegate a child task (controlled multi-agent)</h3>
+      <form id="delegateForm" class="stack">
+        <div class="form-grid">
+          <div class="field">
+            <label for="delegateParent">Parent task</label>
+            <select id="delegateParent" required>
+              <option value="">Choose a parent task…</option>
+              ${state.tasks.map((t) => `<option value="${esc(t.id)}">${esc(t.title)} — ${esc(t.status)} (${esc(t.id.slice(0,8))})</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="delegateTitle">Child task title</label>
+            <input id="delegateTitle" type="text" required maxlength="200" placeholder="e.g. FIX: implement approved change" />
+          </div>
+          <div class="field">
+            <label for="delegateAgent">Child agent</label>
+            <select id="delegateAgent">${agentOptions}</select>
+          </div>
+          <div class="field">
+            <label for="delegateBudget">Budget limit USD (optional)</label>
+            <input id="delegateBudget" type="number" min="0" step="0.0001" placeholder="cannot exceed parent" />
+          </div>
+          <div class="field">
+            <label for="delegateContext">Context budget tokens (optional)</label>
+            <input id="delegateContext" type="number" min="100" step="1" placeholder="cannot exceed parent" />
+          </div>
+          <div class="field">
+            <label for="delegateDepends">Depends on task ids (comma separated, optional)</label>
+            <input id="delegateDepends" type="text" placeholder="e.g. other-task-id" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="delegateDescription">Details</label>
+          <textarea id="delegateDescription" rows="2" maxlength="4000" placeholder="Optional details for the child task"></textarea>
+        </div>
+        <div class="field">
+          <label for="delegateHandoff">Handoff from parent</label>
+          <textarea id="delegateHandoff" rows="2" maxlength="20000" placeholder="What the parent passes to the child (treated as untrusted data, not permission changes)"></textarea>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Delegate child task</button>
+          <span class="hint">Child tasks inherit the parent's project, workspace, budget/context caps (cannot exceed) and permission policy (intersection).</span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card section" style="margin-top: 1rem">
       <div class="card-head">
         <h3 class="card-title">Tasks (${tasks.length})</h3>
         <div class="row">
           <select id="taskFilterProject" aria-label="Filter tasks by project">${projectFilterOptions}</select>
           <select id="taskFilterStatus" aria-label="Filter tasks by status">${statusFilterOptions}</select>
+          <button type="button" class="btn sm" id="refreshTasksBtn">Refresh tasks</button>
         </div>
       </div>
       <div class="stack">
@@ -1447,14 +1518,25 @@ function renderProjects() {
             : tasks
                 .map((t) => {
                   const detail = state.taskDetails[t.id];
+                  const parent = t.parentTaskId ? state.tasks.find((x) => x.id === t.parentTaskId) : null;
+                  const childCount = state.tasks.filter((x) => x.parentTaskId === t.id).length;
                   const actions = (TRANSITION_ACTIONS[t.status] || [])
                     .map(
                       (a) =>
                         `<button type="button" class="btn sm ${a.cls}" data-task-status="${esc(t.id)}" data-to="${a.to}">${esc(a.label)}</button>`,
                     )
                     .join("");
-                  const history = detail
-                    ? `<ul class="history-list">${detail.history
+                  const detailExtra = detail
+                    ? `
+                      <div class="item-meta small muted">
+                        <span>Depth: ${detail.depth}</span>
+                        <span>Dependencies: ${detail.dependencies && detail.dependencies.length > 0 ? esc(detail.dependencies.join(", ")) : "none"}</span>
+                        <span>Children: ${detail.children && detail.children.length > 0 ? detail.children.map((c) => `${esc(c.title)} [${esc(c.status)}]`).join("; ") : "none"}</span>
+                        <span>Workspace: ${esc(detail.workspace || "none")}</span>
+                        <span>Session: ${esc(detail.executionSessionId || "none")}</span>
+                      </div>
+                      <div class="item-meta small muted"><span>History:</span></div>
+                      <ul class="history-list">${detail.history
                         .map(
                           (h) =>
                             `<li><span class="hist-type">${esc(h.type)}</span><span>${esc(h.message)}</span><span>${esc(formatDate(h.createdAt))}</span></li>`,
@@ -1465,20 +1547,31 @@ function renderProjects() {
                 <div class="item-card">
                   <div class="row spread">
                     <span class="item-title">${esc(t.title)}</span>
-                    <span class="chip ${esc(t.status)}">${esc(t.status)}</span>
+                    <div class="row">
+                      ${t.cancelled ? `<span class="chip FAILED">cancelled</span>` : ""}
+                      <span class="chip ${esc(t.status)}">${esc(t.status)}</span>
+                    </div>
                   </div>
                   ${t.description ? `<div class="item-body">${esc(t.description)}</div>` : ""}
                   <div class="item-meta small muted">
                     <span>Project: ${esc(t.projectName || "none")}</span>
                     <span>Agent: ${esc(t.agentName || "unassigned")}</span>
+                    <span>Parent: ${esc(parent ? parent.title : t.parentTaskId ? t.parentTaskId.slice(0, 8) : "none")}</span>
+                    <span>Children: ${childCount}</span>
                     <span>Updated ${esc(formatDate(t.updatedAt))}</span>
                   </div>
+                  ${t.handoff ? `<div class="item-body">Handoff: ${esc(t.handoff)}</div>` : ""}
+                  ${t.result ? `<div class="item-body"><strong>Result:</strong> ${esc(t.result.slice(0, 1200))}</div>` : ""}
+                  ${t.error ? `<div class="item-meta"><span class="danger-text">Error: ${esc(t.error)}</span></div>` : ""}
                   <div class="item-actions">
                     ${actions}
+                    ${t.status !== "ACTIVE" ? `<button type="button" class="btn sm primary" data-execute-task="${esc(t.id)}">Run tree</button>` : ""}
+                    ${t.executionSessionId ? `<button type="button" class="btn sm" data-open-coding-session="${esc(t.executionSessionId)}">Open session</button>` : ""}
+                    ${t.status !== "COMPLETED" ? `<button type="button" class="btn sm danger" data-cancel-task="${esc(t.id)}">Cancel</button>` : ""}
                     <button type="button" class="btn sm ghost" data-task-history="${esc(t.id)}">${detail ? "Hide history" : "History"}</button>
                     <button type="button" class="btn sm danger" data-delete-task="${esc(t.id)}">Delete</button>
                   </div>
-                  ${history}
+                  ${detailExtra}
                 </div>`;
                 })
                 .join("")
@@ -1488,6 +1581,31 @@ function renderProjects() {
   `;
 
   bindProjectsEvents();
+  scheduleTaskPolling();
+}
+
+function stopTaskPolling() {
+  if (state.taskPollTimer) {
+    window.clearTimeout(state.taskPollTimer);
+    state.taskPollTimer = null;
+  }
+}
+
+function scheduleTaskPolling() {
+  stopTaskPolling();
+  if (state.view !== "projects") return;
+  if (!state.tasks.some((t) => t.status === "ACTIVE")) return;
+  state.taskPollTimer = window.setTimeout(async () => {
+    state.taskPollTimer = null;
+    if (state.view !== "projects") return;
+    try {
+      await loadViewData("projects");
+      if (state.view === "projects") renderProjects();
+    } catch {
+      /* ignore transient polling errors */
+    }
+    scheduleTaskPolling();
+  }, 1500);
 }
 
 function bindProjectsEvents() {
@@ -1558,10 +1676,21 @@ function bindProjectsEvents() {
     const description = document.getElementById("taskDescription").value.trim();
     const projectId = document.getElementById("taskProject").value || null;
     const agentId = document.getElementById("taskAgent").value || null;
+    const workspace = document.getElementById("taskWorkspace").value.trim() || null;
+    const budgetRaw = document.getElementById("taskBudget").value.trim();
+    const contextRaw = document.getElementById("taskContextBudget").value.trim();
     try {
       await api("/api/tasks", {
         method: "POST",
-        body: { title, description, projectId, agentId },
+        body: {
+          title,
+          description,
+          projectId,
+          agentId,
+          workspace,
+          budgetLimitUsd: budgetRaw === "" ? null : Number(budgetRaw),
+          contextBudget: contextRaw === "" ? null : Number(contextRaw),
+        },
       });
       toast("Task created", "ok");
       await reloadCurrentView();
@@ -1570,6 +1699,42 @@ function bindProjectsEvents() {
     }
   });
 
+  const delegateForm = document.getElementById("delegateForm");
+  delegateForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const parentId = document.getElementById("delegateParent").value;
+    if (!parentId) {
+      toast("Choose a parent task first", "error");
+      return;
+    }
+    const budgetRaw = document.getElementById("delegateBudget").value.trim();
+    const contextRaw = document.getElementById("delegateContext").value.trim();
+    const dependsRaw = document.getElementById("delegateDepends").value.trim();
+    try {
+      await api(`/api/tasks/${encodeURIComponent(parentId)}/delegate`, {
+        method: "POST",
+        body: {
+          title: document.getElementById("delegateTitle").value.trim(),
+          description: document.getElementById("delegateDescription").value.trim(),
+          agentId: document.getElementById("delegateAgent").value || null,
+          handoff: document.getElementById("delegateHandoff").value.trim(),
+          budgetLimitUsd: budgetRaw === "" ? null : Number(budgetRaw),
+          contextBudget: contextRaw === "" ? null : Number(contextRaw),
+          dependsOn: dependsRaw === "" ? [] : readTags(dependsRaw),
+        },
+      });
+      toast("Child task delegated", "ok");
+      await reloadCurrentView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+
+  const refreshTasksBtn = document.getElementById("refreshTasksBtn");
+  if (refreshTasksBtn) {
+    refreshTasksBtn.addEventListener("click", () => void reloadCurrentView());
+  }
+
   document.getElementById("taskFilterProject").addEventListener("change", (e) => {
     state.taskFilters.projectId = e.target.value;
     renderProjects();
@@ -1577,6 +1742,47 @@ function bindProjectsEvents() {
   document.getElementById("taskFilterStatus").addEventListener("change", (e) => {
     state.taskFilters.status = e.target.value;
     renderProjects();
+  });
+
+  document.querySelectorAll("[data-execute-task]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-execute-task");
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(id)}/execute`, { method: "POST" });
+        toast(res.message || "Task tree started", "ok");
+        await reloadCurrentView();
+        scheduleTaskPolling();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-cancel-task]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-cancel-task");
+      if (!window.confirm("Cancel this task and all of its child tasks?")) return;
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(id)}/cancel`, {
+          method: "POST",
+          body: { reason: "Cancelled from Mission Control" },
+        });
+        toast(`Cancelled ${res.cancelled} task(s)`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-open-coding-session]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-open-coding-session");
+      state.coding.activeSessionId = id;
+      state.coding.detail = null;
+      state.coding.initialized = true;
+      await navigate("coding");
+    });
   });
 
   document.querySelectorAll("[data-task-status]").forEach((btn) => {
@@ -1636,12 +1842,14 @@ function bindProjectsEvents() {
 
 function renderAgents() {
   const editing = state.editing.agentId ? state.agents.find((a) => a.id === state.editing.agentId) : null;
-  const providerOptions = state.providers
-    .map(
+  const selectedProviderId = editing?.providerId || state.selectedProviderId;
+  const providerOptions = [
+    ...state.providers.map(
       (p) =>
-        `<option value="${esc(p.id)}" ${p.id === (editing?.providerId || state.selectedProviderId) ? "selected" : ""}>${esc(p.label)} (${esc(p.model)})</option>`,
-    )
-    .join("");
+        `<option value="${esc(p.id)}" ${p.id === selectedProviderId ? "selected" : ""}>${esc(p.label)} (${esc(p.model)})</option>`,
+    ),
+    `<option value="opencode" ${selectedProviderId === "opencode" ? "selected" : ""}>OpenCode runtime model (use model override for OpenCode model id)</option>`,
+  ].join("");
   const roleOptions = AGENT_ROLES.map(
     (r) => `<option value="${r}" ${r === editing?.role ? "selected" : ""}>${r[0].toUpperCase() + r.slice(1)}</option>`,
   ).join("");
@@ -1652,6 +1860,23 @@ function renderAgents() {
         `<option value="${esc(m.id)}" ${m.id === editing?.modelRegistryId ? "selected" : ""}>${esc(m.label)} (${esc(m.providerId)}/${esc(m.modelId)})${m.enabled ? "" : " (disabled)"}</option>`,
     ),
   ].join("");
+  const runtimeOptions = [
+    `<option value="">Default (runtime-opencode)</option>`,
+    ...(state.runtimes || []).map(
+      (r) =>
+        `<option value="${esc(r.id)}" ${r.id === editing?.runtimeId ? "selected" : ""}>${esc(r.name)} (${esc(r.kind)})</option>`,
+    ),
+  ].join("");
+  const verificationOptions = [
+    `<option value="">None</option>`,
+    ...((state.registry?.verificationPolicies) || []).map(
+      (v) =>
+        `<option value="${esc(v.id)}" ${v.id === editing?.verificationPolicyId ? "selected" : ""}>${esc(v.name)}</option>`,
+    ),
+  ].join("");
+  const toolPermissionsText = Object.entries(editing?.toolPermissions || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
 
   viewRoot.innerHTML = `
     <div class="notice section">
@@ -1671,7 +1896,15 @@ function renderAgents() {
             <select id="agentRole">${roleOptions}</select>
           </div>
           <div class="field">
-            <label for="agentProvider">Model provider (fallback)</label>
+            <label for="agentPurpose">Purpose</label>
+            <input id="agentPurpose" type="text" maxlength="2000" value="${esc(editing?.purpose || "")}" placeholder="Short purpose of this agent" />
+          </div>
+          <div class="field">
+            <label for="agentRuntime">Execution runtime</label>
+            <select id="agentRuntime">${runtimeOptions}</select>
+          </div>
+          <div class="field">
+            <label for="agentProvider">Model provider / OpenCode provider</label>
             <select id="agentProvider">${providerOptions}</select>
           </div>
           <div class="field">
@@ -1679,8 +1912,32 @@ function renderAgents() {
             <select id="agentRegistryModel">${registryModelOptions}</select>
           </div>
           <div class="field">
-            <label for="agentModel">Model override (optional)</label>
-            <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="Leave empty to use provider default" />
+            <label for="agentModel">Model / OpenCode model id override</label>
+            <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="e.g. deepseek-v4.1-flash-free or leave empty" />
+          </div>
+          <div class="field">
+            <label for="agentMemoryAccess">Memory access</label>
+            <select id="agentMemoryAccess">
+              <option value="none" ${editing?.memoryAccess === "none" ? "selected" : ""}>None</option>
+              <option value="project" ${(!editing || editing.memoryAccess === "project") ? "selected" : ""}>Project-scoped (global + project only)</option>
+              <option value="all" ${editing?.memoryAccess === "all" ? "selected" : ""}>All allowed local memory (includes private)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="agentContextBudget">Context budget (tokens, optional)</label>
+            <input id="agentContextBudget" type="number" min="100" step="1" value="${editing?.contextBudget === null || editing?.contextBudget === undefined ? "" : esc(editing.contextBudget)}" placeholder="default 4000" />
+          </div>
+          <div class="field">
+            <label for="agentSpendingLimit">Spending limit USD (optional)</label>
+            <input id="agentSpendingLimit" type="number" min="0" step="0.0001" value="${editing?.spendingLimitUsd === null || editing?.spendingLimitUsd === undefined ? "" : esc(editing.spendingLimitUsd)}" placeholder="inherits global / task limit" />
+          </div>
+          <div class="field">
+            <label for="agentMaxConcurrency">Max concurrency</label>
+            <input id="agentMaxConcurrency" type="number" min="1" max="8" step="1" value="${esc(editing?.maxConcurrency ?? 1)}" />
+          </div>
+          <div class="field">
+            <label for="agentVerificationPolicy">Verification policy</label>
+            <select id="agentVerificationPolicy">${verificationOptions}</select>
           </div>
         </div>
         <div class="field" style="margin-top: 0.65rem">
@@ -1688,7 +1945,19 @@ function renderAgents() {
           <textarea id="agentDescription" rows="2" maxlength="2000" placeholder="What does this agent do?">${esc(editing?.description || "")}</textarea>
         </div>
         <div class="field" style="margin-top: 0.65rem">
-          <label for="agentPermissions">Permissions (comma separated)</label>
+          <label for="agentInstructions">Instructions</label>
+          <textarea id="agentInstructions" rows="2" maxlength="10000" placeholder="Standing instructions for this agent">${esc(editing?.instructions || "")}</textarea>
+        </div>
+        <div class="field" style="margin-top: 0.65rem">
+          <label for="agentToolPermissions">Tool permissions (comma separated name=allow|ask|deny; can only narrow global policy)</label>
+          <input id="agentToolPermissions" type="text" maxlength="1000" value="${esc(toolPermissionsText)}" placeholder="e.g. edit=ask, shell=ask, edit=deny" />
+        </div>
+        <div class="field" style="margin-top: 0.65rem">
+          <label for="agentProjectIds">Allowed project ids (comma separated; empty = any project)</label>
+          <input id="agentProjectIds" type="text" maxlength="1000" value="${esc((editing?.projectIds || []).join(", "))}" placeholder="Optional project ids" />
+        </div>
+        <div class="field" style="margin-top: 0.65rem">
+          <label for="agentPermissions">Permission labels (comma separated)</label>
           <input id="agentPermissions" type="text" maxlength="800" value="${esc((editing?.permissions || []).join(", "))}" placeholder="e.g. read, plan" />
         </div>
         <div class="form-actions">
@@ -1712,14 +1981,24 @@ function renderAgents() {
             </div>
             <div class="item-body">${esc(a.description || "No description")}</div>
             <dl class="kv">
+              <dt>Purpose</dt><dd>${esc(a.purpose || "—")}</dd>
+              <dt>Runtime</dt><dd>${a.runtime ? `${esc(a.runtime.name)} (${esc(a.runtime.kind)})` : "runtime-opencode (default)"}</dd>
               <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
               <dt>Model</dt><dd>${esc(a.effectiveModel || "provider default")} ${a.registryModel ? `(registry: ${esc(a.registryModel.label)})` : a.model ? "(override)" : "(provider default)"}</dd>
-              <dt>Permissions</dt><dd>${
+              <dt>Memory</dt><dd>${esc(a.memoryAccess || "project")}${(a.projectIds || []).length > 0 ? ` · projects: ${esc(a.projectIds.join(", "))}` : " · any project"}</dd>
+              <dt>Budgets</dt><dd>context: ${a.contextBudget === null || a.contextBudget === undefined ? "default 4000" : esc(a.contextBudget)} · spend: ${a.spendingLimitUsd === null || a.spendingLimitUsd === undefined ? "inherit" : "$" + esc(a.spendingLimitUsd)} · concurrency: ${esc(a.maxConcurrency ?? 1)}</dd>
+              <dt>Tool permissions</dt><dd>${
+                Object.keys(a.toolPermissions || {}).length > 0
+                  ? Object.entries(a.toolPermissions).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join(" ")
+                  : `<span class="muted">inherit global</span>`
+              }</dd>
+              <dt>Verification</dt><dd>${esc(a.verificationPolicyId || "none")}</dd>
+              <dt>Permission labels</dt><dd>${
                 a.permissions && a.permissions.length > 0
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
                   : `<span class="muted">none</span>`
               }</dd>
-              <dt>Execution</dt><dd class="muted">Not implemented yet</dd>
+              <dt>Execution</dt><dd class="muted">Controlled task orchestration can run this agent via OpenCode when its runtime is enabled</dd>
             </dl>
             <div class="item-actions">
               <button type="button" class="btn sm" data-edit-agent="${esc(a.id)}">Edit</button>
@@ -1739,13 +2018,34 @@ function bindAgentsEvents() {
   const form = document.getElementById("agentForm");
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const toolPermissions = {};
+    for (const part of readTags(document.getElementById("agentToolPermissions").value)) {
+      const [name, effect] = part.split("=").map((x) => x.trim());
+      if (!name || !["allow", "ask", "deny"].includes(effect)) {
+        toast(`Invalid tool permission "${part}" (use name=allow|ask|deny)`, "error");
+        return;
+      }
+      toolPermissions[name] = effect;
+    }
+    const contextBudgetRaw = document.getElementById("agentContextBudget").value.trim();
+    const spendingRaw = document.getElementById("agentSpendingLimit").value.trim();
     const payload = {
       name: document.getElementById("agentName").value.trim(),
       role: document.getElementById("agentRole").value,
+      purpose: document.getElementById("agentPurpose").value.trim(),
+      runtimeId: document.getElementById("agentRuntime").value || null,
       providerId: document.getElementById("agentProvider").value,
       modelRegistryId: document.getElementById("agentRegistryModel").value || null,
       model: document.getElementById("agentModel").value.trim(),
       description: document.getElementById("agentDescription").value.trim(),
+      instructions: document.getElementById("agentInstructions").value.trim(),
+      toolPermissions,
+      projectIds: readTags(document.getElementById("agentProjectIds").value),
+      memoryAccess: document.getElementById("agentMemoryAccess").value,
+      contextBudget: contextBudgetRaw === "" ? null : Number(contextBudgetRaw),
+      spendingLimitUsd: spendingRaw === "" ? null : Number(spendingRaw),
+      maxConcurrency: Number(document.getElementById("agentMaxConcurrency").value || 1),
+      verificationPolicyId: document.getElementById("agentVerificationPolicy").value || null,
       permissions: readTags(document.getElementById("agentPermissions").value),
     };
     try {
@@ -2279,6 +2579,7 @@ function registrySectionHtml(registry) {
   const tools = registry.tools || [];
   const policies = registry.verificationPolicies || [];
   const routes = registry.routingRules || [];
+  const integrations = registry.integrations || [];
   const agents = state.agents || [];
   const providerOptions =
     providers.length === 0
@@ -2313,10 +2614,10 @@ function registrySectionHtml(registry) {
     <div class="card section">
       <h3 class="card-title">Universal orchestration foundation</h3>
       <p class="hint">
-        Separate registries hold providers/endpoints, models, runtimes, agents, tools/plugins/MCP and verification policies.
-        Automatic multi-agent orchestration and automatic verification are <strong>not implemented yet</strong>.
-        Enforced today: provider/model enable switches, concurrency limit, per-session timeout, aggregate and per-task spending limits,
-        built-in tool policy overlay, per-agent model assignment and privacy-scoped memory context.
+        Separate registries hold providers/endpoints, models, runtimes, agents, tools/plugins/MCP, integrations and verification policies.
+        Controlled parent-child task orchestration through OpenCode is implemented; automatic verification execution is <strong>not implemented yet</strong>.
+        Enforced today: provider/model/integration enable switches, concurrency limit, per-session timeout, aggregate and per-task spending limits,
+        tool/agent permission intersection, per-agent model assignment and privacy-scoped memory context.
       </p>
 
       <div class="grid two-col" style="margin-top: 0.75rem">
@@ -2340,6 +2641,10 @@ function registrySectionHtml(registry) {
                 <label for="orchPerTaskLimit">Per-task spending limit USD (blank = none)</label>
                 <input id="orchPerTaskLimit" type="number" min="0" step="0.0001" value="${orch.perTaskSpendingLimitUsd === null || orch.perTaskSpendingLimitUsd === undefined ? "" : esc(orch.perTaskSpendingLimitUsd)}" />
               </div>
+              <div class="field">
+                <label for="orchMaxDelegationDepth">Max delegation depth (0–10)</label>
+                <input id="orchMaxDelegationDepth" type="number" min="0" max="10" step="1" value="${esc(orch.maxDelegationDepth ?? 2)}" />
+              </div>
             </div>
             <div class="form-actions">
               <button type="submit" class="btn sm primary">Save limits</button>
@@ -2355,6 +2660,7 @@ function registrySectionHtml(registry) {
             <dt>Tools / plugins / MCP</dt><dd>${tools.length} total · ${tools.filter((t) => t.enabled).length} enabled</dd>
             <dt>Verification policies</dt><dd>${policies.length} total · ${policies.filter((p) => p.enabled).length} enabled</dd>
             <dt>Routing rules</dt><dd>${routes.length} total · ${routes.filter((r) => r.enabled).length} enabled</dd>
+            <dt>Integrations</dt><dd>${(registry.integrations || []).length} total · ${(registry.integrations || []).filter((i) => i.enabled).length} enabled</dd>
             <dt>Agents</dt><dd>${agents.length}</dd>
           </dl>
         </div>
@@ -2575,6 +2881,60 @@ function registrySectionHtml(registry) {
         </div>
 
         <div class="item-card">
+          <strong class="item-title">Unified integration registry</strong>
+          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored.</p>
+          <div class="stack">
+            ${
+              integrations.length === 0
+                ? `<div class="empty-state">No integrations registered.</div>`
+                : integrations
+                    .map(
+                      (i) => `
+              <div class="list-item">
+                <div class="row spread">
+                  <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
+                  <div class="row">
+                    <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
+                    <button type="button" class="btn sm ${i.enabled ? "" : "ghost"}" data-toggle-integration="${esc(i.id)}" data-enabled="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
+                    <button type="button" class="btn sm" data-test-integration="${esc(i.id)}">Test</button>
+                    ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
+                  </div>
+                </div>
+                <span class="item-meta">
+                  <span class="mono">${esc(i.id)}</span>
+                  <span>transport: ${esc(i.transport)}</span>
+                  <span>endpoint: ${esc(i.endpoint || "—")}</span>
+                  <span>command: ${esc(i.command || "—")}</span>
+                  <span>auth: ${esc(i.authType)}${i.authEnv ? ` (${esc(i.authEnv)})` : ""}</span>
+                  <span>capabilities: ${esc((i.capabilities || []).join(", ") || "none")}</span>
+                  <span>installed: ${i.installed ? "yes" : "no"}</span>
+                  <span>configured: ${i.configured ? "yes" : "no"}</span>
+                  <span>last state: ${esc(i.lastState || "unchecked")}</span>
+                </span>
+                ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
+              </div>`,
+                    )
+                    .join("")
+            }
+          </div>
+          <form id="integrationForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="integrationName">Name</label><input id="integrationName" type="text" placeholder="e.g. My MCP server" /></div>
+              <div class="field"><label for="integrationId">Id (optional)</label><input id="integrationId" type="text" placeholder="auto from name" /></div>
+              <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
+              <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
+              <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
+              <div class="field"><label for="integrationCommand">Command (optional; never executed by test)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
+              <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
+              <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
+              <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
+              <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add integration</button></div>
+          </form>
+        </div>
+
+        <div class="item-card">
           <strong class="item-title">Task routing rules</strong>
           <p class="hint">Deterministic routing: gates (permissions, privacy, declared capabilities, availability, budget) run before cost/latency optimisation. No extra AI call is used.</p>
           <div class="stack">
@@ -2636,6 +2996,46 @@ function registrySectionHtml(registry) {
           ${routingPreviewHtml(state.routingPreview)}
         </div>
       </div>
+
+      <div class="item-card" style="margin-top: 0.75rem">
+        <strong class="item-title">Relationship view (real stored configuration)</strong>
+        <p class="hint">Connections are computed from stored registries and execution records only — no decorative or simulated links.</p>
+        ${
+          state.relationships
+            ? `<div class="item-meta">
+                <span>providers: ${state.relationships.nodes?.providers?.length || 0}</span>
+                <span>models: ${state.relationships.nodes?.models?.length || 0}</span>
+                <span>runtimes: ${state.relationships.nodes?.runtimes?.length || 0}</span>
+                <span>agents: ${state.relationships.nodes?.agents?.length || 0}</span>
+                <span>tools: ${state.relationships.nodes?.tools?.length || 0}</span>
+                <span>projects: ${state.relationships.nodes?.projects?.length || 0}</span>
+                <span>memories: ${state.relationships.nodes?.memories?.length || 0}</span>
+                <span>tasks: ${state.relationships.nodes?.tasks?.length || 0}</span>
+                <span>integrations: ${state.relationships.nodes?.integrations?.length || 0}</span>
+              </div>
+              <div class="stack" style="margin-top: 0.4rem">
+                ${
+                  (state.relationships.links || []).length === 0
+                    ? `<div class="empty-state">No stored relationships yet.</div>`
+                    : (state.relationships.links || [])
+                        .slice(0, 120)
+                        .map(
+                          (l) => `
+                        <div class="list-item">
+                          <span class="mono small">${esc(l.type)}: ${esc(String(l.from).slice(0, 90))} → ${esc(String(l.to).slice(0, 90))}${l.effect ? ` [${esc(l.effect)}]` : ""}${l.visibility ? ` [${esc(l.visibility)}]` : ""}${l.status ? ` [${esc(l.status)}]` : ""}</span>
+                        </div>`,
+                        )
+                        .join("")
+                }
+              </div>
+              ${
+                (state.relationships.links || []).length > 120
+                  ? `<p class="hint">Showing first 120 of ${state.relationships.links.length} links.</p>`
+                  : ""
+              }`
+            : `<div class="empty-state">Relationship data unavailable.</div>`
+        }
+      </div>
     </div>`;
 }
 
@@ -2694,9 +3094,92 @@ function bindRegistryEvents() {
             defaultTimeoutMs: Number(document.getElementById("orchTimeoutMs").value),
             spendingLimitUsd: limitRaw === "" ? null : Number(limitRaw),
             perTaskSpendingLimitUsd: perTaskRaw === "" ? null : Number(perTaskRaw),
+            maxDelegationDepth: Number(document.getElementById("orchMaxDelegationDepth").value),
           },
         });
         toast("Execution and budget limits saved", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-toggle-integration]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-integration");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/integrations/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { enabled },
+        });
+        toast(`Integration ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-test-integration]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-test-integration");
+      try {
+        const res = await api(`/api/integrations/${encodeURIComponent(id)}/test`, {
+          method: "POST",
+        });
+        const st = res.status;
+        toast(
+          `${id}: ${st.state}${st.message ? ` — ${st.message}` : ""}`,
+          st.available ? "ok" : "error",
+        );
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-delete-integration]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-integration");
+      if (!window.confirm(`Delete integration "${id}"?`)) return;
+      try {
+        await api(`/api/integrations/${encodeURIComponent(id)}`, { method: "DELETE" });
+        toast("Integration deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  const integrationForm = document.getElementById("integrationForm");
+  if (integrationForm) {
+    integrationForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("integrationName").value.trim();
+      if (!name) {
+        toast("Enter an integration name", "error");
+        return;
+      }
+      const providerId = document.getElementById("integrationProviderId").value.trim();
+      try {
+        await api("/api/integrations", {
+          method: "POST",
+          body: {
+            name,
+            id: document.getElementById("integrationId").value.trim() || undefined,
+            kind: document.getElementById("integrationKind").value,
+            transport: document.getElementById("integrationTransport").value.trim() || "none",
+            endpoint: document.getElementById("integrationEndpoint").value.trim(),
+            command: document.getElementById("integrationCommand").value.trim(),
+            authType: document.getElementById("integrationAuthType").value.trim() || "none",
+            authEnv: document.getElementById("integrationAuthEnv").value.trim() || null,
+            capabilities: readTags(document.getElementById("integrationCapabilities").value),
+            config: providerId ? { providerId } : {},
+            enabled: true,
+          },
+        });
+        toast("Integration added", "ok");
         await reloadCurrentView();
       } catch (err) {
         toast(err.message, "error");
