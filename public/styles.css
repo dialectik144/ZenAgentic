@@ -689,6 +689,11 @@ textarea {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+input[type="checkbox"] {
+  width: auto;
+  accent-color: var(--accent);
+}
+
 input::placeholder,
 textarea::placeholder {
   color: rgba(154, 164, 189, 0.6);

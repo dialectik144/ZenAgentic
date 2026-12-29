@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { PricingTable } from "./pricing.js";
 import type { ProviderConfig, ProviderKind, Role } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -118,6 +119,13 @@ export interface Agent {
   updatedAt: string;
 }
 
+export const MEMORY_VISIBILITIES = ["private", "project", "global"] as const;
+export type MemoryVisibility = (typeof MEMORY_VISIBILITIES)[number];
+
+export function isMemoryVisibility(value: unknown): value is MemoryVisibility {
+  return typeof value === "string" && (MEMORY_VISIBILITIES as readonly string[]).includes(value);
+}
+
 export interface Memory {
   id: string;
   title: string;
@@ -126,6 +134,7 @@ export interface Memory {
   source: string;
   projectId: string | null;
   projectName: string | null;
+  visibility: MemoryVisibility;
   createdAt: string;
   updatedAt: string;
 }
@@ -180,6 +189,10 @@ export interface ProviderConfigRecord {
   model: string;
   requiresApiKey: boolean;
   enabled: boolean;
+  category: "local" | "cloud";
+  description: string;
+  apiKeyEnv: string | null;
+  runtimeId: string | null;
   updatedAt: string;
 }
 
@@ -216,6 +229,96 @@ export interface CodingSessionRecord {
   recordedInputTokens: number;
   recordedOutputTokens: number;
   recordedCostUsd: number;
+  timeoutMs: number;
+  runStartedAt: string | null;
+}
+
+export const RUNTIME_KINDS = [
+  "local",
+  "lan",
+  "cloud-api",
+  "self-hosted-gpu",
+  "opencode",
+] as const;
+export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
+
+export interface RuntimeRecord {
+  id: string;
+  name: string;
+  kind: RuntimeKind;
+  address: string;
+  enabled: boolean;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ModelRecord {
+  id: string;
+  providerId: string;
+  modelId: string;
+  label: string;
+  enabled: boolean;
+  capabilities: Record<string, unknown>;
+  settings: Record<string, unknown>;
+  tags: string[];
+  inputPricePer1M: number | null;
+  outputPricePer1M: number | null;
+  runtimeId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const TOOL_KINDS = ["builtin", "plugin", "mcp"] as const;
+export type ToolKind = (typeof TOOL_KINDS)[number];
+
+export interface ToolRecord {
+  id: string;
+  name: string;
+  kind: ToolKind;
+  enabled: boolean;
+  permissions: Record<string, unknown>;
+  config: Record<string, unknown>;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const VERIFICATION_TRIGGERS = ["on_request", "on_code_change", "always"] as const;
+export type VerificationTrigger = (typeof VERIFICATION_TRIGGERS)[number];
+
+export interface VerificationPolicy {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger: VerificationTrigger;
+  modelRegistryId: string | null;
+  reviewerAgentId: string | null;
+  evidenceRequired: boolean;
+  allowRemoteReview: boolean;
+  timeoutMs: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutingRule {
+  id: string;
+  taskType: string;
+  agentId: string | null;
+  modelRegistryId: string | null;
+  enabled: boolean;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrchestrationSettings {
+  id: string;
+  maxParallelSessions: number;
+  defaultTimeoutMs: number;
+  spendingLimitUsd: number | null;
+  updatedAt: string;
 }
 
 const DEFAULT_TITLE = "New conversation";
@@ -239,6 +342,19 @@ function parseStringArray(raw: string | null | undefined): string[] {
 
 function emptyTaskCounts(): Record<TaskStatus, number> {
   return { PENDING: 0, ACTIVE: 0, REVIEW: 0, COMPLETED: 0, FAILED: 0 };
+}
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* ignore malformed JSON */
+  }
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +454,7 @@ export class ConversationStore {
         tags TEXT NOT NULL DEFAULT '[]',
         source TEXT NOT NULL DEFAULT '',
         project_id TEXT,
+        visibility TEXT NOT NULL DEFAULT 'private',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
@@ -362,6 +479,84 @@ export class ConversationStore {
         model TEXT NOT NULL,
         requires_api_key INTEGER NOT NULL DEFAULT 0,
         enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'cloud',
+        description TEXT NOT NULL DEFAULT '',
+        api_key_env TEXT,
+        runtime_id TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS runtimes (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('local', 'lan', 'cloud-api', 'self-hosted-gpu', 'opencode')),
+        address TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS models (
+        id TEXT PRIMARY KEY,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        capabilities TEXT NOT NULL DEFAULT '{}',
+        settings TEXT NOT NULL DEFAULT '{}',
+        tags TEXT NOT NULL DEFAULT '[]',
+        input_price_per_1m REAL,
+        output_price_per_1m REAL,
+        runtime_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_models_provider ON models (provider_id);
+
+      CREATE TABLE IF NOT EXISTS tools (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('builtin', 'plugin', 'mcp')),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        permissions TEXT NOT NULL DEFAULT '{}',
+        config TEXT NOT NULL DEFAULT '{}',
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS verification_policies (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        trigger TEXT NOT NULL DEFAULT 'on_request' CHECK (trigger IN ('on_request', 'on_code_change', 'always')),
+        model_registry_id TEXT,
+        reviewer_agent_id TEXT,
+        evidence_required INTEGER NOT NULL DEFAULT 1,
+        allow_remote_review INTEGER NOT NULL DEFAULT 0,
+        timeout_ms INTEGER NOT NULL DEFAULT 120000,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS routing_rules (
+        id TEXT PRIMARY KEY,
+        task_type TEXT NOT NULL,
+        agent_id TEXT,
+        model_registry_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS orchestration_settings (
+        id TEXT PRIMARY KEY,
+        max_parallel_sessions INTEGER NOT NULL DEFAULT 1,
+        default_timeout_ms INTEGER NOT NULL DEFAULT 120000,
+        spending_limit_usd REAL,
         updated_at TEXT NOT NULL
       );
 
@@ -400,7 +595,9 @@ export class ConversationStore {
         updated_at TEXT NOT NULL,
         recorded_input_tokens INTEGER NOT NULL DEFAULT 0,
         recorded_output_tokens INTEGER NOT NULL DEFAULT 0,
-        recorded_cost_usd REAL NOT NULL DEFAULT 0
+        recorded_cost_usd REAL NOT NULL DEFAULT 0,
+        timeout_ms INTEGER NOT NULL DEFAULT 120000,
+        run_started_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_coding_sessions_updated ON coding_sessions (updated_at DESC);
 
@@ -416,7 +613,35 @@ export class ConversationStore {
       );
     `);
 
+    // Lightweight migrations for databases created by earlier versions.
+    this.ensureColumn("provider_configs", "category", "TEXT NOT NULL DEFAULT 'cloud'");
+    this.ensureColumn("provider_configs", "description", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("provider_configs", "api_key_env", "TEXT");
+    this.ensureColumn("provider_configs", "runtime_id", "TEXT");
+    this.ensureColumn("memories", "visibility", "TEXT NOT NULL DEFAULT 'private'");
+    this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
+    this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
+    const migrated = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'memory_visibility_migrated'")
+      .get();
+    if (!migrated) {
+      this.db.exec(
+        "UPDATE memories SET visibility = 'project' WHERE project_id IS NOT NULL AND visibility = 'private';",
+      );
+      this.db
+        .prepare("INSERT INTO meta (key, value) VALUES ('memory_visibility_migrated', '1')")
+        .run();
+    }
+    this.seedRegistries();
     this.seedDefaultAgents();
+    this.seedRoutingRules();
+  }
+
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    }
   }
 
   close(): void {
@@ -848,6 +1073,92 @@ export class ConversationStore {
   // Agents
   // -------------------------------------------------------------------------
 
+  private seedRegistries(): void {
+    const now = new Date().toISOString();
+    const runtimeStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO runtimes (id, name, kind, address, enabled, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+    );
+    const defaultRuntimes: Array<[string, string, RuntimeKind, string, string]> = [
+      [
+        "runtime-local",
+        "Local model server",
+        "local",
+        "http://127.0.0.1:8080/v1",
+        "OpenAI-compatible server on this device (llama.cpp, Ollama, LM Studio, vLLM).",
+      ],
+      [
+        "runtime-opencode",
+        "OpenCode engine",
+        "opencode",
+        "",
+        "Discovered at runtime from the OpenCode service registration (loopback only).",
+      ],
+      [
+        "runtime-cloud",
+        "Cloud inference APIs",
+        "cloud-api",
+        "",
+        "Hosted provider APIs (DeepSeek, OpenAI, Anthropic Claude) configured in .env.",
+      ],
+    ];
+    for (const [id, name, kind, address, notes] of defaultRuntimes) {
+      runtimeStmt.run(id, name, kind, address, notes, now, now);
+    }
+
+    const toolStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO tools (id, name, kind, enabled, permissions, config, description, created_at, updated_at)
+       VALUES (?, ?, 'builtin', ?, ?, '{}', ?, ?, ?)`,
+    );
+    const defaultTools: Array<[string, boolean, "allow" | "ask" | "deny", string]> = [
+      ["read", true, "allow", "Read project files inside the selected workspace."],
+      ["glob", true, "allow", "Find files by glob pattern."],
+      ["grep", true, "allow", "Search text in project files."],
+      ["edit", true, "ask", "Edit or write files in the selected workspace (approval required)."],
+      ["shell", true, "ask", "Run shell commands and tests (approval required)."],
+      ["webfetch", true, "ask", "Fetch a URL (approval required)."],
+      ["websearch", true, "ask", "Search the web (approval required)."],
+      ["subagent", false, "deny", "Delegate to a subagent (disabled by default)."],
+      ["browser", false, "deny", "Browser automation (disabled by default)."],
+      ["skill", false, "deny", "Load a skill (disabled by default)."],
+      ["question", false, "deny", "Ask the user a blocking question (disabled by default)."],
+      ["execute", false, "deny", "Code Mode execution (disabled by default)."],
+      [
+        "generate_image",
+        false,
+        "deny",
+        "Image generation through a provider (disabled by default; may cost money).",
+      ],
+    ];
+    for (const [name, enabled, effect, description] of defaultTools) {
+      const permissions = JSON.stringify({
+        effect,
+        approval: effect === "allow" ? "never" : effect === "ask" ? "required" : "blocked",
+      });
+      toolStmt.run(name, name, enabled ? 1 : 0, permissions, description, now, now);
+    }
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO orchestration_settings
+           (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at)
+         VALUES ('default', 1, 120000, NULL, ?)`,
+      )
+      .run(now);
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO verification_policies
+           (id, name, enabled, trigger, model_registry_id, reviewer_agent_id, evidence_required, allow_remote_review, timeout_ms, notes, created_at, updated_at)
+         VALUES ('verify-default', 'Independent verification (optional)', 0, 'on_request', NULL, NULL, 1, 0, 120000, ?, ?, ?)`,
+      )
+      .run(
+        "When enabled, a separate model can check factual, logical or coding errors using evidence and test results. Off by default and does not require a frontier model.",
+        now,
+        now,
+      );
+  }
+
   private seedDefaultAgents(): void {
     const seeded = this.db.prepare("SELECT value FROM meta WHERE key = 'agents_seeded'").get();
     if (seeded) return;
@@ -894,6 +1205,36 @@ export class ConversationStore {
       }
     }
     this.db.prepare("INSERT INTO meta (key, value) VALUES ('agents_seeded', '1')").run();
+  }
+
+  private seedRoutingRules(): void {
+    const routingCount = this.db.prepare("SELECT COUNT(*) AS n FROM routing_rules").get() as {
+      n: number;
+    };
+    if (Number(routingCount.n) > 0) return;
+    const roleToTask: Array<[AgentRole, string]> = [
+      ["planner", "planning"],
+      ["builder", "coding"],
+      ["researcher", "research"],
+      ["reviewer", "review"],
+    ];
+    const now = new Date().toISOString();
+    for (const [role, taskType] of roleToTask) {
+      const agent = this.listAgents().find((a) => a.role === role);
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO routing_rules (id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at)
+           VALUES (?, ?, ?, NULL, 1, ?, ?, ?)`,
+        )
+        .run(
+          `route-${taskType}`,
+          taskType,
+          agent?.id ?? null,
+          `Default ${taskType} route (uses the agent's configured provider and model).`,
+          now,
+          now,
+        );
+    }
   }
 
   private mapAgent(row: {
@@ -1016,6 +1357,7 @@ export class ConversationStore {
     source: string;
     project_id: string | null;
     project_name: string | null;
+    visibility: MemoryVisibility;
     created_at: string;
     updated_at: string;
   }): Memory {
@@ -1027,6 +1369,7 @@ export class ConversationStore {
       source: row.source,
       projectId: row.project_id,
       projectName: row.project_name,
+      visibility: row.visibility,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1034,7 +1377,7 @@ export class ConversationStore {
 
   private static MEMORY_SELECT = `
     SELECT m.id, m.title, m.content, m.tags, m.source, m.project_id, p.name AS project_name,
-           m.created_at, m.updated_at
+           m.visibility, m.created_at, m.updated_at
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
   `;
@@ -1076,6 +1419,7 @@ export class ConversationStore {
     tags?: string[];
     source?: string;
     projectId?: string | null;
+    visibility?: MemoryVisibility;
   }): Memory {
     if (input.projectId) {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(input.projectId)) {
@@ -1084,10 +1428,12 @@ export class ConversationStore {
     }
     const id = randomUUID();
     const now = new Date().toISOString();
+    const visibility: MemoryVisibility =
+      input.visibility ?? (input.projectId ? "project" : "private");
     this.db
       .prepare(
-        `INSERT INTO memories (id, title, content, tags, source, project_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO memories (id, title, content, tags, source, project_id, visibility, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1096,6 +1442,7 @@ export class ConversationStore {
         JSON.stringify(input.tags ?? []),
         input.source ?? "",
         input.projectId ?? null,
+        visibility,
         now,
         now,
       );
@@ -1110,6 +1457,7 @@ export class ConversationStore {
       tags?: string[];
       source?: string;
       projectId?: string | null;
+      visibility?: MemoryVisibility;
     },
   ): Memory | null {
     const existing = this.getMemory(id);
@@ -1122,7 +1470,7 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, updated_at = ?
+        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, visibility = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -1131,6 +1479,7 @@ export class ConversationStore {
         JSON.stringify(changes.tags ?? existing.tags),
         changes.source ?? existing.source,
         changes.projectId !== undefined ? changes.projectId : existing.projectId,
+        changes.visibility ?? existing.visibility,
         now,
         id,
       );
@@ -1140,6 +1489,29 @@ export class ConversationStore {
   deleteMemory(id: string): boolean {
     const result = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
     return Number(result.changes) > 0;
+  }
+
+  /**
+   * Select memories that may be shared with a model for a task.
+   * - global: always included
+   * - project: only when the memory belongs to the requested project
+   * - private: only for local targets, and only when it matches the project (or has none)
+   * Remote providers/reviewers never receive private memories.
+   */
+  selectMemoryContext(input: {
+    projectId?: string | null;
+    target: "local" | "remote";
+  }): Memory[] {
+    const projectId = input.projectId ?? null;
+    return this.listMemories().filter((m) => {
+      if (m.visibility === "global") return true;
+      if (m.visibility === "project") {
+        return projectId !== null && m.projectId === projectId;
+      }
+      // private
+      if (input.target === "remote") return false;
+      return m.projectId === null || m.projectId === projectId;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1208,24 +1580,42 @@ export class ConversationStore {
   syncProviderConfigs(providers: ProviderConfig[]): void {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
-      `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      `INSERT INTO provider_configs (id, label, kind, base_url, model, requires_api_key, enabled, updated_at, category, description, api_key_env, runtime_id)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          label = excluded.label,
          kind = excluded.kind,
          base_url = excluded.base_url,
          model = excluded.model,
          requires_api_key = excluded.requires_api_key,
+         category = excluded.category,
+         description = excluded.description,
+         api_key_env = excluded.api_key_env,
          updated_at = excluded.updated_at`,
     );
     for (const p of providers) {
-      stmt.run(p.id, p.label, p.kind, p.baseUrl, p.model, p.requiresApiKey ? 1 : 0, now);
+      stmt.run(
+        p.id,
+        p.label,
+        p.kind,
+        p.baseUrl,
+        p.model,
+        p.requiresApiKey ? 1 : 0,
+        now,
+        p.category,
+        p.description,
+        p.apiKeyEnv ?? null,
+        p.category === "local" ? "runtime-local" : "runtime-cloud",
+      );
     }
   }
 
   listProviderConfigs(): ProviderConfigRecord[] {
     const rows = this.db
-      .prepare("SELECT id, label, kind, base_url, model, requires_api_key, enabled, updated_at FROM provider_configs ORDER BY id")
+      .prepare(
+        `SELECT id, label, kind, base_url, model, requires_api_key, enabled, category, description, api_key_env, runtime_id, updated_at
+         FROM provider_configs ORDER BY id`,
+      )
       .all() as Array<{
       id: string;
       label: string;
@@ -1234,6 +1624,10 @@ export class ConversationStore {
       model: string;
       requires_api_key: number;
       enabled: number;
+      category: "local" | "cloud";
+      description: string;
+      api_key_env: string | null;
+      runtime_id: string | null;
       updated_at: string;
     }>;
     return rows.map((r) => ({
@@ -1244,8 +1638,27 @@ export class ConversationStore {
       model: r.model,
       requiresApiKey: Number(r.requires_api_key) === 1,
       enabled: Number(r.enabled) === 1,
+      category: r.category,
+      description: r.description,
+      apiKeyEnv: r.api_key_env,
+      runtimeId: r.runtime_id,
       updatedAt: r.updated_at,
     }));
+  }
+
+  getProviderConfig(id: string): ProviderConfigRecord | null {
+    return this.listProviderConfigs().find((p) => p.id === id) ?? null;
+  }
+
+  updateProviderConfig(id: string, changes: { enabled?: boolean }): ProviderConfigRecord | null {
+    const existing = this.getProviderConfig(id);
+    if (!existing) return null;
+    if (changes.enabled !== undefined) {
+      this.db
+        .prepare("UPDATE provider_configs SET enabled = ?, updated_at = ? WHERE id = ?")
+        .run(changes.enabled ? 1 : 0, new Date().toISOString(), id);
+    }
+    return this.getProviderConfig(id);
   }
 
   // -------------------------------------------------------------------------
@@ -1450,6 +1863,8 @@ export class ConversationStore {
     recorded_input_tokens: number;
     recorded_output_tokens: number;
     recorded_cost_usd: number;
+    timeout_ms: number;
+    run_started_at: string | null;
   }): CodingSessionRecord {
     return {
       id: row.id,
@@ -1465,6 +1880,8 @@ export class ConversationStore {
       recordedInputTokens: Number(row.recorded_input_tokens),
       recordedOutputTokens: Number(row.recorded_output_tokens),
       recordedCostUsd: Number(row.recorded_cost_usd),
+      timeoutMs: Number(row.timeout_ms),
+      runStartedAt: row.run_started_at,
     };
   }
 
@@ -1477,12 +1894,13 @@ export class ConversationStore {
     modelId: string;
     status?: string;
     latestPrompt?: string;
+    timeoutMs?: number;
   }): CodingSessionRecord {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO coding_sessions (id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO coding_sessions (id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at, timeout_ms, run_started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1495,6 +1913,8 @@ export class ConversationStore {
         input.latestPrompt ?? "",
         now,
         now,
+        input.timeoutMs ?? 120000,
+        now,
       );
     return this.getCodingSession(input.id)!;
   }
@@ -1503,7 +1923,7 @@ export class ConversationStore {
     const row = this.db
       .prepare(
         `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
-                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at
          FROM coding_sessions WHERE id = ?`,
       )
       .get(id) as Parameters<ConversationStore["mapCodingSession"]>[0] | undefined;
@@ -1514,7 +1934,7 @@ export class ConversationStore {
     const rows = this.db
       .prepare(
         `SELECT id, title, directory, agent, provider_id, model_id, status, latest_prompt, created_at, updated_at,
-                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd
+                recorded_input_tokens, recorded_output_tokens, recorded_cost_usd, timeout_ms, run_started_at
          FROM coding_sessions ORDER BY updated_at DESC, created_at DESC`,
       )
       .all() as Array<Parameters<ConversationStore["mapCodingSession"]>[0]>;
@@ -1533,6 +1953,8 @@ export class ConversationStore {
       recordedInputTokens?: number;
       recordedOutputTokens?: number;
       recordedCostUsd?: number;
+      timeoutMs?: number;
+      runStartedAt?: string | null;
     },
   ): CodingSessionRecord | null {
     const existing = this.getCodingSession(id);
@@ -1542,7 +1964,8 @@ export class ConversationStore {
       .prepare(
         `UPDATE coding_sessions
          SET title = ?, status = ?, latest_prompt = ?, agent = ?, provider_id = ?, model_id = ?,
-             recorded_input_tokens = ?, recorded_output_tokens = ?, recorded_cost_usd = ?, updated_at = ?
+             recorded_input_tokens = ?, recorded_output_tokens = ?, recorded_cost_usd = ?,
+             timeout_ms = ?, run_started_at = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -1555,6 +1978,8 @@ export class ConversationStore {
         changes.recordedInputTokens ?? existing.recordedInputTokens,
         changes.recordedOutputTokens ?? existing.recordedOutputTokens,
         changes.recordedCostUsd ?? existing.recordedCostUsd,
+        changes.timeoutMs ?? existing.timeoutMs,
+        changes.runStartedAt !== undefined ? changes.runStartedAt : existing.runStartedAt,
         now,
         id,
       );
@@ -1577,6 +2002,738 @@ export class ConversationStore {
     return true;
   }
 
+  // -------------------------------------------------------------------------
+  // Model registry
+  // -------------------------------------------------------------------------
+
+  seedModelsFromConfig(providers: ProviderConfig[], pricing: PricingTable): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO models
+         (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
+          input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, '{}', ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const p of providers) {
+      const id = `${p.id}:${p.model}`;
+      const price = pricing[p.model];
+      const tags =
+        p.category === "local"
+          ? ["local", "open-weight"]
+          : p.id === "deepseek"
+            ? ["cloud", "open-weight"]
+            : ["cloud", "frontier"];
+      stmt.run(
+        id,
+        p.id,
+        p.model,
+        `${p.label} (${p.model})`,
+        JSON.stringify({ tools: true }),
+        JSON.stringify(tags),
+        price?.inputPer1M ?? null,
+        price?.outputPer1M ?? null,
+        p.category === "local" ? "runtime-local" : "runtime-cloud",
+        now,
+        now,
+      );
+    }
+  }
+
+  private mapModel(row: {
+    id: string;
+    provider_id: string;
+    model_id: string;
+    label: string;
+    enabled: number;
+    capabilities: string;
+    settings: string;
+    tags: string;
+    input_price_per_1m: number | null;
+    output_price_per_1m: number | null;
+    runtime_id: string | null;
+    created_at: string;
+    updated_at: string;
+  }): ModelRecord {
+    return {
+      id: row.id,
+      providerId: row.provider_id,
+      modelId: row.model_id,
+      label: row.label,
+      enabled: Number(row.enabled) === 1,
+      capabilities: parseJsonObject(row.capabilities),
+      settings: parseJsonObject(row.settings),
+      tags: parseStringArray(row.tags),
+      inputPricePer1M:
+        row.input_price_per_1m === null ? null : Number(row.input_price_per_1m),
+      outputPricePer1M:
+        row.output_price_per_1m === null ? null : Number(row.output_price_per_1m),
+      runtimeId: row.runtime_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listModels(): ModelRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, provider_id, model_id, label, enabled, capabilities, settings, tags,
+                input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at
+         FROM models ORDER BY provider_id ASC, label ASC`,
+      )
+      .all() as Array<Parameters<ConversationStore["mapModel"]>[0]>;
+    return rows.map((row) => this.mapModel(row));
+  }
+
+  getModel(id: string): ModelRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, provider_id, model_id, label, enabled, capabilities, settings, tags,
+                input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at
+         FROM models WHERE id = ?`,
+      )
+      .get(id) as Parameters<ConversationStore["mapModel"]>[0] | undefined;
+    return row ? this.mapModel(row) : null;
+  }
+
+  createModel(input: {
+    providerId: string;
+    modelId: string;
+    label?: string;
+    enabled?: boolean;
+    capabilities?: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+    tags?: string[];
+    inputPricePer1M?: number | null;
+    outputPricePer1M?: number | null;
+    runtimeId?: string | null;
+  }): ModelRecord {
+    if (!this.db.prepare("SELECT 1 FROM provider_configs WHERE id = ?").get(input.providerId)) {
+      throw new Error(`Unknown provider: ${input.providerId}`);
+    }
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO models
+           (id, provider_id, model_id, label, enabled, capabilities, settings, tags,
+            input_price_per_1m, output_price_per_1m, runtime_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.providerId,
+        input.modelId,
+        input.label?.trim() || `${input.providerId} / ${input.modelId}`,
+        input.enabled === false ? 0 : 1,
+        JSON.stringify(input.capabilities ?? {}),
+        JSON.stringify(input.settings ?? {}),
+        JSON.stringify(input.tags ?? []),
+        input.inputPricePer1M ?? null,
+        input.outputPricePer1M ?? null,
+        input.runtimeId ?? null,
+        now,
+        now,
+      );
+    return this.getModel(id)!;
+  }
+
+  updateModel(
+    id: string,
+    changes: {
+      providerId?: string;
+      modelId?: string;
+      label?: string;
+      enabled?: boolean;
+      capabilities?: Record<string, unknown>;
+      settings?: Record<string, unknown>;
+      tags?: string[];
+      inputPricePer1M?: number | null;
+      outputPricePer1M?: number | null;
+      runtimeId?: string | null;
+    },
+  ): ModelRecord | null {
+    const existing = this.getModel(id);
+    if (!existing) return null;
+    if (changes.providerId) {
+      if (!this.db.prepare("SELECT 1 FROM provider_configs WHERE id = ?").get(changes.providerId)) {
+        throw new Error(`Unknown provider: ${changes.providerId}`);
+      }
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE models SET provider_id = ?, model_id = ?, label = ?, enabled = ?, capabilities = ?,
+           settings = ?, tags = ?, input_price_per_1m = ?, output_price_per_1m = ?, runtime_id = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.providerId ?? existing.providerId,
+        changes.modelId ?? existing.modelId,
+        changes.label ?? existing.label,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        JSON.stringify(changes.capabilities ?? existing.capabilities),
+        JSON.stringify(changes.settings ?? existing.settings),
+        JSON.stringify(changes.tags ?? existing.tags),
+        changes.inputPricePer1M !== undefined ? changes.inputPricePer1M : existing.inputPricePer1M,
+        changes.outputPricePer1M !== undefined ? changes.outputPricePer1M : existing.outputPricePer1M,
+        changes.runtimeId !== undefined ? changes.runtimeId : existing.runtimeId,
+        now,
+        id,
+      );
+    return this.getModel(id);
+  }
+
+  deleteModel(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM models WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Runtime registry
+  // -------------------------------------------------------------------------
+
+  private mapRuntime(row: {
+    id: string;
+    name: string;
+    kind: RuntimeKind;
+    address: string;
+    enabled: number;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }): RuntimeRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      address: row.address,
+      enabled: Number(row.enabled) === 1,
+      notes: row.notes,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listRuntimes(): RuntimeRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, name, kind, address, enabled, notes, created_at, updated_at FROM runtimes ORDER BY created_at ASC, id ASC",
+      )
+      .all() as Array<Parameters<ConversationStore["mapRuntime"]>[0]>;
+    return rows.map((row) => this.mapRuntime(row));
+  }
+
+  getRuntime(id: string): RuntimeRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT id, name, kind, address, enabled, notes, created_at, updated_at FROM runtimes WHERE id = ?",
+      )
+      .get(id) as Parameters<ConversationStore["mapRuntime"]>[0] | undefined;
+    return row ? this.mapRuntime(row) : null;
+  }
+
+  createRuntime(input: {
+    name: string;
+    kind: RuntimeKind;
+    address?: string;
+    enabled?: boolean;
+    notes?: string;
+  }): RuntimeRecord {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO runtimes (id, name, kind, address, enabled, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.kind,
+        input.address ?? "",
+        input.enabled === false ? 0 : 1,
+        input.notes ?? "",
+        now,
+        now,
+      );
+    return this.getRuntime(id)!;
+  }
+
+  updateRuntime(
+    id: string,
+    changes: {
+      name?: string;
+      kind?: RuntimeKind;
+      address?: string;
+      enabled?: boolean;
+      notes?: string;
+    },
+  ): RuntimeRecord | null {
+    const existing = this.getRuntime(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE runtimes SET name = ?, kind = ?, address = ?, enabled = ?, notes = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        changes.name ?? existing.name,
+        changes.kind ?? existing.kind,
+        changes.address ?? existing.address,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        changes.notes ?? existing.notes,
+        now,
+        id,
+      );
+    return this.getRuntime(id);
+  }
+
+  deleteRuntime(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM runtimes WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Tools / plugins / MCP registry
+  // -------------------------------------------------------------------------
+
+  private mapTool(row: {
+    id: string;
+    name: string;
+    kind: ToolKind;
+    enabled: number;
+    permissions: string;
+    config: string;
+    description: string;
+    created_at: string;
+    updated_at: string;
+  }): ToolRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      enabled: Number(row.enabled) === 1,
+      permissions: parseJsonObject(row.permissions),
+      config: parseJsonObject(row.config),
+      description: row.description,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listTools(): ToolRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, name, kind, enabled, permissions, config, description, created_at, updated_at FROM tools ORDER BY created_at ASC, name ASC",
+      )
+      .all() as Array<Parameters<ConversationStore["mapTool"]>[0]>;
+    return rows.map((row) => this.mapTool(row));
+  }
+
+  getTool(id: string): ToolRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT id, name, kind, enabled, permissions, config, description, created_at, updated_at FROM tools WHERE id = ?",
+      )
+      .get(id) as Parameters<ConversationStore["mapTool"]>[0] | undefined;
+    return row ? this.mapTool(row) : null;
+  }
+
+  createTool(input: {
+    name: string;
+    kind: ToolKind;
+    enabled?: boolean;
+    permissions?: Record<string, unknown>;
+    config?: Record<string, unknown>;
+    description?: string;
+  }): ToolRecord {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO tools (id, name, kind, enabled, permissions, config, description, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.kind,
+        input.enabled === false ? 0 : 1,
+        JSON.stringify(input.permissions ?? {}),
+        JSON.stringify(input.config ?? {}),
+        input.description ?? "",
+        now,
+        now,
+      );
+    return this.getTool(id)!;
+  }
+
+  updateTool(
+    id: string,
+    changes: {
+      name?: string;
+      kind?: ToolKind;
+      enabled?: boolean;
+      permissions?: Record<string, unknown>;
+      config?: Record<string, unknown>;
+      description?: string;
+    },
+  ): ToolRecord | null {
+    const existing = this.getTool(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE tools SET name = ?, kind = ?, enabled = ?, permissions = ?, config = ?, description = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.name ?? existing.name,
+        changes.kind ?? existing.kind,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        JSON.stringify(changes.permissions ?? existing.permissions),
+        JSON.stringify(changes.config ?? existing.config),
+        changes.description ?? existing.description,
+        now,
+        id,
+      );
+    return this.getTool(id);
+  }
+
+  deleteTool(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM tools WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Verification policies
+  // -------------------------------------------------------------------------
+
+  private mapVerificationPolicy(row: {
+    id: string;
+    name: string;
+    enabled: number;
+    trigger: VerificationTrigger;
+    model_registry_id: string | null;
+    reviewer_agent_id: string | null;
+    evidence_required: number;
+    allow_remote_review: number;
+    timeout_ms: number;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }): VerificationPolicy {
+    return {
+      id: row.id,
+      name: row.name,
+      enabled: Number(row.enabled) === 1,
+      trigger: row.trigger,
+      modelRegistryId: row.model_registry_id,
+      reviewerAgentId: row.reviewer_agent_id,
+      evidenceRequired: Number(row.evidence_required) === 1,
+      allowRemoteReview: Number(row.allow_remote_review) === 1,
+      timeoutMs: Number(row.timeout_ms),
+      notes: row.notes,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private static VERIFICATION_SELECT = `
+    SELECT id, name, enabled, trigger, model_registry_id, reviewer_agent_id,
+           evidence_required, allow_remote_review, timeout_ms, notes, created_at, updated_at
+    FROM verification_policies
+  `;
+
+  listVerificationPolicies(): VerificationPolicy[] {
+    const rows = this.db
+      .prepare(`${ConversationStore.VERIFICATION_SELECT} ORDER BY created_at ASC, id ASC`)
+      .all() as Array<Parameters<ConversationStore["mapVerificationPolicy"]>[0]>;
+    return rows.map((row) => this.mapVerificationPolicy(row));
+  }
+
+  getVerificationPolicy(id: string): VerificationPolicy | null {
+    const row = this.db
+      .prepare(`${ConversationStore.VERIFICATION_SELECT} WHERE id = ?`)
+      .get(id) as Parameters<ConversationStore["mapVerificationPolicy"]>[0] | undefined;
+    return row ? this.mapVerificationPolicy(row) : null;
+  }
+
+  createVerificationPolicy(input: {
+    name: string;
+    enabled?: boolean;
+    trigger?: VerificationTrigger;
+    modelRegistryId?: string | null;
+    reviewerAgentId?: string | null;
+    evidenceRequired?: boolean;
+    allowRemoteReview?: boolean;
+    timeoutMs?: number;
+    notes?: string;
+  }): VerificationPolicy {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO verification_policies
+           (id, name, enabled, trigger, model_registry_id, reviewer_agent_id, evidence_required, allow_remote_review, timeout_ms, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.enabled ? 1 : 0,
+        input.trigger ?? "on_request",
+        input.modelRegistryId ?? null,
+        input.reviewerAgentId ?? null,
+        input.evidenceRequired === false ? 0 : 1,
+        input.allowRemoteReview ? 1 : 0,
+        input.timeoutMs ?? 120000,
+        input.notes ?? "",
+        now,
+        now,
+      );
+    return this.getVerificationPolicy(id)!;
+  }
+
+  updateVerificationPolicy(
+    id: string,
+    changes: {
+      name?: string;
+      enabled?: boolean;
+      trigger?: VerificationTrigger;
+      modelRegistryId?: string | null;
+      reviewerAgentId?: string | null;
+      evidenceRequired?: boolean;
+      allowRemoteReview?: boolean;
+      timeoutMs?: number;
+      notes?: string;
+    },
+  ): VerificationPolicy | null {
+    const existing = this.getVerificationPolicy(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE verification_policies
+         SET name = ?, enabled = ?, trigger = ?, model_registry_id = ?, reviewer_agent_id = ?,
+             evidence_required = ?, allow_remote_review = ?, timeout_ms = ?, notes = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.name ?? existing.name,
+        changes.enabled !== undefined ? (changes.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        changes.trigger ?? existing.trigger,
+        changes.modelRegistryId !== undefined ? changes.modelRegistryId : existing.modelRegistryId,
+        changes.reviewerAgentId !== undefined ? changes.reviewerAgentId : existing.reviewerAgentId,
+        changes.evidenceRequired !== undefined
+          ? changes.evidenceRequired
+            ? 1
+            : 0
+          : existing.evidenceRequired
+            ? 1
+            : 0,
+        changes.allowRemoteReview !== undefined
+          ? changes.allowRemoteReview
+            ? 1
+            : 0
+          : existing.allowRemoteReview
+            ? 1
+            : 0,
+        changes.timeoutMs ?? existing.timeoutMs,
+        changes.notes ?? existing.notes,
+        now,
+        id,
+      );
+    return this.getVerificationPolicy(id);
+  }
+
+  deleteVerificationPolicy(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM verification_policies WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Routing rules
+  // -------------------------------------------------------------------------
+
+  private mapRoutingRule(row: {
+    id: string;
+    task_type: string;
+    agent_id: string | null;
+    model_registry_id: string | null;
+    enabled: number;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }): RoutingRule {
+    return {
+      id: row.id,
+      taskType: row.task_type,
+      agentId: row.agent_id,
+      modelRegistryId: row.model_registry_id,
+      enabled: Number(row.enabled) === 1,
+      notes: row.notes,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listRoutingRules(): RoutingRule[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at FROM routing_rules ORDER BY created_at ASC, id ASC",
+      )
+      .all() as Array<Parameters<ConversationStore["mapRoutingRule"]>[0]>;
+    return rows.map((row) => this.mapRoutingRule(row));
+  }
+
+  getRoutingRule(id: string): RoutingRule | null {
+    const row = this.db
+      .prepare(
+        "SELECT id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at FROM routing_rules WHERE id = ?",
+      )
+      .get(id) as Parameters<ConversationStore["mapRoutingRule"]>[0] | undefined;
+    return row ? this.mapRoutingRule(row) : null;
+  }
+
+  createRoutingRule(input: {
+    taskType: string;
+    agentId?: string | null;
+    modelRegistryId?: string | null;
+    enabled?: boolean;
+    notes?: string;
+  }): RoutingRule {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO routing_rules (id, task_type, agent_id, model_registry_id, enabled, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.taskType,
+        input.agentId ?? null,
+        input.modelRegistryId ?? null,
+        input.enabled === false ? 0 : 1,
+        input.notes ?? "",
+        now,
+        now,
+      );
+    return this.getRoutingRule(id)!;
+  }
+
+  updateRoutingRule(
+    id: string,
+    changes: {
+      taskType?: string;
+      agentId?: string | null;
+      modelRegistryId?: string | null;
+      enabled?: boolean;
+      notes?: string;
+    },
+  ): RoutingRule | null {
+    const existing = this.getRoutingRule(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE routing_rules SET task_type = ?, agent_id = ?, model_registry_id = ?, enabled = ?, notes = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        changes.taskType ?? existing.taskType,
+        changes.agentId !== undefined ? changes.agentId : existing.agentId,
+        changes.modelRegistryId !== undefined
+          ? changes.modelRegistryId
+          : existing.modelRegistryId,
+        changes.enabled !== undefined
+          ? changes.enabled
+            ? 1
+            : 0
+          : existing.enabled
+            ? 1
+            : 0,
+        changes.notes ?? existing.notes,
+        now,
+        id,
+      );
+    return this.getRoutingRule(id);
+  }
+
+  deleteRoutingRule(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM routing_rules WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Orchestration settings
+  // -------------------------------------------------------------------------
+
+  getOrchestrationSettings(): OrchestrationSettings {
+    const row = this.db
+      .prepare(
+        "SELECT id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at FROM orchestration_settings WHERE id = 'default'",
+      )
+      .get() as
+      | {
+          id: string;
+          max_parallel_sessions: number;
+          default_timeout_ms: number;
+          spending_limit_usd: number | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO orchestration_settings (id, max_parallel_sessions, default_timeout_ms, spending_limit_usd, updated_at)
+           VALUES ('default', 1, 120000, NULL, ?)`,
+        )
+        .run(now);
+      return {
+        id: "default",
+        maxParallelSessions: 1,
+        defaultTimeoutMs: 120000,
+        spendingLimitUsd: null,
+        updatedAt: now,
+      };
+    }
+    return {
+      id: row.id,
+      maxParallelSessions: Number(row.max_parallel_sessions),
+      defaultTimeoutMs: Number(row.default_timeout_ms),
+      spendingLimitUsd:
+        row.spending_limit_usd === null ? null : Number(row.spending_limit_usd),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  updateOrchestrationSettings(changes: {
+    maxParallelSessions?: number;
+    defaultTimeoutMs?: number;
+    spendingLimitUsd?: number | null;
+  }): OrchestrationSettings {
+    const existing = this.getOrchestrationSettings();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE orchestration_settings
+         SET max_parallel_sessions = ?, default_timeout_ms = ?, spending_limit_usd = ?, updated_at = ?
+         WHERE id = 'default'`,
+      )
+      .run(
+        changes.maxParallelSessions ?? existing.maxParallelSessions,
+        changes.defaultTimeoutMs ?? existing.defaultTimeoutMs,
+        changes.spendingLimitUsd !== undefined
+          ? changes.spendingLimitUsd
+          : existing.spendingLimitUsd,
+        now,
+      );
+    return this.getOrchestrationSettings();
+  }
+
   exportData(): Record<string, unknown> {
     return {
       conversations: this.listConversations().map((c) => this.getConversation(c.id)),
@@ -1589,6 +2746,12 @@ export class ConversationStore {
       usageEvents: this.listUsageEvents(1_000_000),
       errors: this.listErrors(1_000_000),
       codingSessions: this.listCodingSessions(),
+      runtimes: this.listRuntimes(),
+      models: this.listModels(),
+      tools: this.listTools(),
+      verificationPolicies: this.listVerificationPolicies(),
+      routingRules: this.listRoutingRules(),
+      orchestrationSettings: this.getOrchestrationSettings(),
     };
   }
 

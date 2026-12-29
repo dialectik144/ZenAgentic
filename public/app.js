@@ -81,6 +81,7 @@ const state = {
   usage: null,
   errors: null,
   health: null,
+  registry: null,
   taskDetails: {},
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
@@ -604,14 +605,16 @@ async function loadViewData(view) {
     setInboxBadge(data.unreadCount);
   } else if (view === "settings") {
     await loadProviders();
-    const [usage, health, errors] = await Promise.all([
+    const [usage, health, errors, registry] = await Promise.all([
       api("/api/usage"),
       api("/api/health"),
       api("/api/errors"),
+      api("/api/registry"),
     ]);
     state.usage = usage;
     state.health = health;
     state.errors = errors;
+    state.registry = registry;
   }
 }
 
@@ -1774,6 +1777,14 @@ function renderMemory() {
             <label for="memoryProject">Project</label>
             <select id="memoryProject">${projectOptions}</select>
           </div>
+          <div class="field">
+            <label for="memoryVisibility">Sharing / visibility</label>
+            <select id="memoryVisibility">
+              <option value="private" ${(editing?.visibility || "private") === "private" ? "selected" : ""}>Private (local only)</option>
+              <option value="project" ${editing?.visibility === "project" ? "selected" : ""}>Project (this project only)</option>
+              <option value="global" ${editing?.visibility === "global" ? "selected" : ""}>Global (shared context)</option>
+            </select>
+          </div>
         </div>
         <div class="form-actions">
           <button type="submit" class="btn primary">${editing ? "Save note" : "Save note"}</button>
@@ -1801,6 +1812,7 @@ function renderMemory() {
                 </div>
                 <div class="item-body">${esc(m.content)}</div>
                 <div class="item-meta small muted">
+                  <span class="chip">${esc(m.visibility || "private")}</span>
                   ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
                   <span>Source: ${esc(m.source || "not specified")}</span>
                   <span>Updated ${esc(formatDate(m.updatedAt))}</span>
@@ -1840,6 +1852,7 @@ function bindMemoryEvents() {
       tags: readTags(document.getElementById("memoryTags").value),
       source: document.getElementById("memorySource").value.trim(),
       projectId: document.getElementById("memoryProject").value || null,
+      visibility: document.getElementById("memoryVisibility").value,
     };
     try {
       if (state.editing.memoryId) {
@@ -2109,12 +2122,14 @@ function renderSettings() {
       </div>
     </div>
 
+    ${registrySectionHtml(state.registry)}
+
     <div class="card">
       <h3 class="card-title">About ZenAgentic</h3>
       <dl class="kv">
         <dt>Version</dt><dd>${esc(state.health?.version || "0.1.0")}</dd>
         <dt>Server</dt><dd>Local Node.js server on this device</dd>
-        <dt>AI execution</dt><dd>Chat and provider tests are implemented; agent execution and multi-agent orchestration are not yet implemented.</dd>
+        <dt>AI execution</dt><dd>Chat, provider tests and single-session Coding Agent (OpenCode) are implemented; autonomous multi-agent orchestration and automatic verification execution are not yet implemented.</dd>
       </dl>
     </div>
   `;
@@ -2136,6 +2151,385 @@ function renderSettings() {
       toast(`Backup failed: ${err.message}`, "error");
     }
   });
+  bindRegistryEvents();
+}
+
+function registrySectionHtml(registry) {
+  if (!registry) {
+    return `<div class="card section"><h3 class="card-title">Universal orchestration foundation</h3><p class="muted">Registry data unavailable.</p></div>`;
+  }
+  const orch = registry.orchestration || {
+    maxParallelSessions: 1,
+    defaultTimeoutMs: 120000,
+    spendingLimitUsd: null,
+  };
+  const providers = registry.providers || [];
+  const models = registry.models || [];
+  const runtimes = registry.runtimes || [];
+  const tools = registry.tools || [];
+  const policies = registry.verificationPolicies || [];
+  const routes = registry.routingRules || [];
+  const providerOptions =
+    providers.length === 0
+      ? `<option value="">No providers</option>`
+      : providers
+          .map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`)
+          .join("");
+  const modelOptions =
+    models.length === 0
+      ? `<option value="">No registry models</option>`
+      : models
+          .map(
+            (m) =>
+              `<option value="${esc(m.id)}">${esc(m.label)}${m.enabled ? "" : " (disabled)"}</option>`,
+          )
+          .join("");
+  return `
+    <div class="card section">
+      <h3 class="card-title">Universal orchestration foundation</h3>
+      <p class="hint">
+        Separate registries hold providers, models, runtimes, agents, tools/plugins and verification policies.
+        Automatic multi-agent orchestration and automatic verification are <strong>not implemented yet</strong>;
+        the persisted controls below are enforced where they already exist (model/provider enable switches,
+        concurrency limit, timeouts, spending limit, tool policy).
+      </p>
+
+      <div class="grid two-col" style="margin-top: 0.75rem">
+        <div class="item-card">
+          <strong class="item-title">Execution limits</strong>
+          <form id="orchForm" class="stack">
+            <div class="form-grid">
+              <div class="field">
+                <label for="orchMaxParallel">Max parallel coding sessions</label>
+                <input id="orchMaxParallel" type="number" min="1" max="32" step="1" value="${esc(orch.maxParallelSessions)}" />
+              </div>
+              <div class="field">
+                <label for="orchTimeoutMs">Default timeout (ms)</label>
+                <input id="orchTimeoutMs" type="number" min="100" max="86400000" step="1" value="${esc(orch.defaultTimeoutMs)}" />
+              </div>
+              <div class="field">
+                <label for="orchSpendingLimit">Spending limit USD (blank = none)</label>
+                <input id="orchSpendingLimit" type="number" min="0" step="0.0001" value="${orch.spendingLimitUsd === null || orch.spendingLimitUsd === undefined ? "" : esc(orch.spendingLimitUsd)}" />
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn sm primary">Save limits</button>
+            </div>
+          </form>
+        </div>
+        <div class="item-card">
+          <strong class="item-title">Registry summary</strong>
+          <dl class="kv">
+            <dt>Providers</dt><dd>${providers.length} total · ${providers.filter((p) => p.enabled).length} enabled</dd>
+            <dt>Models</dt><dd>${models.length} total · ${models.filter((m) => m.enabled).length} enabled</dd>
+            <dt>Runtimes</dt><dd>${runtimes.length} total · ${runtimes.filter((r) => r.enabled).length} enabled</dd>
+            <dt>Tools / plugins / MCP</dt><dd>${tools.length} total · ${tools.filter((t) => t.enabled).length} enabled</dd>
+            <dt>Verification policies</dt><dd>${policies.length} total · ${policies.filter((p) => p.enabled).length} enabled</dd>
+            <dt>Routing rules</dt><dd>${routes.length} total</dd>
+          </dl>
+        </div>
+      </div>
+
+      <div class="grid two-col" style="margin-top: 0.75rem">
+        <div class="item-card">
+          <strong class="item-title">Model registry</strong>
+          <p class="hint">Each model can be enabled or disabled independently. Disabling a model blocks new Chat and Test Prompt requests that use it.</p>
+          <div class="stack">
+            ${
+              models.length === 0
+                ? `<div class="empty-state">No models registered.</div>`
+                : models
+                    .map(
+                      (m) => `
+                <div class="list-item">
+                  <div class="row spread">
+                    <span class="item-title">${esc(m.label)}</span>
+                    <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
+                  </div>
+                  <span class="item-meta">
+                    <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
+                    <span>${esc(m.providerId)} / ${esc(m.modelId)}</span>
+                    ${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
+                  </span>
+                  <span class="item-meta">
+                    <span>Price: ${m.inputPricePer1M === null && m.outputPricePer1M === null ? "not set" : `in $${m.inputPricePer1M ?? 0} · out $${m.outputPricePer1M ?? 0} per 1M tokens`}</span>
+                    <span class="mono">${esc(m.id)}</span>
+                  </span>
+                </div>`,
+                    )
+                    .join("")
+            }
+          </div>
+          <form id="modelForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
+              <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
+              <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
+              <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
+              <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="Optional" /></div>
+              <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="Optional" /></div>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
+          </form>
+        </div>
+
+        <div class="item-card">
+          <strong class="item-title">Tools, plugins &amp; MCP registry</strong>
+          <p class="hint">Each entry has its own enabled state, permissions and JSON configuration. Built-in toggles affect new coding sessions; plugin/MCP execution is not wired to a runtime yet.</p>
+          <div class="stack">
+            ${tools
+              .map(
+                (t) => `
+              <div class="list-item">
+                <div class="row spread">
+                  <span class="item-title">${esc(t.name)} <span class="pill">${esc(t.kind)}</span></span>
+                  <button type="button" class="btn sm ${t.enabled ? "" : "ghost"}" data-toggle-tool="${esc(t.id)}" data-enabled="${t.enabled ? "1" : "0"}">${t.enabled ? "Disable" : "Enable"}</button>
+                </div>
+                <span class="item-meta">
+                  <span class="chip ${t.enabled ? "COMPLETED" : "FAILED"}">${t.enabled ? "enabled" : "disabled"}</span>
+                  <span>effect: ${esc(t.permissions?.effect ?? "not set")}</span>
+                  <span class="mono">config: ${esc(JSON.stringify(t.config))}</span>
+                </span>
+                <span class="item-meta"><span>${esc(t.description || "No description")}</span></span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+          <form id="toolForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="toolName">Name</label><input id="toolName" type="text" placeholder="e.g. my_plugin" /></div>
+              <div class="field"><label for="toolKind">Kind</label><select id="toolKind"><option value="plugin">plugin</option><option value="mcp">mcp</option><option value="builtin">builtin</option></select></div>
+              <div class="field"><label for="toolEffect">Permission effect</label><select id="toolEffect"><option value="ask">ask</option><option value="allow">allow</option><option value="deny">deny</option></select></div>
+              <div class="field"><label for="toolDescription">Description</label><input id="toolDescription" type="text" placeholder="Optional" /></div>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add tool / plugin</button></div>
+          </form>
+        </div>
+      </div>
+
+      <div class="grid two-col" style="margin-top: 0.75rem">
+        <div class="item-card">
+          <strong class="item-title">Verification policies</strong>
+          <p class="hint">Selective independent verification is switchable per policy and does not require a frontier model. Remote reviewer models require explicit consent. Automatic verification execution is not implemented yet.</p>
+          <div class="stack">
+            ${
+              policies.length === 0
+                ? `<div class="empty-state">No verification policies.</div>`
+                : policies
+                    .map(
+                      (p) => `
+                <div class="list-item">
+                  <div class="row spread">
+                    <span class="item-title">${esc(p.name)}</span>
+                    <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-policy="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
+                  </div>
+                  <span class="item-meta">
+                    <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
+                    <span>trigger: ${esc(p.trigger)}</span>
+                    <span>model: ${esc(p.modelRegistryId || "not set")}</span>
+                    <span>remote review: ${p.allowRemoteReview ? "allowed" : "not allowed"}</span>
+                  </span>
+                  <span class="item-meta"><span>${esc(p.notes || "No notes")}</span></span>
+                </div>`,
+                    )
+                    .join("")
+            }
+          </div>
+          <form id="verificationForm" class="stack" style="margin-top: 0.6rem">
+            <div class="form-grid">
+              <div class="field"><label for="verificationName">Policy name</label><input id="verificationName" type="text" placeholder="e.g. Code review check" /></div>
+              <div class="field"><label for="verificationTrigger">Trigger</label><select id="verificationTrigger"><option value="on_request">on_request</option><option value="on_code_change">on_code_change</option><option value="always">always</option></select></div>
+              <div class="field"><label for="verificationModel">Reviewer model</label><select id="verificationModel"><option value="">No specific model</option>${modelOptions}</select></div>
+              <div class="field"><label for="verificationRemote">Remote review</label><select id="verificationRemote"><option value="0">Not allowed</option><option value="1">Explicitly allowed</option></select></div>
+            </div>
+            <div class="form-actions"><button type="submit" class="btn sm">Add verification policy</button></div>
+          </form>
+        </div>
+
+        <div class="item-card">
+          <strong class="item-title">Runtimes &amp; routing rules</strong>
+          <div class="stack">
+            ${runtimes
+              .map(
+                (r) => `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">${esc(r.name)}</span><span class="pill">${esc(r.kind)}</span></div>
+                <span class="item-meta"><span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span><span class="mono">${esc(r.address || "address not set")}</span></span>
+                <span class="item-meta"><span>${esc(r.notes || "")}</span></span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+          <div class="stack" style="margin-top: 0.6rem">
+            ${routes
+              .map(
+                (r) => `
+              <div class="list-item">
+                <div class="row spread"><span class="item-title">Route: ${esc(r.taskType)}</span><span class="pill">${r.enabled ? "enabled" : "disabled"}</span></div>
+                <span class="item-meta"><span>Agent: ${esc(r.agentId || "none")}</span><span>Model: ${esc(r.modelRegistryId || "agent default")}</span></span>
+              </div>`,
+              )
+              .join("")}
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function bindRegistryEvents() {
+  const orchForm = document.getElementById("orchForm");
+  if (orchForm) {
+    orchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const limitRaw = document.getElementById("orchSpendingLimit").value.trim();
+      try {
+        await api("/api/registry/orchestration", {
+          method: "PATCH",
+          body: {
+            maxParallelSessions: Number(document.getElementById("orchMaxParallel").value),
+            defaultTimeoutMs: Number(document.getElementById("orchTimeoutMs").value),
+            spendingLimitUsd: limitRaw === "" ? null : Number(limitRaw),
+          },
+        });
+        toast("Execution limits saved", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+  document.querySelectorAll("[data-toggle-model]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-model");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/registry/models/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { enabled },
+        });
+        toast(`Model ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-toggle-tool]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-tool");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/registry/tools/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { enabled },
+        });
+        toast(`Tool ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-toggle-policy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-policy");
+      const enabled = btn.getAttribute("data-enabled") !== "1";
+      try {
+        await api(`/api/registry/verification-policies/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { enabled },
+        });
+        toast(`Verification policy ${enabled ? "enabled" : "disabled"}`, "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  const modelForm = document.getElementById("modelForm");
+  if (modelForm) {
+    modelForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const providerId = document.getElementById("modelProvider").value;
+      const modelId = document.getElementById("modelModelId").value.trim();
+      if (!providerId || !modelId) {
+        toast("Choose a provider and enter a model id", "error");
+        return;
+      }
+      const inputPrice = document.getElementById("modelInputPrice").value.trim();
+      const outputPrice = document.getElementById("modelOutputPrice").value.trim();
+      try {
+        await api("/api/registry/models", {
+          method: "POST",
+          body: {
+            providerId,
+            modelId,
+            label: document.getElementById("modelLabel").value.trim() || undefined,
+            tags: readTags(document.getElementById("modelTags").value),
+            inputPricePer1M: inputPrice === "" ? null : Number(inputPrice),
+            outputPricePer1M: outputPrice === "" ? null : Number(outputPrice),
+          },
+        });
+        toast("Model added", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+  const toolForm = document.getElementById("toolForm");
+  if (toolForm) {
+    toolForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("toolName").value.trim();
+      if (!name) {
+        toast("Enter a tool name", "error");
+        return;
+      }
+      try {
+        await api("/api/registry/tools", {
+          method: "POST",
+          body: {
+            name,
+            kind: document.getElementById("toolKind").value,
+            permissions: { effect: document.getElementById("toolEffect").value },
+            config: {},
+            description: document.getElementById("toolDescription").value.trim(),
+          },
+        });
+        toast("Tool registered", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+  const verificationForm = document.getElementById("verificationForm");
+  if (verificationForm) {
+    verificationForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("verificationName").value.trim();
+      if (!name) {
+        toast("Enter a policy name", "error");
+        return;
+      }
+      try {
+        await api("/api/registry/verification-policies", {
+          method: "POST",
+          body: {
+            name,
+            trigger: document.getElementById("verificationTrigger").value,
+            modelRegistryId: document.getElementById("verificationModel").value || null,
+            allowRemoteReview: document.getElementById("verificationRemote").value === "1",
+          },
+        });
+        toast("Verification policy added", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------

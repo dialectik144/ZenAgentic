@@ -16,6 +16,7 @@ import {
   OpenCodeClient,
   OpenCodeError,
 } from "./opencode.js";
+import type { PermissionRule } from "./opencode.js";
 import { estimateCostUsd } from "./pricing.js";
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
@@ -23,10 +24,21 @@ import {
   AGENT_ROLES,
   ConversationStore,
   isAgentRole,
+  isMemoryVisibility,
   isTaskStatus,
+  RUNTIME_KINDS,
   TASK_STATUSES,
+  TOOL_KINDS,
+  VERIFICATION_TRIGGERS,
 } from "./store.js";
-import type { AgentRole, CodingSessionRecord, TaskStatus } from "./store.js";
+import type {
+  AgentRole,
+  CodingSessionRecord,
+  RuntimeKind,
+  TaskStatus,
+  ToolKind,
+  VerificationTrigger,
+} from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage, ChatResult } from "./types.js";
 
@@ -173,6 +185,51 @@ function getStringArray(
     throw new ProviderError(`Field "${field}" can have at most 50 entries`, 400);
   }
   return cleaned;
+}
+
+function getBooleanField(body: Record<string, unknown>, field: string): boolean | undefined {
+  if (body[field] === undefined) return undefined;
+  if (typeof body[field] !== "boolean") {
+    throw new ProviderError(`Field "${field}" must be a boolean`, 400);
+  }
+  return body[field] as boolean;
+}
+
+function getObjectField(
+  body: Record<string, unknown>,
+  field: string,
+): Record<string, unknown> | undefined {
+  if (body[field] === undefined) return undefined;
+  const raw = body[field];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ProviderError(`Field "${field}" must be a JSON object`, 400);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function getNumberField(
+  body: Record<string, unknown>,
+  field: string,
+  opts: { min?: number; max?: number; integer?: boolean; allowNull?: boolean } = {},
+): number | null | undefined {
+  if (body[field] === undefined) return undefined;
+  const raw = body[field];
+  if (raw === null) {
+    if (opts.allowNull) return null;
+    throw new ProviderError(`Field "${field}" must be a number`, 400);
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    throw new ProviderError(`Field "${field}" must be a finite number`, 400);
+  }
+  const min = opts.min ?? 0;
+  const max = opts.max ?? 1_000_000_000;
+  if (raw < min || raw > max) {
+    throw new ProviderError(`Field "${field}" must be between ${min} and ${max}`, 400);
+  }
+  if (opts.integer && !Number.isInteger(raw)) {
+    throw new ProviderError(`Field "${field}" must be an integer`, 400);
+  }
+  return raw;
 }
 
 function sanitizeMessage(message: string): string {
@@ -420,6 +477,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   const store: ConversationStore =
     options.store ?? new ConversationStore(join(config.dataDir, "zenagentic.db"));
   store.syncProviderConfigs(config.providers);
+  store.seedModelsFromConfig(config.providers, config.pricing);
 
   const enrichAgent = (agent: ReturnType<ConversationStore["getAgent"]> & object) => {
     const provider = config.providers.find((p) => p.id === agent.providerId);
@@ -501,12 +559,155 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return { models, agents, defaultModel };
   }
 
+  function isProviderEnabled(providerId: string): boolean {
+    const record = store.getProviderConfig(providerId);
+    return record ? record.enabled : true;
+  }
+
+  function isModelEnabled(providerId: string, modelId: string): boolean {
+    const matches = store
+      .listModels()
+      .filter((m) => m.providerId === providerId && m.modelId === modelId);
+    if (matches.length === 0) return true;
+    return matches.some((m) => m.enabled);
+  }
+
+  function enforceSpendingLimit(): void {
+    const settings = store.getOrchestrationSettings();
+    if (settings.spendingLimitUsd === null) return;
+    const spent = store.usageSummary().estimatedCostUsd ?? 0;
+    if (spent >= settings.spendingLimitUsd) {
+      throw new ProviderError(
+        `Spending limit reached ($${spent.toFixed(4)} of $${settings.spendingLimitUsd.toFixed(4)}). Increase or clear spendingLimitUsd in Settings before making more model calls.`,
+        402,
+      );
+    }
+  }
+
+  /** Overlay built-in tool registry state onto the baseline OpenCode ruleset. */
+  function buildEffectiveCodingPermissions(): PermissionRule[] {
+    const rules: PermissionRule[] = CODING_PERMISSIONS.map((r) => ({ ...r }));
+    const hasRule = (rule: PermissionRule): boolean =>
+      rules.some(
+        (r) => r.action === rule.action && r.resource === rule.resource && r.effect === rule.effect,
+      );
+    for (const tool of store.listTools()) {
+      if (tool.kind !== "builtin") continue;
+      let effect: "allow" | "ask" | "deny" | null = null;
+      if (!tool.enabled) {
+        effect = "deny";
+      } else {
+        const configured = tool.permissions?.effect;
+        if (configured === "allow" || configured === "ask" || configured === "deny") {
+          effect = configured;
+        }
+      }
+      if (!effect) continue;
+      const rule: PermissionRule = { action: tool.name, resource: "*", effect };
+      if (!hasRule(rule)) rules.push(rule);
+    }
+    return rules;
+  }
+
+  function isModelRemote(modelRegistryId: string | null | undefined): boolean {
+    if (!modelRegistryId) return false;
+    const model = store.getModel(modelRegistryId);
+    if (!model) return false;
+    const provider = store.getProviderConfig(model.providerId);
+    const runtime = model.runtimeId
+      ? store.getRuntime(model.runtimeId)
+      : provider?.runtimeId
+        ? store.getRuntime(provider.runtimeId)
+        : null;
+    if (runtime && runtime.kind !== "local" && runtime.kind !== "opencode") return true;
+    return provider ? provider.category === "cloud" : false;
+  }
+
+  function validateVerificationRefs(
+    modelRegistryId: string | null | undefined,
+    reviewerAgentId: string | null | undefined,
+    allowRemoteReview: boolean | undefined,
+  ): void {
+    if (modelRegistryId) {
+      if (!store.getModel(modelRegistryId)) {
+        throw new ProviderError(`Unknown model in registry: ${modelRegistryId}`, 400);
+      }
+      if (isModelRemote(modelRegistryId) && allowRemoteReview !== true) {
+        throw new ProviderError(
+          "The selected verification model runs remotely. Set allowRemoteReview=true to explicitly allow review context to be sent to it.",
+          400,
+        );
+      }
+    }
+    if (reviewerAgentId && !store.getAgent(reviewerAgentId)) {
+      throw new ProviderError(`Unknown agent: ${reviewerAgentId}`, 400);
+    }
+  }
+
+  function validateRoutingRefs(
+    agentId: string | null | undefined,
+    modelRegistryId: string | null | undefined,
+  ): void {
+    if (agentId && !store.getAgent(agentId)) {
+      throw new ProviderError(`Unknown agent: ${agentId}`, 400);
+    }
+    if (modelRegistryId && !store.getModel(modelRegistryId)) {
+      throw new ProviderError(`Unknown model in registry: ${modelRegistryId}`, 400);
+    }
+  }
+
+  function resolveRoute(taskType: string) {
+    const rules = store.listRoutingRules().filter((r) => r.taskType === taskType);
+    const rule = rules.find((r) => r.enabled) ?? null;
+    if (!rule) {
+      return {
+        taskType,
+        rule: null,
+        agent: null,
+        model: null,
+        provider: null,
+        local: false,
+        usable: false,
+        reasons: [`No enabled routing rule for task type "${taskType}".`],
+        message: `No enabled routing rule for task type "${taskType}".`,
+      };
+    }
+    const agent = rule.agentId ? store.getAgent(rule.agentId) : null;
+    const model = rule.modelRegistryId ? store.getModel(rule.modelRegistryId) : null;
+    const providerId = model?.providerId ?? agent?.providerId ?? null;
+    const provider = providerId ? store.getProviderConfig(providerId) : null;
+    const reasons: string[] = [];
+    if (rule.agentId && !agent) reasons.push("Assigned agent no longer exists");
+    if (rule.modelRegistryId && !model) reasons.push("Assigned model no longer exists");
+    if (model && !model.enabled) reasons.push("Model is disabled in the model registry");
+    if (provider && !provider.enabled) reasons.push("Provider is disabled in the provider registry");
+    const modelId = model?.modelId ?? agent?.model ?? null;
+    const local = provider ? provider.category === "local" : false;
+    return {
+      taskType,
+      rule,
+      agent,
+      model,
+      provider,
+      resolvedProviderId: providerId,
+      resolvedModelId: modelId,
+      local,
+      usable: reasons.length === 0,
+      reasons,
+      message:
+        reasons.length === 0
+          ? "Route resolved (configuration only; automatic orchestration is not implemented yet)."
+          : reasons.join("; "),
+    };
+  }
+
   function syncCodingSession(
     stored: CodingSessionRecord,
     status: string,
     sessionInfo: Record<string, any>,
     permissions: Array<Record<string, any>>,
     errorDetail: string,
+    stopReason?: string,
   ): void {
     for (const perm of permissions) {
       const permId = String(perm.id ?? "");
@@ -562,11 +763,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         store.createInbox(
           "system",
           `Coding agent stopped: ${stored.title}`,
-          "The session was interrupted.",
+          stopReason ?? "The session was interrupted.",
         );
       }
     }
-    store.updateCodingSession(stored.id, { status });
+    const terminal = status === "completed" || status === "failed" || status === "interrupted";
+    store.updateCodingSession(
+      stored.id,
+      terminal ? { status, runStartedAt: null } : { status },
+    );
   }
 
   const server = createServer((req, res) => {
@@ -604,9 +809,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
     // --- Providers ------------------------------------------------------
     if (path === "/api/providers" && method === "GET") {
+      const registry = new Map(store.listProviderConfigs().map((p) => [p.id, p]));
       sendJson(res, 200, {
         defaultProvider: config.defaultProvider,
-        providers: publicProviders(config),
+        providers: publicProviders(config).map((p) => ({
+          ...p,
+          enabled: registry.get(p.id)?.enabled ?? true,
+        })),
       });
       return;
     }
@@ -641,6 +850,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           sendJson(res, 200, await testProviderInference(provider, fetchImpl));
           return;
         }
+        if (!isProviderEnabled(provider.id)) {
+          throw new ProviderError(`Provider "${provider.id}" is disabled in the provider registry.`, 400);
+        }
+        if (!isModelEnabled(provider.id, provider.model)) {
+          throw new ProviderError(
+            `Model "${provider.id}/${provider.model}" is disabled in the model registry.`,
+            400,
+          );
+        }
+        enforceSpendingLimit();
         const result = await testProviderInference(provider, fetchImpl);
         if (result.status === "inference-ready") {
           recordUsageFor(
@@ -664,6 +883,513 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    // --- Universal orchestration registries -----------------------------
+    if (path === "/api/registry" && method === "GET") {
+      sendJson(res, 200, {
+        providers: store.listProviderConfigs(),
+        models: store.listModels(),
+        runtimes: store.listRuntimes(),
+        tools: store.listTools(),
+        verificationPolicies: store.listVerificationPolicies(),
+        routingRules: store.listRoutingRules(),
+        orchestration: store.getOrchestrationSettings(),
+      });
+      return;
+    }
+
+    const registryProviderMatch = /^\/api\/registry\/providers\/([^/]+)$/.exec(path);
+    if (registryProviderMatch && method === "PATCH") {
+      const id = decodeParam(registryProviderMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid provider id", 400);
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const enabled = getBooleanField(body, "enabled");
+      if (enabled === undefined) {
+        throw new ProviderError('Field "enabled" is required', 400);
+      }
+      const updated = store.updateProviderConfig(id, { enabled });
+      if (!updated) {
+        sendJson(res, 404, { error: `Unknown provider: ${id}` });
+        return;
+      }
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    if (path === "/api/registry/models" && method === "GET") {
+      sendJson(res, 200, { models: store.listModels() });
+      return;
+    }
+
+    if (path === "/api/registry/models" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const providerId = getString(body, "providerId", { required: true, max: 120 })!;
+      const modelId = getString(body, "modelId", { required: true, max: 200 })!;
+      const label = getString(body, "label", { max: 160 });
+      const enabled = getBooleanField(body, "enabled");
+      const capabilities = getObjectField(body, "capabilities");
+      const settings = getObjectField(body, "settings");
+      const tags = getStringArray(body, "tags");
+      const inputPricePer1M = getNumberField(body, "inputPricePer1M", { allowNull: true });
+      const outputPricePer1M = getNumberField(body, "outputPricePer1M", { allowNull: true });
+      const runtimeId = getNullableId(body, "runtimeId");
+      if (runtimeId && !store.getRuntime(runtimeId)) {
+        throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
+      }
+      try {
+        const created = store.createModel({
+          providerId,
+          modelId,
+          label,
+          enabled,
+          capabilities,
+          settings,
+          tags,
+          inputPricePer1M,
+          outputPricePer1M,
+          runtimeId,
+        });
+        sendJson(res, 201, created);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Unknown provider")) {
+          throw new ProviderError(err.message, 400);
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const registryModelMatch = /^\/api\/registry\/models\/([^/]+)$/.exec(path);
+    if (registryModelMatch) {
+      const id = decodeParam(registryModelMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid model id", 400);
+      if (method === "GET") {
+        const model = store.getModel(id);
+        if (!model) {
+          sendJson(res, 404, { error: `Unknown model: ${id}` });
+          return;
+        }
+        sendJson(res, 200, model);
+        return;
+      }
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const changes: Parameters<ConversationStore["updateModel"]>[1] = {};
+        if (body.providerId !== undefined) {
+          changes.providerId = getString(body, "providerId", { required: true, max: 120 });
+        }
+        if (body.modelId !== undefined) {
+          changes.modelId = getString(body, "modelId", { required: true, max: 200 });
+        }
+        if (body.label !== undefined) {
+          changes.label = getString(body, "label", { required: true, max: 160 });
+        }
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        if (body.capabilities !== undefined) changes.capabilities = getObjectField(body, "capabilities");
+        if (body.settings !== undefined) changes.settings = getObjectField(body, "settings");
+        if (body.tags !== undefined) changes.tags = getStringArray(body, "tags") ?? [];
+        if (body.inputPricePer1M !== undefined) {
+          changes.inputPricePer1M = getNumberField(body, "inputPricePer1M", { allowNull: true });
+        }
+        if (body.outputPricePer1M !== undefined) {
+          changes.outputPricePer1M = getNumberField(body, "outputPricePer1M", { allowNull: true });
+        }
+        if (body.runtimeId !== undefined) {
+          const runtimeId = getNullableId(body, "runtimeId");
+          if (runtimeId && !store.getRuntime(runtimeId)) {
+            throw new ProviderError(`Unknown runtime: ${runtimeId}`, 400);
+          }
+          changes.runtimeId = runtimeId;
+        }
+        try {
+          const updated = store.updateModel(id, changes);
+          if (!updated) {
+            sendJson(res, 404, { error: `Unknown model: ${id}` });
+            return;
+          }
+          sendJson(res, 200, updated);
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith("Unknown provider")) {
+            throw new ProviderError(err.message, 400);
+          }
+          throw err;
+        }
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteModel(id)) {
+          sendJson(res, 404, { error: `Unknown model: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/registry/runtimes" && method === "GET") {
+      sendJson(res, 200, { runtimes: store.listRuntimes() });
+      return;
+    }
+
+    if (path === "/api/registry/runtimes" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const name = getString(body, "name", { required: true, max: 120 })!;
+      if (!RUNTIME_KINDS.includes(body.kind as RuntimeKind)) {
+        throw new ProviderError(`Field "kind" must be one of: ${RUNTIME_KINDS.join(", ")}`, 400);
+      }
+      const kind = body.kind as RuntimeKind;
+      const address = getString(body, "address", { max: 300 }) ?? "";
+      const notes = getString(body, "notes", { max: 1000 }) ?? "";
+      const enabled = getBooleanField(body, "enabled");
+      sendJson(res, 201, store.createRuntime({ name, kind, address, notes, enabled }));
+      return;
+    }
+
+    const registryRuntimeMatch = /^\/api\/registry\/runtimes\/([^/]+)$/.exec(path);
+    if (registryRuntimeMatch) {
+      const id = decodeParam(registryRuntimeMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid runtime id", 400);
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const changes: Parameters<ConversationStore["updateRuntime"]>[1] = {};
+        if (body.name !== undefined) {
+          changes.name = getString(body, "name", { required: true, max: 120 });
+        }
+        if (body.kind !== undefined) {
+          if (!RUNTIME_KINDS.includes(body.kind as RuntimeKind)) {
+            throw new ProviderError(`Field "kind" must be one of: ${RUNTIME_KINDS.join(", ")}`, 400);
+          }
+          changes.kind = body.kind as RuntimeKind;
+        }
+        if (body.address !== undefined) {
+          changes.address = getString(body, "address", { max: 300 });
+        }
+        if (body.notes !== undefined) {
+          changes.notes = getString(body, "notes", { max: 1000 });
+        }
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        const updated = store.updateRuntime(id, changes);
+        if (!updated) {
+          sendJson(res, 404, { error: `Unknown runtime: ${id}` });
+          return;
+        }
+        sendJson(res, 200, updated);
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteRuntime(id)) {
+          sendJson(res, 404, { error: `Unknown runtime: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/registry/tools" && method === "GET") {
+      sendJson(res, 200, { tools: store.listTools() });
+      return;
+    }
+
+    if (path === "/api/registry/tools" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const name = getString(body, "name", { required: true, max: 100 })!;
+      if (!TOOL_KINDS.includes(body.kind as ToolKind)) {
+        throw new ProviderError(`Field "kind" must be one of: ${TOOL_KINDS.join(", ")}`, 400);
+      }
+      const kind = body.kind as ToolKind;
+      const enabled = getBooleanField(body, "enabled");
+      const permissions = getObjectField(body, "permissions") ?? {};
+      const toolConfig = getObjectField(body, "config") ?? {};
+      const description = getString(body, "description", { max: 1000 }) ?? "";
+      const created = store.createTool({
+        name,
+        kind,
+        enabled,
+        permissions,
+        config: toolConfig,
+        description,
+      });
+      sendJson(res, 201, created);
+      return;
+    }
+
+    const registryToolMatch = /^\/api\/registry\/tools\/([^/]+)$/.exec(path);
+    if (registryToolMatch) {
+      const id = decodeParam(registryToolMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid tool id", 400);
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const changes: Parameters<ConversationStore["updateTool"]>[1] = {};
+        if (body.name !== undefined) {
+          changes.name = getString(body, "name", { required: true, max: 100 });
+        }
+        if (body.kind !== undefined) {
+          if (!TOOL_KINDS.includes(body.kind as ToolKind)) {
+            throw new ProviderError(`Field "kind" must be one of: ${TOOL_KINDS.join(", ")}`, 400);
+          }
+          changes.kind = body.kind as ToolKind;
+        }
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        if (body.permissions !== undefined) changes.permissions = getObjectField(body, "permissions");
+        if (body.config !== undefined) changes.config = getObjectField(body, "config");
+        if (body.description !== undefined) {
+          changes.description = getString(body, "description", { max: 1000 });
+        }
+        const updated = store.updateTool(id, changes);
+        if (!updated) {
+          sendJson(res, 404, { error: `Unknown tool: ${id}` });
+          return;
+        }
+        sendJson(res, 200, updated);
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteTool(id)) {
+          sendJson(res, 404, { error: `Unknown tool: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/registry/verification-policies" && method === "GET") {
+      sendJson(res, 200, { policies: store.listVerificationPolicies() });
+      return;
+    }
+
+    if (path === "/api/registry/verification-policies" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const name = getString(body, "name", { required: true, max: 120 })!;
+      if (body.trigger !== undefined && !VERIFICATION_TRIGGERS.includes(body.trigger as VerificationTrigger)) {
+        throw new ProviderError(
+          `Field "trigger" must be one of: ${VERIFICATION_TRIGGERS.join(", ")}`,
+          400,
+        );
+      }
+      const trigger = (body.trigger as VerificationTrigger | undefined) ?? "on_request";
+      const modelRegistryId = getNullableId(body, "modelRegistryId") ?? null;
+      const reviewerAgentId = getNullableId(body, "reviewerAgentId") ?? null;
+      const allowRemoteReview = getBooleanField(body, "allowRemoteReview");
+      validateVerificationRefs(modelRegistryId, reviewerAgentId, allowRemoteReview);
+      const evidenceRequired = getBooleanField(body, "evidenceRequired");
+      const timeoutMs = getNumberField(body, "timeoutMs", { min: 100, max: 86_400_000, integer: true });
+      const notes = getString(body, "notes", { max: 4000 }) ?? "";
+      const enabled = getBooleanField(body, "enabled");
+      const created = store.createVerificationPolicy({
+        name,
+        enabled,
+        trigger,
+        modelRegistryId,
+        reviewerAgentId,
+        evidenceRequired,
+        allowRemoteReview,
+        timeoutMs: timeoutMs ?? undefined,
+        notes,
+      });
+      sendJson(res, 201, created);
+      return;
+    }
+
+    const registryVerificationMatch =
+      /^\/api\/registry\/verification-policies\/([^/]+)$/.exec(path);
+    if (registryVerificationMatch) {
+      const id = decodeParam(registryVerificationMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid verification policy id", 400);
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const existing = store.getVerificationPolicy(id);
+        if (!existing) {
+          sendJson(res, 404, { error: `Unknown verification policy: ${id}` });
+          return;
+        }
+        const changes: Parameters<ConversationStore["updateVerificationPolicy"]>[1] = {};
+        if (body.name !== undefined) {
+          changes.name = getString(body, "name", { required: true, max: 120 });
+        }
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        if (body.trigger !== undefined) {
+          if (!VERIFICATION_TRIGGERS.includes(body.trigger as VerificationTrigger)) {
+            throw new ProviderError(
+              `Field "trigger" must be one of: ${VERIFICATION_TRIGGERS.join(", ")}`,
+              400,
+            );
+          }
+          changes.trigger = body.trigger as VerificationTrigger;
+        }
+        if (body.modelRegistryId !== undefined) {
+          changes.modelRegistryId = getNullableId(body, "modelRegistryId");
+        }
+        if (body.reviewerAgentId !== undefined) {
+          changes.reviewerAgentId = getNullableId(body, "reviewerAgentId");
+        }
+        if (body.evidenceRequired !== undefined) {
+          changes.evidenceRequired = getBooleanField(body, "evidenceRequired");
+        }
+        if (body.allowRemoteReview !== undefined) {
+          changes.allowRemoteReview = getBooleanField(body, "allowRemoteReview");
+        }
+        if (body.timeoutMs !== undefined) {
+          changes.timeoutMs = getNumberField(body, "timeoutMs", {
+            min: 100,
+            max: 86_400_000,
+            integer: true,
+          }) ?? undefined;
+        }
+        if (body.notes !== undefined) {
+          changes.notes = getString(body, "notes", { max: 4000 });
+        }
+        const finalModel =
+          changes.modelRegistryId !== undefined ? changes.modelRegistryId : existing.modelRegistryId;
+        const finalAllow =
+          changes.allowRemoteReview !== undefined
+            ? changes.allowRemoteReview
+            : existing.allowRemoteReview;
+        const finalAgent =
+          changes.reviewerAgentId !== undefined
+            ? changes.reviewerAgentId
+            : existing.reviewerAgentId;
+        validateVerificationRefs(finalModel, finalAgent, finalAllow);
+        const updated = store.updateVerificationPolicy(id, changes);
+        if (!updated) {
+          sendJson(res, 404, { error: `Unknown verification policy: ${id}` });
+          return;
+        }
+        sendJson(res, 200, updated);
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteVerificationPolicy(id)) {
+          sendJson(res, 404, { error: `Unknown verification policy: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/registry/routing-rules" && method === "GET") {
+      sendJson(res, 200, { routingRules: store.listRoutingRules() });
+      return;
+    }
+
+    if (path === "/api/registry/routing-rules" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const taskType = getString(body, "taskType", { required: true, max: 80 })!;
+      const agentId = getNullableId(body, "agentId") ?? null;
+      const modelRegistryId = getNullableId(body, "modelRegistryId") ?? null;
+      validateRoutingRefs(agentId, modelRegistryId);
+      const enabled = getBooleanField(body, "enabled");
+      const notes = getString(body, "notes", { max: 1000 }) ?? "";
+      sendJson(
+        res,
+        201,
+        store.createRoutingRule({ taskType, agentId, modelRegistryId, enabled, notes }),
+      );
+      return;
+    }
+
+    const registryRoutingMatch = /^\/api\/registry\/routing-rules\/([^/]+)$/.exec(path);
+    if (registryRoutingMatch) {
+      const id = decodeParam(registryRoutingMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid routing rule id", 400);
+      if (method === "PATCH") {
+        const body = await readJsonObject(req, res);
+        if (body === null) return;
+        const changes: Parameters<ConversationStore["updateRoutingRule"]>[1] = {};
+        if (body.taskType !== undefined) {
+          changes.taskType = getString(body, "taskType", { required: true, max: 80 });
+        }
+        if (body.agentId !== undefined) changes.agentId = getNullableId(body, "agentId");
+        if (body.modelRegistryId !== undefined) {
+          changes.modelRegistryId = getNullableId(body, "modelRegistryId");
+        }
+        if (body.enabled !== undefined) changes.enabled = getBooleanField(body, "enabled");
+        if (body.notes !== undefined) changes.notes = getString(body, "notes", { max: 1000 });
+        const existing = store.getRoutingRule(id);
+        if (!existing) {
+          sendJson(res, 404, { error: `Unknown routing rule: ${id}` });
+          return;
+        }
+        validateRoutingRefs(
+          changes.agentId !== undefined ? changes.agentId : existing.agentId,
+          changes.modelRegistryId !== undefined
+            ? changes.modelRegistryId
+            : existing.modelRegistryId,
+        );
+        sendJson(res, 200, store.updateRoutingRule(id, changes));
+        return;
+      }
+      if (method === "DELETE") {
+        if (!store.deleteRoutingRule(id)) {
+          sendJson(res, 404, { error: `Unknown routing rule: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      sendJson(res, 405, { error: "Method not allowed" });
+      return;
+    }
+
+    if (path === "/api/routing/resolve" && method === "GET") {
+      const taskType = url.searchParams.get("taskType");
+      if (!taskType) throw new ProviderError('Query "taskType" is required', 400);
+      sendJson(res, 200, resolveRoute(taskType.slice(0, 80)));
+      return;
+    }
+
+    if (path === "/api/registry/orchestration" && method === "GET") {
+      sendJson(res, 200, store.getOrchestrationSettings());
+      return;
+    }
+
+    if (path === "/api/registry/orchestration" && method === "PATCH") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const changes: Parameters<ConversationStore["updateOrchestrationSettings"]>[0] = {};
+      if (body.maxParallelSessions !== undefined) {
+        changes.maxParallelSessions =
+          getNumberField(body, "maxParallelSessions", { min: 1, max: 32, integer: true }) ??
+          undefined;
+      }
+      if (body.defaultTimeoutMs !== undefined) {
+        changes.defaultTimeoutMs =
+          getNumberField(body, "defaultTimeoutMs", {
+            min: 100,
+            max: 86_400_000,
+            integer: true,
+          }) ?? undefined;
+      }
+      if (body.spendingLimitUsd !== undefined) {
+        changes.spendingLimitUsd = getNumberField(body, "spendingLimitUsd", {
+          allowNull: true,
+          min: 0,
+          max: 1_000_000,
+        });
+      }
+      sendJson(res, 200, store.updateOrchestrationSettings(changes));
+      return;
+    }
+
     // --- Dashboard ------------------------------------------------------
     if (path === "/api/dashboard" && method === "GET") {
       const usage = store.usageSummary();
@@ -671,8 +1397,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         app: "ZenAgentic",
         version: APP_VERSION,
         counts: store.dashboardCounts(),
-        providers: publicProviders(config),
+        providers: publicProviders(config).map((p) => ({
+          ...p,
+          enabled: store.getProviderConfig(p.id)?.enabled ?? true,
+        })),
         defaultProvider: config.defaultProvider,
+        orchestration: store.getOrchestrationSettings(),
         recentConversations: store.listConversations().slice(0, 5),
         recentTasks: store.listTasks().slice(0, 5),
         projects: store.listProjects().slice(0, 5),
@@ -1000,6 +1730,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    if (path === "/api/memories/context" && method === "GET") {
+      const projectId = url.searchParams.get("projectId") || null;
+      const target = url.searchParams.get("target") || "local";
+      if (target !== "local" && target !== "remote") {
+        throw new ProviderError('Query "target" must be "local" or "remote"', 400);
+      }
+      const memories = store.selectMemoryContext({ projectId, target });
+      sendJson(res, 200, { projectId, target, memories });
+      return;
+    }
+
     if (path === "/api/memories" && method === "POST") {
       const body = await readJsonObject(req, res);
       if (body === null) return;
@@ -1008,8 +1749,19 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const tags = getStringArray(body, "tags") ?? [];
       const source = getString(body, "source", { max: 240 }) ?? "";
       const projectId = getNullableId(body, "projectId") ?? null;
+      let visibility: Parameters<ConversationStore["createMemory"]>[0]["visibility"];
+      if (body.visibility !== undefined) {
+        if (!isMemoryVisibility(body.visibility)) {
+          throw new ProviderError('Field "visibility" must be one of: private, project, global', 400);
+        }
+        visibility = body.visibility;
+      }
       try {
-        sendJson(res, 201, store.createMemory({ title, content, tags, source, projectId }));
+        sendJson(
+          res,
+          201,
+          store.createMemory({ title, content, tags, source, projectId, visibility }),
+        );
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Unknown project")) {
           throw new ProviderError(err.message, 400);
@@ -1044,6 +1796,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           tags?: string[];
           source?: string;
           projectId?: string | null;
+          visibility?: "private" | "project" | "global";
         } = {};
         if (body.title !== undefined) {
           changes.title = getString(body, "title", { required: true, max: 160 });
@@ -1059,6 +1812,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         if (body.projectId !== undefined) {
           changes.projectId = getNullableId(body, "projectId");
+        }
+        if (body.visibility !== undefined) {
+          if (!isMemoryVisibility(body.visibility)) {
+            throw new ProviderError('Field "visibility" must be one of: private, project, global', 400);
+          }
+          changes.visibility = body.visibility;
         }
         try {
           const updated = store.updateMemory(id, changes);
@@ -1286,6 +2045,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 400, { error: `Unknown provider: ${providerId}` });
         return;
       }
+      if (!isProviderEnabled(provider.id)) {
+        throw new ProviderError(`Provider "${provider.id}" is disabled in the provider registry.`, 400);
+      }
+      if (!isModelEnabled(provider.id, provider.model)) {
+        throw new ProviderError(
+          `Model "${provider.id}/${provider.model}" is disabled in the model registry.`,
+          400,
+        );
+      }
+      enforceSpendingLimit();
       try {
         const result = await chat(provider, typedMessages, fetchImpl);
         recordUsageFor(store, config, result, "chat");
@@ -1446,13 +2215,26 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (!optionsData.agents.some((a) => a.id === agent)) {
         throw new ProviderError(`Agent not available: ${agent}`, 400);
       }
+      enforceSpendingLimit();
+      const orchestration = store.getOrchestrationSettings();
+      const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
+      const activeMap = asRecord(activeResp.data);
+      const activeCount = store
+        .listCodingSessions()
+        .filter((s) => Object.prototype.hasOwnProperty.call(activeMap, s.id)).length;
+      if (activeCount >= orchestration.maxParallelSessions) {
+        throw new ProviderError(
+          `Concurrency limit reached (${activeCount}/${orchestration.maxParallelSessions} active coding sessions). Wait for one to finish or increase maxParallelSessions in Settings.`,
+          429,
+        );
+      }
       const title = promptText.replace(/\s+/g, " ").trim().slice(0, 80);
       const created = await client.createSession({
         title,
         agent,
         model: { providerID: model.providerID, id: model.id },
         directory,
-        permissions: CODING_PERMISSIONS,
+        permissions: buildEffectiveCodingPermissions(),
         metadata: { zenagentic: true },
       });
       const ocSession = asRecord(created.data);
@@ -1467,6 +2249,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         modelId: model.id,
         status: "starting",
         latestPrompt: promptText,
+        timeoutMs: orchestration.defaultTimeoutMs,
       });
       try {
         await client.prompt(sessionId, promptText);
@@ -1496,26 +2279,62 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       const client = await requireOpenCodeClient();
-      const [sessionResp, activeResp, msgResp, permResp, diffResp] = await Promise.all([
+      let [sessionResp, activeResp, msgResp, permResp, diffResp] = await Promise.all([
         client.getSession(id),
         client.listActiveSessions().catch(() => ({ data: {} })),
         client.listMessages(id),
         client.listPermissions(id).catch(() => ({ data: [] })),
         client.getSessionDiff(id).catch(() => ({ data: [] })),
       ]);
-      const sessionInfo = asRecord(sessionResp.data);
-      const activeMap = asRecord(activeResp.data);
-      const active = Object.prototype.hasOwnProperty.call(activeMap, id);
-      const rawMessages: unknown[] = Array.isArray(msgResp.data) ? msgResp.data : [];
-      const rawPermissions: Array<Record<string, any>> = Array.isArray(permResp.data)
+      let sessionInfo = asRecord(sessionResp.data);
+      let activeMap = asRecord(activeResp.data);
+      let active = Object.prototype.hasOwnProperty.call(activeMap, id);
+      let rawMessages: unknown[] = Array.isArray(msgResp.data) ? msgResp.data : [];
+      let rawPermissions: Array<Record<string, any>> = Array.isArray(permResp.data)
         ? permResp.data.map((p) => asRecord(p))
         : [];
-      const status = deriveCodingStatus(
+      let status = deriveCodingStatus(
         active,
         sessionInfo,
         rawMessages,
         rawPermissions.length,
       );
+      let stopReason: string | undefined;
+      if (
+        (status === "running" || status === "waiting_approval") &&
+        stored.runStartedAt &&
+        Date.now() - Date.parse(stored.runStartedAt) > stored.timeoutMs
+      ) {
+        await client.interrupt(id).catch(() => {});
+        for (const perm of rawPermissions) {
+          const permId = String(perm.id ?? "");
+          if (permId) {
+            await client.replyPermission(id, permId, "reject", "Timed out").catch(() => {});
+          }
+        }
+        stopReason = `Timed out after ${stored.timeoutMs} ms and was interrupted.`;
+        const [s2, a2, m2, p2, d2] = await Promise.all([
+          client.getSession(id).catch(() => sessionResp),
+          client.listActiveSessions().catch(() => activeResp),
+          client.listMessages(id).catch(() => msgResp),
+          client.listPermissions(id).catch(() => ({ data: [] })),
+          client.getSessionDiff(id).catch(() => diffResp),
+        ]);
+        sessionResp = s2;
+        activeResp = a2;
+        msgResp = m2;
+        permResp = p2;
+        diffResp = d2;
+        sessionInfo = asRecord(sessionResp.data);
+        activeMap = asRecord(activeResp.data);
+        active = Object.prototype.hasOwnProperty.call(activeMap, id);
+        rawMessages = Array.isArray(msgResp.data) ? msgResp.data : [];
+        rawPermissions = Array.isArray(permResp.data)
+          ? permResp.data.map((p) => asRecord(p))
+          : [];
+        status = deriveCodingStatus(active, sessionInfo, rawMessages, rawPermissions.length);
+        if (status === "running" || status === "waiting_approval") status = "interrupted";
+      }
       const lastIdle = [...rawMessages]
         .reverse()
         .map((m) => asRecord(m))
@@ -1523,7 +2342,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const errorDetail = lastIdle?.error
         ? extractErrorMessage(lastIdle.error, "OpenCode session failed")
         : "OpenCode session failed";
-      syncCodingSession(stored, status, sessionInfo, rawPermissions, errorDetail);
+      syncCodingSession(stored, status, sessionInfo, rawPermissions, errorDetail, stopReason);
       const updated = store.getCodingSession(id) ?? stored;
       const permissions = rawPermissions.map((perm) => {
         const action = typeof perm.action === "string" ? perm.action : "";
@@ -1574,9 +2393,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const body = await readJsonObject(req, res);
       if (body === null) return;
       const text = getString(body, "text", { required: true, max: 20000 })!;
+      enforceSpendingLimit();
       const client = await requireOpenCodeClient();
       await client.prompt(id, text);
-      store.updateCodingSession(id, { status: "running", latestPrompt: text });
+      store.updateCodingSession(id, {
+        status: "running",
+        latestPrompt: text,
+        runStartedAt: new Date().toISOString(),
+      });
       sendJson(res, 200, { ok: true, id, session: store.getCodingSession(id) });
       return;
     }

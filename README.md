@@ -9,6 +9,8 @@ Lightweight, local-first AI **Mission Control** workspace with a built-in **Codi
 
 Main areas: Dashboard, Chat, **Coding Agent**, Projects, Agents, Memory, Inbox, Settings (no Prompt Studio).
 
+The architecture for universal AI orchestration is documented in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Requirements
 
 - Node.js **22.5+** (tested on Node 26.15.1, Android Termux aarch64 / Ubuntu proot). Required for the built-in `node:sqlite` module.
@@ -134,6 +136,24 @@ Responsive dark dashboard (near-black with purple/blue accents, glass-like cards
 7. **Inbox** — real application notifications (task approval/completion/failure, model/coding errors, system notices such as backup or coding-agent stop); mark read / mark all read / delete.
 8. **Settings** — read-only provider summary (never secrets), storage/export/backup, usage and estimated cost, recent errors, app info.
 
+## Universal orchestration foundation
+
+ZenAgentic keeps separate, persistent registries so providers, models, runtimes, agents, tools/plugins and verification policies are configured independently (see `GET /api/registry` and Settings):
+
+- **Providers / inference endpoints** (`provider_configs`): id, label, kind, category (`local`/`cloud`), base URL, default model, enabled flag, runtime link. API keys are never stored — only the env var name.
+- **Models** (`models`): each model has its own `enabled` flag, capabilities/settings JSON, tags (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`, …), optional USD input/output price per 1M tokens, and optional runtime. Disabling a model blocks new Chat/Test Prompt calls that use it; built-in models are seeded from provider config without overwriting your toggles.
+- **Runtimes / deployment locations** (`runtimes`): local, LAN, cloud API, self-hosted GPU, OpenCode. Seeded with local, OpenCode and cloud; custom runtimes can be created via API/UI.
+- **Agents & orchestration** (`agents`, `routing_rules`, `orchestration_settings`): per-agent provider/model selection (existing Agents page), task-specific routing rules (`planning`, `coding`, `research`, `review`, plus custom; `GET /api/routing/resolve?taskType=...`), and execution limits:
+  - `maxParallelSessions` (default 1, enforced for coding agent sessions — HTTP 429 when reached)
+  - `defaultTimeoutMs` (default 120000, enforced for coding agent sessions — interrupted when exceeded)
+  - `spendingLimitUsd` (nullable; enforced before Chat, Test Prompt and coding prompts — HTTP 402 when reached)
+- **Tools / plugins / MCP** (`tools`): each entry has its own `enabled` state, `permissions` JSON and `config` JSON. Built-in tool toggles affect new OpenCode coding sessions (disabled built-in → appended deny rule). Plugin/MCP execution is not wired to a runtime yet.
+- **Verification policies** (`verification_policies`): optional, independently switchable policies with trigger, reviewer model, evidence requirement and `allowRemoteReview` consent. Selecting a remote reviewer model requires explicit `allowRemoteReview: true`. Automatic verification execution is not implemented yet.
+
+**Memory privacy scoping:** memory entries have `visibility` = `private` | `project` | `global`. `GET /api/memories/context?projectId=...&target=local|remote` returns only entries that may be shared with a model: remote targets never receive `private` entries, and `project` entries are only included for their own project. Defaults: `project` if a project is selected, otherwise `private`.
+
+**State is never conflated:** provider configured ≠ model enabled ≠ network connected ≠ authenticated ≠ inference-ready ≠ currently running. See `ARCHITECTURE.md` for the full invariant table.
+
 ## Dashboard and model source switch
 
 - **Local / Cloud switch** changes the selected provider category and lists providers in that category with their live status:
@@ -159,7 +179,9 @@ Built on Node's built-in `node:sqlite` (`DatabaseSync`) — no native build step
   - Provider configurations **excluding secrets**
   - Usage events (provider, model, source, prompt/completion/total tokens, optional estimated USD cost)
   - Error records (provider, HTTP status, sanitized message)
-  - Coding agent session records (OpenCode session id, workspace, agent, provider/model, status, recorded token/cost totals)
+  - Coding agent session records (OpenCode session id, workspace, agent, provider/model, status, recorded token/cost totals, timeout, run start)
+  - Orchestration registries: runtimes, models, tools/plugins/MCP, verification policies, routing rules, orchestration settings
+  - Memory visibility (`private` / `project` / `global`)
 - Backup/export in Settings:
   - **Export JSON** → `GET /api/export` (human-readable snapshot, no secrets, includes coding session records)
   - **Download SQLite backup** → `GET /api/backup` (consistent `VACUUM INTO` snapshot)
@@ -223,17 +245,32 @@ The **Coding Agent** uses the models already authenticated in your running OpenC
 ```sh
 npm run build      # compile TypeScript to dist/
 npm run typecheck  # type-check only
-npm test           # build + run node:test suite (31 tests)
+npm test           # build + run node:test suite (33 tests)
 npm run dev        # build + start
 ```
 
 Test files:
-- `test/config.test.ts`, `test/providers.test.ts`, `test/server.test.ts`, `test/store.test.ts`, `test/workspace.test.ts` — existing coverage (config, provider adapters, inference checks, workspace CRUD, persistence, export/backup)
-- `test/coding.test.ts` — new coverage: permission assessment, coding ruleset, environment detection, OpenCode service discovery (loopback only), coding-session persistence, full Coding Agent API workflow against a fake OpenCode v2 server (models/agents, create session with permissions, approval once, rejection, invalid decision, resume, cancellation, usage/inbox integration, Git proxy, secret non-exposure), and unavailable-OpenCode behavior.
+- `test/config.test.ts`, `test/providers.test.ts`, `test/server.test.ts`, `test/store.test.ts`, `test/workspace.test.ts` — core config, provider adapters, inference checks, workspace CRUD, persistence, export/backup
+- `test/coding.test.ts` — permission assessment, coding ruleset, environment detection, OpenCode service discovery (loopback only), coding-session persistence, full Coding Agent API workflow against a fake OpenCode v2 server (models/agents, create session with permissions, approval once, rejection, invalid decision, resume, cancellation, usage/inbox integration, Git proxy, secret non-exposure), and unavailable-OpenCode behavior
+- `test/orchestration.test.ts` — registry seeding/CRUD/persistence, model & provider enable/disable enforcement, tool/plugin registry, verification-policy remote-consent guard, routing resolution, memory visibility scoping, spending limit (402), coding concurrency limit (429), coding timeout enforcement, tool toggle overlay on OpenCode session permissions, export without secrets.
 
 ## API
 
-Existing Mission Control endpoints: `/api/health`, `/api/providers*`, `/api/dashboard`, `/api/projects*`, `/api/tasks*`, `/api/agents*`, `/api/memories*`, `/api/inbox*`, `/api/usage`, `/api/errors`, `/api/export`, `/api/backup`, `/api/conversations*`, `/api/chat`. Coding Agent endpoints are listed above. Static files are served from `public/`.
+Existing Mission Control endpoints: `/api/health`, `/api/providers*`, `/api/dashboard`, `/api/projects*`, `/api/tasks*`, `/api/agents*`, `/api/memories*`, `/api/inbox*`, `/api/usage`, `/api/errors`, `/api/export`, `/api/backup`, `/api/conversations*`, `/api/chat`. Coding Agent endpoints are listed above.
+
+Universal orchestration registry endpoints:
+- `GET /api/registry` — full registry snapshot (providers, models, runtimes, tools, verification policies, routing rules, orchestration settings)
+- `PATCH /api/registry/providers/:id` — `{ enabled }`
+- `GET/POST /api/registry/models`, `GET/PATCH/DELETE /api/registry/models/:id`
+- `GET/POST /api/registry/runtimes`, `PATCH/DELETE /api/registry/runtimes/:id`
+- `GET/POST /api/registry/tools`, `PATCH/DELETE /api/registry/tools/:id`
+- `GET/POST /api/registry/verification-policies`, `PATCH/DELETE /api/registry/verification-policies/:id`
+- `GET/POST /api/registry/routing-rules`, `PATCH/DELETE /api/registry/routing-rules/:id`
+- `GET/PATCH /api/registry/orchestration` — `{ maxParallelSessions, defaultTimeoutMs, spendingLimitUsd }`
+- `GET /api/routing/resolve?taskType=...` — resolves routing rule → agent/model/provider and reports usability
+- `GET /api/memories/context?projectId=...&target=local|remote` — privacy-filtered memory selection
+
+Static files are served from `public/`.
 
 ## Project structure
 
@@ -249,7 +286,7 @@ ZenAgentic/
 │   ├── pricing.ts    # Optional MODEL_PRICING parser + cost estimator
 │   ├── providers.ts  # Backend registry + OpenAI-compatible/Anthropic clients
 │   ├── opencode.ts   # OpenCode v2 API client, discovery, permissions, env detection
-│   ├── store.ts      # SQLite workspace + coding-session persistence
+│   ├── store.ts      # SQLite workspace, coding-session and registry persistence
 │   └── server.ts     # HTTP server, static files, JSON API
 ├── test/
 │   ├── config.test.ts
@@ -257,19 +294,25 @@ ZenAgentic/
 │   ├── server.test.ts
 │   ├── store.test.ts
 │   ├── workspace.test.ts
-│   └── coding.test.ts
+│   ├── coding.test.ts
+│   └── orchestration.test.ts
 ├── .env.example
 ├── tsconfig.json
 ├── package.json
 ├── README.md
+├── ARCHITECTURE.md
 └── CONTINUATION.md
 ```
 
 ## Known limitations / not yet implemented
 
 - Multi-agent delegation and agent execution in the Agents page are not implemented; Coding Agent runs one OpenCode session at a time.
+- Automatic verification execution (sending evidence/test results to a separate reviewer model) is not implemented yet; only policies, consent rules and model selection storage exist.
+- Routing rules resolve configuration (`/api/routing/resolve`) but do not yet dispatch tasks automatically.
+- Plugin/MCP registry entries are stored configuration only (no plugin runtime execution yet).
 - No streaming of coding-agent events; the UI polls every 1.5 s while a session runs.
-- No CC/browser UI for editing provider settings (edit `.env` and restart).
+- Browser settings UI supports model/tool/policy toggles, orchestration limits and add forms for models, tools and policies; full browser CRUD for runtimes/routing rules is available through the API but not yet in the UI.
+- No browser UI for editing provider settings (edit `.env` and restart).
 - Coding Agent requires an already-running OpenCode service with compatible v2 API (tested with v2.7.0); it does not start OpenCode for you.
 - OpenCode shell directory inference is best effort; approvals still gate every shell command.
 - No delete/archive for saved coding sessions (sessions remain in OpenCode and ZenAgentic's list).
