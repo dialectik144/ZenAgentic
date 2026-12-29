@@ -5,7 +5,7 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest commit:** `4a23861` (`Improve OpenCode model snapshot retry and reconcile roadmap requirements`)
+- **Latest code commit:** `4a23861` (`Improve OpenCode model snapshot retry and reconcile roadmap requirements`); documentation-only continuation commits follow it on `master`
 - **Previous commits:** `e49998b` (documentation requirements in continuation), `a075162` (Mission Control completeness + orchestration invariants), `5136b67` (foundation notes), `b736de1` (repository intelligence + safe restore), `3accf57` (orchestration registries), `bf4e031` (OpenCode coding agent harness), `704be02` (Mission Control UI + persistent workspace), `306eb6e` (inference checks + conversation history), `d17701c` (rebrand + connection status), `9db8e8b` (initial v0.1 foundation)
 - **Remote:** `origin` = `https://github.com/dialectik144/ZenAgentic.git` (configured this milestone; **nothing pushed**)
 - **Remote state:** verified empty (`git ls-remote origin` no refs); GitHub API `full_name: dialectik144/ZenAgentic`, `private: false`, `default_branch: main`, `size: 0`, `pushed_at: 2026-12-29T09:15:07Z`
