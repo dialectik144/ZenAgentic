@@ -299,6 +299,9 @@ test("task review (disposable project): deterministic failing check, diff snapsh
     assert.equal(detailWithReviewer.data.reviewer.configured, true);
     assert.equal(detailWithReviewer.data.reviewer.policyId, policy.data.id);
     assert.equal(detailWithReviewer.data.reviewer.modelId, "reviewer-model");
+    assert.equal(detailWithReviewer.data.reviewer.modelRegistryId, reviewerModelRegistryId);
+    assert.equal(detailWithReviewer.data.reviewer.modelEnabled, true);
+    assert.equal(detailWithReviewer.data.reviewer.verifiedChat, false);
     assert.equal(reviewer.chatBodies.length, 0);
 
     // 1) Reviewer wrongly claims tests passed despite failed deterministic checks.
@@ -359,6 +362,9 @@ test("task review (disposable project): deterministic failing check, diff snapsh
     assert.deepEqual(valid.data.review.checks, review.checks);
     assert.deepEqual(valid.data.review.changedFiles, FAKE_DIFF);
     assert.equal(reviewer.chatBodies.length, 3);
+    for (const body of reviewer.chatBodies) {
+      assert.equal(body.model, "reviewer-model");
+    }
 
     // Reviewer did not edit project files or test results.
     assert.equal(
@@ -372,6 +378,84 @@ test("task review (disposable project): deterministic failing check, diff snapsh
       .listUsageEvents(100)
       .filter((u) => u.source === "review");
     assert.equal(reviewUsage.length, 3);
+
+    // Reviewer agent policy: resolution matches agent execution precedence
+    // (explicit override wins), and the actual request uses that model.
+    const unusedModel = await req(`${base}/api/registry/models`, "POST", {
+      providerId: "review-fixture",
+      modelId: "unused-review-model",
+      label: "unused",
+    });
+    assert.equal(unusedModel.status, 201, unusedModel.text);
+    const reviewerAgent = await req(`${base}/api/agents`, "POST", {
+      name: "Reviewer Agent Fixture",
+      role: "reviewer",
+      providerId: "review-fixture",
+      modelRegistryId: unusedModel.data.id,
+      model: "reviewer-model",
+    });
+    assert.equal(reviewerAgent.status, 201, reviewerAgent.text);
+    assert.equal(reviewerAgent.data.modelSource, "override");
+    assert.equal(reviewerAgent.data.effectiveModel, "reviewer-model");
+    await req(`${base}/api/registry/verification-policies/${policy.data.id}`, "PATCH", {
+      enabled: false,
+    });
+    const agentPolicy = await req(`${base}/api/registry/verification-policies`, "POST", {
+      name: "Agent reviewer fixture",
+      reviewerAgentId: reviewerAgent.data.id,
+      enabled: true,
+      allowRemoteReview: false,
+    });
+    assert.equal(agentPolicy.status, 201, agentPolicy.text);
+    const detailWithAgentReviewer = await req(
+      `${base}/api/coding/sessions/${sessionId}`,
+      "GET",
+    );
+    assert.equal(detailWithAgentReviewer.data.reviewer.configured, true);
+    assert.equal(detailWithAgentReviewer.data.reviewer.policyId, agentPolicy.data.id);
+    assert.equal(detailWithAgentReviewer.data.reviewer.providerId, "review-fixture");
+    assert.equal(detailWithAgentReviewer.data.reviewer.modelId, "reviewer-model");
+    assert.equal(
+      detailWithAgentReviewer.data.reviewer.modelRegistryId,
+      reviewerModelRegistryId,
+    );
+    reviewer.replies.push(JSON.stringify({ summary: "No issues found.", issues: [] }));
+    const agentReview = await req(
+      `${base}/api/coding/sessions/${sessionId}/model-review`,
+      "POST",
+    );
+    assert.equal(agentReview.status, 200, agentReview.text);
+    assert.equal(agentReview.data.ok, true);
+    assert.equal(reviewer.chatBodies.length, 4);
+    assert.equal(reviewer.chatBodies[3].model, "reviewer-model");
+    assert.equal(agentReview.data.review.modelReview.modelRegistryId, reviewerModelRegistryId);
+    assert.equal(agentReview.data.review.modelReview.modelId, "reviewer-model");
+
+    // Free readiness preflight rejects an unlisted reviewer model before any
+    // inference call (no tokens spent, no fake chat request made).
+    const unlistedModel = await req(`${base}/api/registry/models`, "POST", {
+      providerId: "review-fixture",
+      modelId: "unlisted-review-model",
+      label: "unlisted",
+    });
+    assert.equal(unlistedModel.status, 201, unlistedModel.text);
+    await req(`${base}/api/registry/verification-policies/${agentPolicy.data.id}`, "PATCH", {
+      enabled: false,
+    });
+    const unlistedPolicy = await req(`${base}/api/registry/verification-policies`, "POST", {
+      name: "Unlisted reviewer fixture",
+      modelRegistryId: unlistedModel.data.id,
+      enabled: true,
+      allowRemoteReview: false,
+    });
+    assert.equal(unlistedPolicy.status, 201, unlistedPolicy.text);
+    const unlistedAttempt = await req(
+      `${base}/api/coding/sessions/${sessionId}/model-review`,
+      "POST",
+    );
+    assert.equal(unlistedAttempt.status, 400);
+    assert.match(unlistedAttempt.data.error, /not listed by its provider.*no review call/i);
+    assert.equal(reviewer.chatBodies.length, 4);
 
     // Review state persists in the SQLite review_json column across reopen.
     const fileDb = join(dir, "persist.db");
@@ -453,4 +537,6 @@ test("task review UI (source checks, not rendered): shows diff, checks and revie
   assert.match(app, /Review response rejected\./);
   assert.match(app, /\/api\/coding\/sessions\/\$\{encodeURIComponent\(sessionId\)\}\/checks/);
   assert.match(app, /\/api\/coding\/sessions\/\$\{encodeURIComponent\(sessionId\)\}\/model-review/);
+  assert.match(app, /Check reviewer connection/);
+  assert.match(app, /\/api\/models\/\$\{encodeURIComponent\(modelRegistryId\)\}\/check/);
 });

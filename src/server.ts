@@ -872,18 +872,70 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
-  const enrichAgent = (agent: ReturnType<ConversationStore["getAgent"]> & object) => {
+  function resolveAgentModelConfig(agent: Agent) {
     const registryModel = agent.modelRegistryId ? store.getModel(agent.modelRegistryId) : null;
-    const provider = store.getProviderConfig(registryModel?.providerId ?? agent.providerId);
+    if (agent.model.length > 0) {
+      return {
+        mode: "override" as const,
+        providerId: agent.providerId,
+        modelId: agent.model,
+        registryModel,
+        provider: store.getProviderConfig(agent.providerId),
+      };
+    }
+    if (registryModel) {
+      return {
+        mode: "registry" as const,
+        providerId: registryModel.providerId,
+        modelId: registryModel.modelId,
+        registryModel,
+        provider: store.getProviderConfig(registryModel.providerId),
+      };
+    }
+    const provider = store.getProviderConfig(agent.providerId);
+    return {
+      mode: "provider-default" as const,
+      providerId: agent.providerId,
+      modelId: provider?.model ?? "",
+      registryModel,
+      provider,
+    };
+  }
+
+  const enrichAgent = (agent: ReturnType<ConversationStore["getAgent"]> & object) => {
+    const selected = resolveAgentModelConfig(agent);
+    const registryModel = selected.registryModel;
+    const provider = selected.provider;
+    const resolvedProvider = provider ? resolveProvider(provider.id) : null;
     const runtime = agent.runtimeId ? store.getRuntime(agent.runtimeId) : null;
+    const effectiveModelRecord =
+      selected.mode === "override"
+        ? (store
+            .listModels()
+            .find((m) => m.providerId === selected.providerId && m.modelId === selected.modelId) ??
+          null)
+        : registryModel;
     return {
       ...agent,
-      providerLabel: provider ? provider.label : agent.providerId,
+      providerLabel: provider ? provider.label : selected.providerId,
       runtime: runtime
         ? { id: runtime.id, name: runtime.name, kind: runtime.kind, enabled: runtime.enabled }
         : null,
-      effectiveModel:
-        registryModel?.modelId ?? (agent.model.length > 0 ? agent.model : (provider?.model ?? "")),
+      effectiveProviderId: selected.providerId,
+      effectiveModel: selected.modelId,
+      modelSource: selected.mode,
+      modelReadiness: {
+        registryModelId: effectiveModelRecord?.id ?? null,
+        modelKnown: Boolean(effectiveModelRecord),
+        modelEnabled: effectiveModelRecord ? effectiveModelRecord.enabled : null,
+        verifiedChat: effectiveModelRecord
+          ? effectiveModelRecord.verifiedCapabilities?.chat === true
+          : null,
+        lastVerifiedAt: effectiveModelRecord?.lastVerifiedAt ?? null,
+        providerKnown: Boolean(provider),
+        providerEnabled: provider ? provider.enabled : null,
+        providerConfigured: resolvedProvider ? resolvedProvider.available : null,
+      },
       registryModel: registryModel
         ? {
             id: registryModel.id,
@@ -1210,16 +1262,20 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           policy,
         );
       }
-      if (agent.modelRegistryId) {
-        model = store.getModel(agent.modelRegistryId);
+      const agentSelection = resolveAgentModelConfig(agent);
+      if (agentSelection.mode === "registry" && agentSelection.registryModel) {
+        model = agentSelection.registryModel;
       } else {
-        const agentProvider = resolveProvider(agent.providerId);
-        const modelId = agent.model || agentProvider?.model || "";
+        const agentProvider = resolveProvider(agentSelection.providerId);
+        const modelId = agentSelection.modelId || agentProvider?.model || "";
         if (modelId) {
           model =
             store
               .listModels()
-              .find((m) => m.providerId === agent.providerId && m.modelId === modelId) ?? null;
+              .find(
+                (m) =>
+                  m.providerId === agentSelection.providerId && m.modelId === modelId,
+              ) ?? null;
         }
       }
       if (!model) {
@@ -1282,7 +1338,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       message: `Reviewer configured: ${label} (${model.providerId}/${model.modelId}) via policy "${policy.name}"${locationClass !== "local" ? ` · ${locationClass}; remote review explicitly allowed` : ""}.`,
       policyId: policy.id,
       policyName: policy.name,
-      modelRegistryId: policy.modelRegistryId,
+      modelRegistryId: model.id,
       providerId: model.providerId,
       modelId: model.modelId,
       label,
@@ -1303,6 +1359,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       locationClass: selection.locationClass,
       allowRemoteReview: selection.allowRemoteReview,
       message: selection.message,
+      ...(selection.configured
+        ? {
+            modelEnabled: selection.model.enabled,
+            verifiedChat: selection.model.verifiedCapabilities?.chat === true,
+            lastVerifiedAt: selection.model.lastVerifiedAt,
+          }
+        : {}),
     };
   }
 
@@ -2271,42 +2334,45 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     // falls back to a live free/default OpenCode model, and the source is
     // recorded in the task history (context_selected event below).
     let modelSource = "default fallback (no model pinned)";
-    const registryModel = agent.modelRegistryId ? store.getModel(agent.modelRegistryId) : null;
+    const agentSelection = resolveAgentModelConfig(agent);
+    const registryModel = agentSelection.registryModel;
     if (agent.modelRegistryId && !registryModel) {
       return {
         ok: false,
         error: `Assigned registry model "${agent.modelRegistryId}" no longer exists; update the agent assignment (no substitute model was used)`,
       };
     }
-    // An explicit model override is an OpenCode-shaped pin and is strict.
-    // A registry assignment pins execution only when its provider is one
-    // OpenCode actually offers in this workspace; ZenAgentic-only registry
-    // providers are saved configuration for chat/routing, not OpenCode —
-    // execution then uses the recorded default fallback below (never a
-    // silent swap of a pinned OpenCode model).
+    // Precedence matches enrichAgent/UI: a non-empty explicit model override
+    // wins; otherwise a registry assignment pins execution when its provider
+    // is offered by OpenCode. ZenAgentic-only registry providers are saved
+    // configuration for chat/routing, so OpenCode execution records the
+    // documented default fallback instead of silently substituting a pin.
+    const hasOverride = agentSelection.mode === "override";
     const liveProviders = new Set(optionsData.models.map((m) => m.providerID));
-    const registryPinApplies = Boolean(registryModel && liveProviders.has(registryModel.providerId));
-    if (registryModel && registryPinApplies && !registryModel.enabled) {
+    const registryPinApplies = Boolean(
+      !hasOverride && registryModel && liveProviders.has(registryModel.providerId),
+    );
+    if (!hasOverride && registryModel && registryPinApplies && !registryModel.enabled) {
       return {
         ok: false,
         error: `Assigned registry model "${registryModel.label}" (${registryModel.providerId}/${registryModel.modelId}) is disabled; enable it or change the assignment (no substitute model was used)`,
       };
     }
-    if (registryModel && !registryPinApplies && !agent.model) {
+    if (!hasOverride && registryModel && !registryPinApplies) {
       modelSource = "registry assignment not offered by OpenCode runtime here; default fallback used";
     }
-    const pinnedProvider = agent.model ? agent.providerId : registryPinApplies ? registryModel!.providerId : null;
-    const pinnedModel = agent.model || (registryPinApplies ? registryModel!.modelId : null);
+    const pinnedProvider = hasOverride ? agentSelection.providerId : registryPinApplies ? registryModel!.providerId : null;
+    const pinnedModel = hasOverride ? agentSelection.modelId : registryPinApplies ? registryModel!.modelId : null;
     if (pinnedProvider && pinnedModel) {
       model =
         optionsData.models.find(
           (m) => m.providerID === pinnedProvider && m.id === pinnedModel,
         ) ?? null;
-      modelSource = agent.model ? "model override" : "registry model assignment";
+      modelSource = hasOverride ? "model override" : "registry model assignment";
       if (!model) {
         return {
           ok: false,
-          error: `Assigned ${agent.model ? "configured" : "registry"} model "${pinnedProvider}/${pinnedModel}" is not available in workspace ${workspace} (not offered by OpenCode here; no substitute model was used)`,
+          error: `Assigned ${hasOverride ? "configured" : "registry"} model "${pinnedProvider}/${pinnedModel}" is not available in workspace ${workspace} (not offered by OpenCode here; no substitute model was used)`,
         };
       }
     } else if (agent.providerId) {
@@ -2932,22 +2998,68 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         sendJson(res, 404, { error: `Unknown provider: ${providerId}` });
         return;
       }
+      // Optional selected registry model: checks/inference/readiness run
+      // against this exact model instead of the provider's default model.
+      let actionBody: Record<string, unknown> = {};
+      if (method === "POST") {
+        const parsed = await readJsonObject(req, res, true);
+        if (parsed === null) return;
+        actionBody = parsed;
+      }
+      const requestedModelRegistryId =
+        getNullableId(actionBody, "modelRegistryId") ??
+        (url.searchParams.get("modelRegistryId") || null);
+      let selectedModelRecord: ModelRecord | null = null;
+      let selectedModelId = provider.model;
+      if (requestedModelRegistryId) {
+        const rm = store.getModel(requestedModelRegistryId);
+        if (!rm) {
+          throw new ProviderError(
+            `Unknown model profile: ${requestedModelRegistryId}`,
+            400,
+          );
+        }
+        if (rm.providerId !== provider.id) {
+          throw new ProviderError(
+            `Model "${rm.id}" belongs to provider "${rm.providerId}", not "${provider.id}"`,
+            400,
+          );
+        }
+        if (!rm.enabled) {
+          throw new ProviderError(
+            `Model "${provider.id}/${rm.modelId}" is disabled in the model registry.`,
+            400,
+          );
+        }
+        selectedModelRecord = rm;
+        selectedModelId = rm.modelId;
+      }
+      const actionProvider = { ...provider, model: selectedModelId };
+      const actionModelRecord =
+        selectedModelRecord ?? store.findModel(provider.id, selectedModelId);
+      const modelFields = {
+        providerId: provider.id,
+        model: selectedModelId,
+        modelRegistryId: selectedModelRecord?.id ?? null,
+      };
       if (action === "infer") {
-        if (!provider.available) {
-          sendJson(res, 200, await testProviderInference(toProviderConfig(provider), fetchImpl));
+        if (!actionProvider.available) {
+          sendJson(res, 200, {
+            ...(await testProviderInference(toProviderConfig(actionProvider), fetchImpl)),
+            ...modelFields,
+          });
           return;
         }
         if (!isProviderEnabled(provider.id)) {
           throw new ProviderError(`Provider "${provider.id}" is disabled in the provider registry.`, 400);
         }
-        if (!isModelEnabled(provider.id, provider.model)) {
+        if (!isModelEnabled(provider.id, selectedModelId)) {
           throw new ProviderError(
-            `Model "${provider.id}/${provider.model}" is disabled in the model registry.`,
+            `Model "${provider.id}/${selectedModelId}" is disabled in the model registry.`,
             400,
           );
         }
-        const modelRecord = store.findModel(provider.id, provider.model);
-        const price = resolveModelPrice(modelRecord, provider.model, config.pricing);
+        const price = resolveModelPrice(actionModelRecord, selectedModelId, config.pricing);
         const requestId = randomUUID();
         const settings = store.getOrchestrationSettings();
         const reservation = estimateReservationUsd(price, 34, 8);
@@ -2957,18 +3069,21 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           settings,
           reservedUsd: reservation,
           requestKey: requestId,
-          modelLabel: `${provider.id}/${provider.model}`,
+          modelLabel: `${provider.id}/${selectedModelId}`,
         });
         const inferStartedAt = Date.now();
         try {
-          const result = await testProviderInference(toProviderConfig(provider), fetchImpl);
+          const result = await testProviderInference(
+            toProviderConfig(actionProvider),
+            fetchImpl,
+          );
           if (result.status === "inference-ready") {
             recordUsageFor(
               store,
               config,
               {
                 provider: provider.id,
-                model: provider.model,
+                model: selectedModelId,
                 reply: result.reply ?? "",
                 ...(result.usage ? { usage: result.usage } : {}),
               },
@@ -2976,15 +3091,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
                 source: "inference-test",
                 requestId,
                 price,
-                modelRecord,
-                configuredModelId: provider.model,
+                modelRecord: actionModelRecord,
+                configuredModelId: selectedModelId,
                 latencyMs: Date.now() - inferStartedAt,
               },
             );
           } else if (result.status === "error" || result.status === "disconnected") {
-            recordProviderFailure(store, provider.id, 502, result.message, provider.model);
+            recordProviderFailure(store, provider.id, 502, result.message, selectedModelId);
           }
-          sendJson(res, 200, result);
+          sendJson(res, 200, { ...result, ...modelFields });
         } finally {
           budgetTracker.release(requestId);
         }
@@ -2993,7 +3108,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (action === "discovered-models") {
         if (method !== "GET") throw new ProviderError("Method not allowed", 405);
         const startedAt = Date.now();
-        const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+        const status = await testProviderConnection(
+          toProviderConfig(actionProvider),
+          fetchImpl,
+        );
         const registryModels = store.listModels().filter((m) => m.providerId === provider.id);
         const discovered = (status.availableModels ?? []).map((modelId) => {
           const rec = registryModels.find((m) => m.modelId === modelId);
@@ -3018,20 +3136,25 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           modelAvailable: status.modelAvailable,
           message: status.message,
           models: discovered,
+          model: selectedModelId,
+          modelRegistryId: selectedModelRecord?.id ?? null,
         });
         return;
       }
       if (action === "readiness") {
         const startedAt = Date.now();
-        const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+        const status = await testProviderConnection(
+          toProviderConfig(actionProvider),
+          fetchImpl,
+        );
         sendJson(res, 200, {
-          providerId: provider.id,
           label: provider.label,
           locationClass: effectiveLocationClass(provider, provider.runtime),
           runtimeId: provider.runtimeId,
           enabled: provider.enabled,
           available: provider.available,
           latencyMs: Date.now() - startedAt,
+          ...modelFields,
           ...status,
           // Readiness here is a free connection/model check only; inferenceReady
           // stays false until a real Test Prompt reply (see /infer).
@@ -3039,7 +3162,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         });
         return;
       }
-      sendJson(res, 200, await testProviderConnection(toProviderConfig(provider), fetchImpl));
+      const status = await testProviderConnection(
+        toProviderConfig(actionProvider),
+        fetchImpl,
+      );
+      sendJson(res, 200, { ...status, ...modelFields });
       return;
     }
 
@@ -4966,12 +5093,20 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       const runtimeId = parseAgentRuntimeId(body) ?? null;
       const runtime = runtimeId ? store.getRuntime(runtimeId) : null;
+      const explicitProviderId = getString(body, "providerId", { max: 80 });
+      const explicitModel = getString(body, "model", { max: 120 }) ?? "";
       const providerId =
-        getString(body, "providerId", { max: 80 }) ??
-        registryModel?.providerId ??
-        (runtime?.kind === "opencode" ? "opencode" : "local-qwen");
+        explicitModel.length > 0
+          ? explicitProviderId ??
+            registryModel?.providerId ??
+            (runtime?.kind === "opencode" ? "opencode" : "local-qwen")
+          : registryModel?.providerId ??
+            explicitProviderId ??
+            (runtime?.kind === "opencode" ? "opencode" : "local-qwen");
       validateAgentProvider(providerId, runtimeId);
-      const model = getString(body, "model", { max: 120 }) ?? registryModel?.modelId ?? "";
+      // Selecting a registry model does not copy its id into the explicit
+      // override field: override stays empty so execution/source labels agree.
+      const model = explicitModel.length > 0 ? explicitModel : "";
       const permissions = getStringArray(body, "permissions") ?? [];
       const toolPermissions = parseToolPermissionsBody(body) ?? {};
       const projectIds = parseAgentProjectIds(body) ?? [];
@@ -5070,8 +5205,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
               throw new ProviderError(`Unknown model profile: ${modelRegistryId}`, 400);
             }
             changes.modelRegistryId = modelRegistryId;
-            if (body.providerId === undefined) changes.providerId = registryModel.providerId;
-            if (body.model === undefined) changes.model = registryModel.modelId;
+            const finalOverride =
+              body.model !== undefined ? (getString(body, "model", { max: 120 }) ?? "") : "";
+            // A registry selection without an explicit non-empty override wins:
+            // clear any stale override and pin its provider.
+            if (finalOverride.length === 0) {
+              changes.model = "";
+              changes.providerId = registryModel.providerId;
+            }
           } else {
             changes.modelRegistryId = null;
           }
@@ -6253,6 +6394,22 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           409,
         );
       }
+      const provider = { ...selection.provider, model: selection.model.modelId };
+      // Free readiness preflight of the exact reviewer model before any
+      // inference request (no tokens spent; clear rejection if unavailable).
+      const readiness = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+      if (!readiness.connected) {
+        throw new ProviderError(
+          `Reviewer model "${selection.providerId}/${selection.modelId}" is unavailable: provider is disconnected (${readiness.message})`,
+          400,
+        );
+      }
+      if (readiness.modelAvailable === false) {
+        throw new ProviderError(
+          `Reviewer model "${selection.providerId}/${selection.modelId}" is not listed by its provider (no review call was made). ${readiness.message}`,
+          400,
+        );
+      }
       const messages = buildReviewMessages({
         sessionTitle: stored.title,
         directory: stored.directory,
@@ -6260,7 +6417,6 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         checks: review.checks,
         checksStatus: review.checksStatus,
       });
-      const provider = { ...selection.provider, model: selection.model.modelId };
       const price = resolveModelPrice(selection.model, selection.model.modelId, config.pricing);
       const promptChars = messages.reduce((n, m) => n + m.content.length, 0);
       const reservation = estimateReservationUsd(

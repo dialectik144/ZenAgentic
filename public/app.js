@@ -133,6 +133,7 @@ const state = {
     gitDiff: null,
     gitDiffMode: "working",
     reviewBusy: null,
+    reviewerCheck: null,
   },
 };
 
@@ -350,9 +351,11 @@ function updateGlobalProviderBadge() {
     globalProviderBadge.textContent = "No provider configured";
     return;
   }
-  const status = state.providerStatuses[provider.id];
+  const status = activeChatStatusFor(provider);
   const label = status ? statusLabel(status.status) : "Not checked";
-  globalProviderBadge.innerHTML = `<span class="dot ${statusDotClass(status?.status)}"></span>${esc(provider.label)} · ${esc(label)}`;
+  const registryModel = state.view === "chat" ? selectedChatRegistryModel() : null;
+  const modelLabel = registryModel ? ` / ${registryModel.modelId}` : "";
+  globalProviderBadge.innerHTML = `<span class="dot ${statusDotClass(status?.status)}"></span>${esc(provider.label)}${esc(modelLabel)} · ${esc(label)}`;
 }
 
 function updateSidebarStatus() {
@@ -362,8 +365,9 @@ function updateSidebarStatus() {
     sidebarStatusDot.className = "dot muted";
     return;
   }
-  const status = state.providerStatuses[provider.id];
-  sidebarProvider.textContent = `${provider.label} · ${status ? statusLabel(status.status) : "Not checked"}`;
+  const status = activeChatStatusFor(provider);
+  const registryModel = state.view === "chat" ? selectedChatRegistryModel() : null;
+  sidebarProvider.textContent = `${provider.label}${registryModel ? ` / ${registryModel.modelId}` : ""} · ${status ? statusLabel(status.status) : "Not checked"}`;
   sidebarStatusDot.className = `dot ${statusDotClass(status?.status)}`;
 }
 
@@ -1239,6 +1243,15 @@ function selectedChatRegistryModel() {
   return (state.registryModels || []).find((m) => m.id === id && m.enabled) || null;
 }
 
+function providerStatusKey(providerId, registryModelId) {
+  return registryModelId ? `${providerId}::model:${registryModelId}` : providerId;
+}
+
+function activeChatStatusFor(provider) {
+  const registryModel = state.view === "chat" ? selectedChatRegistryModel() : null;
+  return state.providerStatuses[providerStatusKey(provider.id, registryModel?.id)] || null;
+}
+
 function chatRegistryModelOptionsHtml() {
   const enabled = (state.registryModels || []).filter((m) => m.enabled);
   const opts = enabled
@@ -1305,7 +1318,8 @@ function renderChat() {
           <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
           come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
           the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
-          sends a tiny real prompt to confirm the model can answer.
+          sends a tiny real prompt to confirm the model can answer. Both checks and chat use the
+          selected registry model when one is chosen, otherwise the provider default model.
         </p>
       </div>
 
@@ -1340,7 +1354,8 @@ function renderChat() {
   if (input) input.focus();
   const provider = selectedProvider();
   if (provider) {
-    const current = state.providerStatuses[provider.id];
+    const registryModel = selectedChatRegistryModel();
+    const current = state.providerStatuses[providerStatusKey(provider.id, registryModel?.id)];
     if (!current || current.status === "checking") {
       void runChatCheck("test");
     }
@@ -1364,7 +1379,7 @@ function updateChatConnectionDom() {
   else if (provider.hasApiKey) keyEl.textContent = `API key provided (${provider.apiKeyEnv})`;
   else keyEl.textContent = `Missing — add ${provider.apiKeyEnv} to .env`;
 
-  const status = state.providerStatuses[provider.id];
+  const status = state.providerStatuses[providerStatusKey(provider.id, registryModel?.id)];
   const badge = document.getElementById("statusBadge");
   badge.textContent = status ? statusLabel(status.status) : "Not checked";
   badge.className = `status ${status ? status.status : "checking"}`;
@@ -1375,7 +1390,9 @@ function updateChatConnectionDom() {
   const registrySelect = document.getElementById("chatRegistryModel");
   if (registrySelect) registrySelect.value = registryModel ? registryModel.id : "";
   const msg = document.getElementById("connMessage");
-  msg.textContent = status ? status.message || "" : "";
+  msg.textContent = status
+    ? `${status.message || ""}${status.model ? ` (checked model: ${status.model})` : ""}`
+    : "";
   msg.className = `conn-message ${status ? status.status : ""}`;
 
   const providerSelect = document.getElementById("provider");
@@ -1407,10 +1424,15 @@ function setChatBusy(value) {
 async function runChatCheck(action) {
   const provider = selectedProvider();
   if (!provider) return;
+  const registryModel = selectedChatRegistryModel();
+  const statusKey = providerStatusKey(provider.id, registryModel?.id);
+  const checkedModel = registryModel ? registryModel.modelId : provider.model;
   const token = ++state.chat.checkToken;
   state.chat.testing = true;
-  state.providerStatuses[provider.id] = {
+  state.providerStatuses[statusKey] = {
     id: provider.id,
+    model: checkedModel,
+    modelRegistryId: registryModel ? registryModel.id : null,
     status: "checking",
     connected: false,
     authenticated: false,
@@ -1422,16 +1444,19 @@ async function runChatCheck(action) {
   try {
     const data = await api(`/api/providers/${encodeURIComponent(provider.id)}/${action}`, {
       method: "POST",
+      ...(registryModel ? { body: { modelRegistryId: registryModel.id } } : {}),
     });
     if (token !== state.chat.checkToken) return;
-    state.providerStatuses[provider.id] = data;
+    state.providerStatuses[statusKey] = data;
     if (action === "infer" && (data.status === "error" || data.status === "disconnected")) {
       await refreshInboxBadge();
     }
   } catch (err) {
     if (token !== state.chat.checkToken) return;
-    state.providerStatuses[provider.id] = {
+    state.providerStatuses[statusKey] = {
       id: provider.id,
+      model: checkedModel,
+      modelRegistryId: registryModel ? registryModel.id : null,
       status: "error",
       connected: false,
       authenticated: false,
@@ -1500,15 +1525,18 @@ async function sendChatMessage() {
       meta: `${data.provider} · ${data.model}`,
     };
     state.chat.history.push({ role: "assistant", content: data.reply });
-    state.providerStatuses[provider.id] = {
-      ...(state.providerStatuses[provider.id] || {}),
+    const statusKey = providerStatusKey(provider.id, registryModel?.id);
+    state.providerStatuses[statusKey] = {
+      ...(state.providerStatuses[statusKey] || {}),
       id: provider.id,
+      model: registryModel ? registryModel.modelId : data.model,
+      modelRegistryId: registryModel ? registryModel.id : null,
       status: "inference-ready",
       connected: true,
       authenticated: true,
       modelAvailable: true,
       inferenceReady: true,
-      message: "Inference ready. The last message was answered successfully.",
+      message: `Inference ready. ${data.provider} · ${data.model} answered the last message.`,
     };
     renderChatMessagesDom();
     updateChatConnectionDom();
@@ -2151,6 +2179,45 @@ function bindProjectsEvents() {
 // Agents
 // ---------------------------------------------------------------------------
 
+function agentModelLine(a) {
+  const source =
+    a.modelSource === "override"
+      ? "explicit override"
+      : a.modelSource === "registry"
+        ? "registry assignment"
+        : "provider default";
+  const read = a.modelReadiness || {};
+  const parts = [];
+  if (a.registryModel && a.modelSource !== "registry") {
+    parts.push(`saved registry model: ${a.registryModel.label} (${a.registryModel.providerId}/${a.registryModel.modelId}, inactive while override is set)`);
+  }
+  const openCodeSelected =
+    a.effectiveProviderId === "opencode" &&
+    (!a.runtime || a.runtime.kind === "opencode");
+  if (openCodeSelected) {
+    parts.push("OpenCode live model availability is checked when the task executes");
+  } else if (read.registryModelId || read.providerKnown) {
+    if (read.registryModelId) {
+      parts.push(
+        `model ${read.modelEnabled ? "enabled" : read.modelEnabled === false ? "disabled" : "unknown"}`,
+        `provider ${read.providerKnown ? (read.providerEnabled ? "enabled" : "disabled") : "unknown"}`,
+        `provider configured: ${read.providerConfigured ? "yes" : read.providerConfigured === false ? "no" : "unknown"}`,
+        `verified chat: ${read.verifiedChat ? "yes" : "no"}`,
+      );
+    } else {
+      parts.push(
+        `provider configured: ${read.providerConfigured ? "yes" : read.providerConfigured === false ? "no" : "unknown"}`,
+      );
+    }
+  } else if (!read.providerKnown) {
+    parts.push("provider not in the ZenAgentic provider registry; availability is checked at execution");
+  }
+  if (a.runtime && a.runtime.kind !== "opencode") {
+    parts.push("this runtime is configuration-only; only OpenCode executes tasks");
+  }
+  return `${esc(a.effectiveModel || "provider default")} (${esc(source)})${a.registryModel && a.modelSource === "registry" ? ` · registry: ${esc(a.registryModel.label)}` : ""}${parts.length ? `<div class="small muted">${esc(parts.join(" · "))}</div>` : ""}`;
+}
+
 function renderAgents() {
   const editing = state.editing.agentId ? state.agents.find((a) => a.id === state.editing.agentId) : null;
   const selectedProviderId = editing?.providerId || state.selectedProviderId;
@@ -2222,11 +2289,12 @@ function renderAgents() {
           <div class="field">
             <label for="agentRegistryModel">Registered model (optional)</label>
             <select id="agentRegistryModel">${registryModelOptions}</select>
-            <span class="hint">Saved assignment: execution pins this provider/model and fails if unavailable — it never substitutes another model.</span>
+            <span class="hint">Selected registry model wins when the override below is empty. Choosing a registry model clears the override and sets its provider; execution pins it and fails if unavailable — never substitutes another model.</span>
           </div>
           <div class="field">
             <label for="agentModel">Model / OpenCode model id override</label>
             <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="e.g. deepseek-v4.1-flash-free or leave empty" />
+            <span class="hint">A non-empty override takes precedence over a saved registry model; typing an override clears the registry selection.</span>
           </div>
           <div class="field">
             <label for="agentMemoryAccess">Memory access</label>
@@ -2298,7 +2366,7 @@ function renderAgents() {
               <dt>Purpose</dt><dd>${esc(a.purpose || "—")}</dd>
               <dt>Runtime</dt><dd>${a.runtime ? `${esc(a.runtime.name)} (${esc(a.runtime.kind)})` : "runtime-opencode (default)"}</dd>
               <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
-              <dt>Model</dt><dd>${esc(a.effectiveModel || "provider default")} ${a.registryModel ? `(registry: ${esc(a.registryModel.label)})` : a.model ? "(override)" : "(provider default)"}</dd>
+              <dt>Model</dt><dd>${agentModelLine(a)}</dd>
               <dt>Memory</dt><dd>${esc(a.memoryAccess || "project")}${(a.projectIds || []).length > 0 ? ` · projects: ${esc(a.projectIds.join(", "))}` : " · any project"}</dd>
               <dt>Budgets</dt><dd>context: ${a.contextBudget === null || a.contextBudget === undefined ? "default 4000" : esc(a.contextBudget)} · spend: ${a.spendingLimitUsd === null || a.spendingLimitUsd === undefined ? "inherit" : "$" + esc(a.spendingLimitUsd)} · concurrency: ${esc(a.maxConcurrency ?? 1)}</dd>
               <dt>Tool permissions</dt><dd>${
@@ -2314,9 +2382,9 @@ function renderAgents() {
               } <span class="muted">(descriptive only — not enforced)</span></dd>
               <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode"
                 ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it"
-                : a.registryModel
+                : a.modelSource === "registry"
                   ? `Registry model pins execution when its provider is offered by OpenCode (fails clearly if disabled/unavailable, no substitute); otherwise it is chat/routing configuration and OpenCode execution falls back, recorded in task history`
-                  : a.model
+                  : a.modelSource === "override"
                     ? "Model override applies at execution; it must be offered by OpenCode or the run fails (no substitute)"
                     : "No model pinned — execution picks a live free/default OpenCode model and records the choice in task history"}</dd>
             </dl>
@@ -2336,6 +2404,30 @@ function renderAgents() {
 
 function bindAgentsEvents() {
   const form = document.getElementById("agentForm");
+  const registrySelect = document.getElementById("agentRegistryModel");
+  const providerSelect = document.getElementById("agentProvider");
+  const modelInput = document.getElementById("agentModel");
+  if (registrySelect && providerSelect && modelInput) {
+    registrySelect.addEventListener("change", () => {
+      const model = (state.registryModels || []).find((m) => m.id === registrySelect.value);
+      if (!model) return;
+      if (![...providerSelect.options].some((o) => o.value === model.providerId)) {
+        const opt = document.createElement("option");
+        opt.value = model.providerId;
+        opt.textContent = model.providerId;
+        providerSelect.appendChild(opt);
+      }
+      providerSelect.value = model.providerId;
+      modelInput.value = "";
+    });
+    modelInput.addEventListener("input", () => {
+      if (modelInput.value.trim()) registrySelect.value = "";
+    });
+    providerSelect.addEventListener("change", () => {
+      const model = (state.registryModels || []).find((m) => m.id === registrySelect.value);
+      if (model && model.providerId !== providerSelect.value) registrySelect.value = "";
+    });
+  }
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const toolPermissions = {};
@@ -4273,6 +4365,7 @@ async function fetchCodingDetail(id, opts = {}) {
     if (prevId !== id) {
       state.coding.gitStatus = null;
       state.coding.gitDiff = null;
+      state.coding.reviewerCheck = null;
     }
     if (data.session) {
       const idx = state.coding.sessions.findIndex((s) => s.id === data.session.id);
@@ -4703,14 +4796,39 @@ function codingModelReviewHtml(detail, review, hasChecks) {
       ${review?.modelReview ? codingModelReviewResultHtml(review.modelReview) : ""}`;
   }
   const modelReview = review?.modelReview || null;
+  const check = state.coding.reviewerCheck;
+  const checkMatches = check && check.modelRegistryId === reviewer.modelRegistryId ? check : null;
+  const checkBusy = state.coding.reviewBusy === "reviewer-check";
+  const modelState = [
+    reviewer.modelEnabled === false ? "model disabled" : null,
+    reviewer.verifiedChat ? "verified chat: yes" : "verified chat: no",
+    reviewer.lastVerifiedAt ? `last verified ${formatDate(reviewer.lastVerifiedAt)}` : null,
+  ].filter(Boolean).join(" · ");
+  const checkHtml = checkMatches
+    ? `<div class="notice" style="margin-top:0.35rem">
+        <strong>Reviewer connection check: ${esc(statusLabel(checkMatches.status.status))}</strong>
+        <div class="item-meta">
+          <span class="status ${esc(checkMatches.status.status)}">${esc(statusLabel(checkMatches.status.status))}</span>
+          <span>network: ${checkMatches.status.connected ? "reachable" : "not reachable"}</span>
+          <span>credentials: ${checkMatches.status.status === "unconfigured" ? "not configured" : checkMatches.status.authenticated ? "accepted" : "not accepted"}</span>
+          <span>model ${esc(reviewer.modelId)}: ${checkMatches.status.modelAvailable === true ? "listed" : checkMatches.status.modelAvailable === false ? "not listed" : "not checked"}</span>
+          <span>inference: not tested by this check</span>
+        </div>
+        <div class="small muted">${esc(checkMatches.status.message || "")}</div>
+      </div>`
+    : "";
   return `
     <div class="row spread" style="align-items:flex-start;gap:0.6rem">
       <div>
         <strong>Independent model review</strong>
-        <div class="small muted">${esc(reviewer.message || "")}</div>
+        <div class="small muted">${esc(reviewer.message || "")}${modelState ? ` · ${esc(modelState)}` : ""}</div>
       </div>
-      <button type="button" class="btn sm" id="codingModelReviewBtn" ${!hasChecks || state.coding.reviewBusy ? "disabled" : ""}>${busy ? "Reviewing…" : "Request independent model review"}</button>
+      <div class="row">
+        ${reviewer.modelRegistryId ? `<button type="button" class="btn sm" id="codingReviewerCheckBtn" ${state.coding.reviewBusy ? "disabled" : ""}>${checkBusy ? "Checking…" : "Check reviewer connection"}</button>` : ""}
+        <button type="button" class="btn sm" id="codingModelReviewBtn" ${!hasChecks || state.coding.reviewBusy ? "disabled" : ""}>${busy ? "Reviewing…" : "Request independent model review"}</button>
+      </div>
     </div>
+    ${checkHtml}
     <p class="hint">Explicit request only — never runs automatically. Sends the changed-files diff and deterministic check results to <span class="mono">${esc(reviewer.providerId)}/${esc(reviewer.modelId)}</span>${reviewer.locationClass && reviewer.locationClass !== "local" ? ` (${esc(reviewer.locationClass)}; remote review explicitly allowed)` : ""}. The reviewer cannot edit files or change check results; its report is separate from the authoritative deterministic checks.${!hasChecks ? " Run deterministic checks first." : ""}</p>
     ${modelReview ? codingModelReviewResultHtml(modelReview) : `<div class="small muted">No model review requested yet.</div>`}`;
 }
@@ -5039,6 +5157,30 @@ function bindCodingSessionEvents() {
         bindCodingSessionListEvents();
         renderCodingSessionArea();
         scheduleCodingPoll();
+      }
+    });
+  }
+
+  const reviewerCheckBtn = document.getElementById("codingReviewerCheckBtn");
+  if (reviewerCheckBtn) {
+    reviewerCheckBtn.addEventListener("click", async () => {
+      if (state.coding.reviewBusy) return;
+      const reviewer = state.coding.detail?.reviewer;
+      const modelRegistryId = reviewer?.modelRegistryId;
+      if (!modelRegistryId) return;
+      state.coding.reviewBusy = "reviewer-check";
+      renderCodingSessionArea();
+      try {
+        const data = await api(`/api/models/${encodeURIComponent(modelRegistryId)}/check`, {
+          method: "POST",
+        });
+        state.coding.reviewerCheck = { modelRegistryId, status: data.status };
+        toast(`Reviewer connection: ${statusLabel(data.status?.status)}`, data.status?.connected ? "ok" : "error");
+      } catch (err) {
+        toast(`Reviewer connection check failed: ${err.message}`, "error");
+      } finally {
+        state.coding.reviewBusy = null;
+        renderCodingSessionArea();
       }
     });
   }

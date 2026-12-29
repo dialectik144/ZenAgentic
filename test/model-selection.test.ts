@@ -250,6 +250,96 @@ test("selection (fixture): chat uses the selected registry model; disabled/not-l
   }
 });
 
+test("selection (fixture): provider Test/Test Prompt/readiness use the selected registry model, not the provider default", async () => {
+  const fake = await startFakeProvider();
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-sel-check-"));
+  const ctx = await startApp(dir, join(dir, "data", "zenagentic.db"));
+  try {
+    const provider = await req(`${ctx.base}/api/registry/providers`, "POST", {
+      id: "check-prov",
+      label: "Check Provider",
+      kind: "openai-compatible",
+      category: "local",
+      baseUrl: fake.url,
+      model: "listed-a",
+    });
+    assert.equal(provider.status, 201, provider.text);
+    const modelB = await req(`${ctx.base}/api/registry/models`, "POST", {
+      providerId: "check-prov",
+      modelId: "listed-b",
+      label: "listed-b",
+    });
+    assert.equal(modelB.status, 201, modelB.text);
+    const other = await req(`${ctx.base}/api/registry/models`, "POST", {
+      providerId: "local-qwen",
+      modelId: "other-model",
+      label: "other",
+    });
+    assert.equal(other.status, 201, other.text);
+
+    // Default connection check reports the provider default model.
+    const defaultCheck = await req(`${ctx.base}/api/providers/check-prov/test`, "POST");
+    assert.equal(defaultCheck.status, 200, defaultCheck.text);
+    assert.equal(defaultCheck.data.model, "listed-a");
+    assert.equal(defaultCheck.data.modelAvailable, true);
+
+    // Selected registry model: connection check, readiness and Test Prompt all use listed-b.
+    const selectedCheck = await req(`${ctx.base}/api/providers/check-prov/test`, "POST", {
+      modelRegistryId: modelB.data.id,
+    });
+    assert.equal(selectedCheck.status, 200, selectedCheck.text);
+    assert.equal(selectedCheck.data.model, "listed-b");
+    assert.equal(selectedCheck.data.modelRegistryId, modelB.data.id);
+    assert.equal(selectedCheck.data.modelAvailable, true);
+    assert.match(selectedCheck.data.message, /listed-b/);
+
+    const readiness = await req(
+      `${ctx.base}/api/providers/check-prov/readiness?modelRegistryId=${encodeURIComponent(modelB.data.id)}`,
+      "GET",
+    );
+    assert.equal(readiness.status, 200, readiness.text);
+    assert.equal(readiness.data.model, "listed-b");
+    assert.equal(readiness.data.modelRegistryId, modelB.data.id);
+    assert.equal(readiness.data.connected, true);
+    assert.equal(readiness.data.modelAvailable, true);
+    assert.equal(readiness.data.inferenceReady, false);
+
+    const inferDefault = await req(`${ctx.base}/api/providers/check-prov/infer`, "POST");
+    assert.equal(inferDefault.status, 200, inferDefault.text);
+    assert.equal(inferDefault.data.model, "listed-a");
+    assert.equal(fake.chatBodies.at(-1).model, "listed-a");
+
+    const inferSelected = await req(`${ctx.base}/api/providers/check-prov/infer`, "POST", {
+      modelRegistryId: modelB.data.id,
+    });
+    assert.equal(inferSelected.status, 200, inferSelected.text);
+    assert.equal(inferSelected.data.model, "listed-b");
+    assert.equal(inferSelected.data.modelRegistryId, modelB.data.id);
+    assert.equal(inferSelected.data.reply, "reply-from-listed-b");
+    assert.equal(fake.chatBodies.at(-1).model, "listed-b");
+    const usage = ctx.store.listUsageEvents(100).filter((u) => u.source === "inference-test");
+    assert.ok(usage.some((u) => u.model === "listed-b"));
+
+    // A model belonging to another provider or disabled is rejected clearly.
+    const wrongProvider = await req(`${ctx.base}/api/providers/check-prov/test`, "POST", {
+      modelRegistryId: other.data.id,
+    });
+    assert.equal(wrongProvider.status, 400);
+    assert.match(wrongProvider.data.error, /belongs to provider/);
+    await req(`${ctx.base}/api/registry/models/${modelB.data.id}`, "PATCH", { enabled: false });
+    const disabled = await req(`${ctx.base}/api/providers/check-prov/test`, "POST", {
+      modelRegistryId: modelB.data.id,
+    });
+    assert.equal(disabled.status, 400);
+    assert.match(disabled.data.error, /disabled in the model registry/);
+  } finally {
+    await close(ctx.app).catch(() => {});
+    ctx.store.close();
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function executeAndWait(base: string, taskId: string): Promise<any> {
   const res = await req(`${base}/api/tasks/${taskId}/execute`, "POST", {});
   assert.equal(res.status, 202, res.text);
@@ -332,6 +422,10 @@ test("selection (fixture): agent execution pins registry model — unavailable/d
 
     // 2) Registry model available: executes with exactly that model.
     const pinnedAgent = await mkAgent("Pinned Agent", { modelRegistryId: pinned.id, model: "" });
+    assert.equal(pinnedAgent.model, "");
+    assert.equal(pinnedAgent.modelSource, "registry");
+    assert.equal(pinnedAgent.effectiveModel, "pinned-model");
+    assert.equal(pinnedAgent.modelReadiness.modelEnabled, true);
     const pinnedTask = await executeAndWait(ctx.base, await mkTask(pinnedAgent.id, "pinned registry task"));
     assert.equal(pinnedTask.status, "COMPLETED", JSON.stringify(pinnedTask.error));
     assert.equal(fake.createBodies.length, 1);
@@ -346,12 +440,47 @@ test("selection (fixture): agent execution pins registry model — unavailable/d
     assert.equal(fake.createBodies.length, 1);
     await req(`${ctx.base}/api/registry/models/${pinned.id}`, "PATCH", { enabled: true });
 
-    // 4) Unpinned agent: documented default fallback, recorded in history.
+    // 4) Explicit override takes precedence and is what execution actually sends;
+    //    the API reports the same source/model that execution uses.
+    const overrideAgent = await mkAgent("Override Agent", {
+      providerId: "opencode",
+      modelRegistryId: pinned.id,
+      model: "free-model",
+    });
+    assert.equal(overrideAgent.effectiveModel, "free-model");
+    assert.equal(overrideAgent.modelSource, "override");
+    const overrideTask = await executeAndWait(
+      ctx.base,
+      await mkTask(overrideAgent.id, "override precedence task"),
+    );
+    assert.equal(overrideTask.status, "COMPLETED", JSON.stringify(overrideTask.error));
+    assert.equal(fake.createBodies.length, 2);
+    assert.deepEqual(fake.createBodies[1].model, { providerID: "opencode", id: "free-model" });
+    assert.ok(overrideTask.history.some((h: any) => /model selection: model override/.test(h.message)));
+
+    // 5) PATCH selecting a registry model clears a stale override and pins its provider.
+    const switchAgent = await mkAgent("Switch Agent", { providerId: "opencode", model: "free-model" });
+    assert.equal(switchAgent.modelSource, "override");
+    const switched = await req(`${ctx.base}/api/agents/${switchAgent.id}`, "PATCH", {
+      modelRegistryId: pinned.id,
+    });
+    assert.equal(switched.status, 200, switched.text);
+    assert.equal(switched.data.model, "");
+    assert.equal(switched.data.providerId, "opencode");
+    assert.equal(switched.data.effectiveModel, "pinned-model");
+    assert.equal(switched.data.modelSource, "registry");
+    const switchedTask = await executeAndWait(ctx.base, await mkTask(switchAgent.id, "switched registry task"));
+    assert.equal(switchedTask.status, "COMPLETED", JSON.stringify(switchedTask.error));
+    assert.equal(fake.createBodies.length, 3);
+    assert.deepEqual(fake.createBodies[2].model, { providerID: "opencode", id: "pinned-model" });
+    assert.ok(switchedTask.history.some((h: any) => /model selection: registry model assignment/.test(h.message)));
+
+    // 6) Unpinned agent: documented default fallback, recorded in history.
     const freeAgent = await mkAgent("Free Agent", { providerId: "local-qwen", model: "" });
     const freeTask = await executeAndWait(ctx.base, await mkTask(freeAgent.id, "unpinned default task"));
     assert.equal(freeTask.status, "COMPLETED", JSON.stringify(freeTask.error));
-    assert.equal(fake.createBodies.length, 2);
-    assert.equal(fake.createBodies[1].model.providerID, "opencode");
+    assert.equal(fake.createBodies.length, 4);
+    assert.equal(fake.createBodies[3].model.providerID, "opencode");
     assert.ok(freeTask.history.some((h: any) => /model selection: default fallback/.test(h.message)));
   } finally {
     await close(ctx.app).catch(() => {});
@@ -382,4 +511,11 @@ test("selection UI: Agents execution labels distinguish pinned registry, overrid
   assert.match(app, /selectedChatRegistryModel/);
   assert.match(app, /\.\.\.\(registryModel \? \{ modelRegistryId: registryModel\.id \} : \{\}\)/);
   assert.match(app, /selected registry model/);
+  // Chat Test/Test Prompt pass the selected registry model instead of testing the default.
+  assert.match(app, /function providerStatusKey\(providerId, registryModelId\)/);
+  assert.match(app, /api\(`\/api\/providers\/\$\{encodeURIComponent\(provider\.id\)\}\/\$\{action\}`/);
+  // Agents form keeps registry selection and override mutually clear.
+  assert.match(app, /modelInput\.value = "";/);
+  assert.match(app, /registrySelect\.value = "";/);
+  assert.match(app, /OpenCode live model availability is checked when the task executes/);
 });
