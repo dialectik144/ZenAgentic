@@ -270,7 +270,7 @@ curl -s http://127.0.0.1:3000/api/health
 curl -s http://127.0.0.1:3000/api/dashboard   # counts and providers
 ```
 - Open `http://127.0.0.1:3000` and confirm Dashboard counts, saved conversations, projects/tasks, agents, memory notes and coding sessions.
-- **Windows validation status:** the code uses cross-platform `node:path` and built-in SQLite, and CI (`.github/workflows/ci.yml`) is configured for Ubuntu and Windows on Node 22, 24 and 26, but its only run so far (52520150723 on `070988a`) failed 5 of 6 jobs (Node 22/24 test discovery — fixed locally, unpushed — and three Windows-26 test failures), and Windows live operation is **unverified** until actually run on Windows 11. The Termux/proot environment is the currently validated environment.
+- **Windows validation status:** the code uses cross-platform `node:path` and built-in SQLite, and CI (`.github/workflows/ci.yml`) is configured for Ubuntu and Windows on Node 22, 24 and 26, and the latest pushed run (52599372480 on `d4fa5cf`) passed all 6 jobs, including the Windows build step — superseding the earlier failed run 52520150723 (5 of 6 jobs: Node 22/24 test discovery and three Windows-26 test failures, since fixed and pushed). Windows CI runners are not a physical PC, and Windows live operation is **unverified** until actually run on Windows 11. The Termux/proot environment is the currently validated environment.
 
 ## Troubleshooting
 
@@ -281,4 +281,4 @@ curl -s http://127.0.0.1:3000/api/dashboard   # counts and providers
 - **`Refusing to bind to non-loopback HOST`** → set `ALLOW_NON_LOOPBACK=true` only if you intentionally bind a LAN address (and configure `ZENAGENTIC_AUTH_TOKEN`).
 - **Coding Agent says OpenCode service not found** → make sure OpenCode is running (`opencode service status`), or set `OPENCODE_SERVICE_FILE` / `OPENCODE_SERVER_URL` + `OPENCODE_PASSWORD` in `.env`.
 - **Connection statuses** → `Disconnected` = unreachable address; `Error` = server answered with an HTTP error (e.g. bad key, wrong model name); `Not configured` = missing cloud API key; `Authenticated` = address + credentials + model listing checked; `Inference ready` = a real test prompt succeeded.
-- **Windows tests/gates** → CI workflow `.github/workflows/ci.yml` is configured for Ubuntu and Windows with Node 22, 24 and 26; run 52520150723 on `070988a` failed 5/6 jobs (see above). Newer fixes are unpushed (push requires explicit approval). Windows live runtime compatibility has not yet been validated and is not claimed.
+- **Windows tests/gates** → CI workflow `.github/workflows/ci.yml` is configured for Ubuntu and Windows with Node 22, 24 and 26; latest pushed run 52599372480 on `d4fa5cf` passed all 6 jobs (see above). Green `windows-latest` CI does not validate a physical PC: Windows live runtime compatibility (first-run checklist, real-browser/accessibility, live Windows OpenCode/MCP behaviour) has not yet been validated and is not claimed.

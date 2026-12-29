@@ -5,10 +5,10 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest code commit:** the closed-loop task workflow commit on top of `84e2b4a` (agentic principles, on `0220691`).
-- **GitHub state (verified 2026-12-29 via `git fetch`):** local `master` was synced with `origin/master` (`84e2b4a`) at pass start; the closed-loop commit is pushed to `origin master` under standing approval when checks pass.
-- **Working tree:** clean after the closed-loop commit.
-- **Running process:** the pre-existing ZenAgentic on `http://127.0.0.1:3000` was **left untouched** (OpenCode untouched; existing sessions preserved). Its backend predates schema v6, so success-field persistence/gating there takes effect only after its next restart; the new UI tolerates absent fields meanwhile. All live demonstration below ran on a disposable instance.
+- **Latest pushed code commit:** `d4fa5cf` (Windows CRLF test fix, on `b755567`). Local `master` may carry newer unpushed commits — check `git log`/`git status` for live state (at the last code pass: `3af2505`, audit-M1 fix, local only).
+- **GitHub/CI state:** `origin/master` is `d4fa5cf`; CI run `52599372480` on `d4fa5cf` passed all 6 jobs (Ubuntu+Windows × Node 22/24/26). This supersedes the older failed-run notes in the dated sections below (e.g. run `52520150723`).
+- **Working tree:** clean at the start of the latest documentation cleanup (verified via `git status`); live state is always whatever `git status` shows now.
+- **Running process:** the pre-existing ZenAgentic on `http://127.0.0.1:3000` has been **left untouched** by recent passes (OpenCode untouched; existing sessions preserved), and its current build/schema state has not been re-verified in those passes — do not restart it except at a user-chosen moment.
 
 ## Overview OpenCode false-Ready fix — audit M1 (2026-12-29, local only)
 
@@ -335,7 +335,7 @@ Last updated: 2026-12-29
 - **Actual CI evidence (GitHub run 52520150723 on pushed `070988a`, workflow `.github/workflows/ci.yml`, Ubuntu+Windows × Node 22/24/26): FAILED 5 of 6 jobs.** Only `ubuntu-latest` + Node 26 passed.
   - Node 22/24 (Ubuntu and Windows): `node --test dist/test` failed discovery — `Cannot find module '.../dist/test'`. Fixed locally by `scripts/run-tests.mjs` (explicit file enumeration); unverified in CI until pushed.
   - Windows + Node 26 (discovery worked): 3 tests failed at `070988a` — coding workflow expected 403 got 400; schema/WAL test `EPERM` on temp-dir cleanup; security/platform test expected `/xdg/opencode` in Windows state dirs. These three were addressed in the Windows handoff pass below (DB handle leak on schema-guard throw, POSIX path assertions, `/tmp` literal) — fixed in code/tests but still unverified on Windows.
-- Newer local commits (including test-discovery and security fixes) are unpushed, so no newer CI run exists yet.
+- Superseded: those fixes were subsequently pushed. Latest pushed CI run `52599372480` on `d4fa5cf` passed all 6 jobs (including Windows build), superseding run 52520150723 above; physical Windows 11 execution remains unverified.
 
 ## Migration readiness (unchanged)
 
@@ -343,7 +343,7 @@ Last updated: 2026-12-29
 
 ## Remaining blockers / limitations
 
-- No physical Windows 11 run and no green CI run; Windows-26 test failures from run 52520150723 (coding 400≠403, schema EPERM cleanup, platform XDG dirs) have targeted fixes but no Windows/CI re-run yet. No real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
+- No physical Windows 11 run yet (green pushed CI run `52599372480` on `d4fa5cf` now exists); the Windows-26 test failures from run 52520150723 (coding 400≠403, schema EPERM cleanup, platform XDG dirs) have targeted fixes and no longer fail in CI. Real-browser/accessibility rendering and live Windows OpenCode/MCP behaviour remain unverified. No real Tailscale/VPS/GPU deployment tested (blocked on approval + infrastructure). No local inference server/model in this workspace; real benchmark numbers unavailable.
 - Automatic verification execution (`POST /api/verify` / automatic triggers) remains unimplemented; manual Coding Agent task review (deterministic checks + explicit model review) is implemented and tested.
 - MCP/plugin/local-executable runtime execution remains unimplemented (registry/discovery/test only).
 - External calendar integrations remain unimplemented.

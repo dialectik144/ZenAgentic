@@ -3,12 +3,15 @@
 For the Dell Latitude 5421 (Windows 11, i5‑11500H, 16 GB RAM, 256 GB SSD).
 Full detail lives in [SETUP.md](SETUP.md); this is the short path.
 
-> **Verification status: NOT verified on Windows.** No Windows run of this
-> project has happened yet. GitHub CI run 52520150723 (on `070988a`) failed
-> 5 of 6 jobs: Node 22/24 test discovery (fixed locally since, unpushed) and
-> three Windows‑26 test issues (since fixed in code/tests — still unverified
-> until actually run on Windows or via a pushed CI run). Treat the first
-> Windows run as a smoke test, not a formality.
+> **Verification status: NOT verified on a physical Windows 11 machine.**
+> GitHub CI on `windows-latest` runners is green — run 52599372480 on
+> `d4fa5cf` passed all 6 jobs (Ubuntu+Windows × Node 22/24/26, including the
+> Windows build step). That supersedes the earlier failed run 52520150723
+> (5 of 6 jobs) and the CRLF-only test failure in run 52594287961, both since
+> fixed and pushed. CI runners are not a user's PC: no physical Windows 11
+> run, real-browser/accessibility pass, or live Windows OpenCode/MCP launch
+> has happened yet. Treat the first Windows run as a smoke test, not a
+> formality.
 
 ## 1. Prerequisites (target machine)
 
