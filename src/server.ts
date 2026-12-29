@@ -1642,19 +1642,51 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  async function markCodingSessionsUnknown(
+    sessions: CodingSessionRecord[],
+  ): Promise<void> {
+    for (const session of sessions) {
+      if (session.status !== "unknown") {
+        store.updateCodingSession(session.id, { status: "unknown", runStartedAt: null });
+      }
+    }
+  }
+
   async function reconcileCodingSessions(): Promise<void> {
-    if (openCodeIntegrationDisabled()) return;
     const nonTerminal = store
       .listCodingSessions()
-      .filter((s) => ["starting", "running", "waiting_approval"].includes(s.status));
+      .filter((s) =>
+        ["starting", "running", "waiting_approval", "unknown"].includes(s.status),
+      );
     if (nonTerminal.length === 0) return;
+    // Never leave a stored "running" flag displayed as live when the backend
+    // is disabled or unreachable: mark it unknown until OpenCode can confirm.
+    if (openCodeIntegrationDisabled()) {
+      await markCodingSessionsUnknown(nonTerminal);
+      return;
+    }
     const service = await discoverOpenCodeService();
-    if (!service) return;
+    if (!service) {
+      await markCodingSessionsUnknown(nonTerminal);
+      return;
+    }
     const client = new OpenCodeClient(service);
-    const activeResp = await client.listActiveSessions().catch(() => ({ data: {} }));
+    const activeResp = await client.listActiveSessions().catch(() => null);
+    if (!activeResp) {
+      await markCodingSessionsUnknown(nonTerminal);
+      return;
+    }
     const activeMap = asRecord(activeResp.data);
     for (const session of nonTerminal) {
-      if (Object.prototype.hasOwnProperty.call(activeMap, session.id)) continue;
+      if (Object.prototype.hasOwnProperty.call(activeMap, session.id)) {
+        if (session.status === "unknown" || session.status === "starting") {
+          store.updateCodingSession(session.id, {
+            status: "running",
+            runStartedAt: session.runStartedAt ?? new Date().toISOString(),
+          });
+        }
+        continue;
+      }
       try {
         const infoResp = await client.getSession(session.id);
         const info = asRecord(infoResp.data);
@@ -1672,13 +1704,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             ? "completed"
             : outcome === "failed"
               ? "failed"
-              : outcome === "interrupted"
-                ? "interrupted"
-                : "idle";
+              : "interrupted";
         store.updateCodingSession(session.id, { status: next, runStartedAt: null });
       } catch (err) {
         if (err instanceof OpenCodeError && err.status === 404) {
           store.updateCodingSession(session.id, { status: "interrupted", runStartedAt: null });
+        } else {
+          await markCodingSessionsUnknown([session]);
         }
       }
     }
@@ -3018,6 +3050,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const error = `Interrupted during server restart: ${
           err instanceof Error ? err.message : String(err)
         }`;
+        const storedCoding = store.getCodingSession(sessionId);
+        if (storedCoding) {
+          store.updateCodingSession(sessionId, {
+            status:
+              err instanceof OpenCodeError && err.status === 404
+                ? "interrupted"
+                : "unknown",
+            runStartedAt: null,
+          });
+        }
         try {
           store.updateTask(task.id, {
             status: "FAILED",
@@ -4326,6 +4368,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     // --- Dashboard ------------------------------------------------------
     if (path === "/api/dashboard" && method === "GET") {
       await reconcileTaskExecutions();
+      await reconcileCodingSessions();
       store.reconcileRemoteLeases();
       const usage = store.usageSummary();
       const counts = store.dashboardCounts();
@@ -5025,7 +5068,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       for (const target of targets) {
         if (target.status === "COMPLETED") continue;
         if (target.executionSessionId && client) {
-          await client.interrupt(target.executionSessionId).catch(() => {});
+          const interruptResult = await client
+            .interrupt(target.executionSessionId)
+            .catch(() => null);
+          if (interruptResult?.interrupted) {
+            store.updateCodingSession(target.executionSessionId, {
+              status: "interrupted",
+              runStartedAt: null,
+            });
+          }
           const pending = await client
             .listPermissions(target.executionSessionId)
             .catch(() => ({ data: [] }));
@@ -5036,6 +5087,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
                 .replyPermission(target.executionSessionId, permId, "reject", reason)
                 .catch(() => {});
             }
+          }
+        } else if (target.executionSessionId) {
+          const coding = store.getCodingSession(target.executionSessionId);
+          if (
+            coding &&
+            ["starting", "running", "waiting_approval"].includes(coding.status)
+          ) {
+            store.updateCodingSession(coding.id, {
+              status: "unknown",
+              runStartedAt: null,
+            });
           }
         }
         if (target.status !== "FAILED" || !target.cancelled) {
@@ -6278,8 +6340,44 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       const client = await requireAppOpenCodeClient();
+      const sessionResult = await client.getSession(id).then(
+        (resp) => ({ ok: true as const, resp }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      if (!sessionResult.ok) {
+        if (sessionResult.err instanceof OpenCodeError && sessionResult.err.status === 404) {
+          const updatedStored =
+            store.updateCodingSession(id, { status: "interrupted", runStartedAt: null }) ??
+            stored;
+          sendJson(res, 200, {
+            session: publicSessionWithReview(updatedStored),
+            review: updatedStored.review ?? null,
+            reviewer: publicReviewerView(resolveReviewer()),
+            opencode: {
+              id,
+              title: updatedStored.title,
+              agent: updatedStored.agent,
+              model: { providerID: updatedStored.providerId, id: updatedStored.modelId },
+              outcome: "missing",
+              cost: updatedStored.recordedCostUsd,
+              tokens: null,
+              active: false,
+              status: "interrupted",
+              messages: [],
+              permissions: [],
+              diff: [],
+              unavailable: true,
+              unavailableReason:
+                "OpenCode session no longer exists (missing or removed). Stored metadata only; the session cannot be resumed.",
+              checkedAt: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+        throw sessionResult.err;
+      }
       let [sessionResp, activeResp, msgResp, permResp, diffResp] = await Promise.all([
-        client.getSession(id),
+        Promise.resolve(sessionResult.resp),
         client.listActiveSessions().catch(() => ({ data: {} })),
         client.listMessages(id),
         client.listPermissions(id).catch(() => ({ data: [] })),
@@ -6418,6 +6516,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         await client.prompt(id, text);
       } catch (err) {
         budgetTracker.release(`coding-${id}`);
+        if (err instanceof OpenCodeError && err.status === 404) {
+          store.updateCodingSession(id, { status: "interrupted", runStartedAt: null });
+          throw new ProviderError(
+            "OpenCode session no longer exists; it cannot be resumed. Start a new coding session.",
+            404,
+          );
+        }
         throw err;
       }
       store.updateCodingSession(id, {
@@ -6493,6 +6598,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       const client = await requireAppOpenCodeClient();
       const result = await client.interrupt(id);
+      if (result.interrupted) {
+        store.updateCodingSession(id, { status: "interrupted", runStartedAt: null });
+      }
       let rejectedPermissions = 0;
       // Always clear any pending approvals so a cancelled run cannot stay
       // parked on a permission prompt (real OpenCode usually clears them

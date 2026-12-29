@@ -4228,13 +4228,14 @@ const CODING_STATUS_LABELS = {
   completed: "Completed",
   failed: "Failed",
   interrupted: "Interrupted",
+  unknown: "Unknown — needs attention",
   idle: "Idle",
 };
 
 function codingStatusClass(status) {
   if (status === "completed") return "COMPLETED";
   if (status === "failed") return "FAILED";
-  if (status === "waiting_approval" || status === "interrupted") return "REVIEW";
+  if (status === "waiting_approval" || status === "interrupted" || status === "unknown") return "REVIEW";
   if (status === "running" || status === "starting") return "ACTIVE";
   return "PENDING";
 }
@@ -4967,13 +4968,17 @@ function codingSessionAreaHtml() {
     : `${stored.providerId}/${stored.modelId}`;
   const tokens = oc.tokens || {};
   const outcomeBanner =
-    status === "completed"
-      ? `<div class="notice info">Final outcome: <strong>Completed</strong> (OpenCode outcome: ${esc(oc.outcome || "succeeded")}).</div>`
-      : status === "failed"
-        ? `<div class="notice">Final outcome: <strong>Failed</strong>. Check the transcript and error output below.</div>`
-        : status === "interrupted"
-          ? `<div class="notice">Final outcome: <strong>Interrupted</strong> (cancelled by user).</div>`
-          : "";
+    oc.unavailable
+      ? `<div class="notice"><strong>OpenCode session unavailable.</strong> ${esc(oc.unavailableReason || "The OpenCode session no longer exists; stored metadata is shown and the session cannot be resumed.")}</div>`
+      : status === "completed"
+        ? `<div class="notice info">Final outcome: <strong>Completed</strong> (OpenCode outcome: ${esc(oc.outcome || "succeeded")}).</div>`
+        : status === "failed"
+          ? `<div class="notice">Final outcome: <strong>Failed</strong>. Check the transcript and error output below.</div>`
+          : status === "interrupted"
+            ? `<div class="notice">Final outcome: <strong>Interrupted / not running</strong>${oc.outcome === "interrupted" ? " (cancelled or interrupted)" : ""}.${status !== "interrupted" ? "" : ""}</div>`
+            : status === "unknown"
+              ? `<div class="notice">Session state is <strong>unknown</strong> — OpenCode could not confirm whether it is still running. Refresh to retry; it is not shown as live.</div>`
+              : "";
   return `
     <div class="card section">
       <div class="card-head">
@@ -5006,16 +5011,20 @@ function codingSessionAreaHtml() {
         ${["running", "waiting_approval", "starting"].includes(status) ? `<span class="pill"><span class="dot checking"></span>Live · refreshing every 1.5s</span>` : ""}
       </div>
       <div class="coding-transcript">
-        ${oc.messages.length === 0 ? `<div class="empty-state">No messages yet.</div>` : oc.messages.map(codingMessageHtml).join("")}
+        ${oc.messages.length === 0 ? `<div class="empty-state">${oc.unavailable ? "OpenCode transcript unavailable — the session no longer exists." : "No messages yet."}</div>` : oc.messages.map(codingMessageHtml).join("")}
       </div>
     </div>
 
     ${codingDiffHtml(detail)}
 
-    <form id="codingFollowupForm" class="composer">
+    ${
+      oc.unavailable
+        ? `<div class="notice">This session cannot be resumed because its OpenCode session no longer exists. Start a new coding session instead.</div>`
+        : `<form id="codingFollowupForm" class="composer">
       <textarea id="codingFollowup" rows="2" placeholder="Send a follow-up message to continue or resume this session…"></textarea>
       <button id="codingFollowupBtn" type="submit" class="btn primary">Send</button>
-    </form>
+    </form>`
+    }
   `;
 }
 

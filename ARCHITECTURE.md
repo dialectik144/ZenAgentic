@@ -264,7 +264,7 @@ There are two separate concepts that must never be conflated:
 2. **Actual process/runtime activity**, which belongs to an execution backend (currently OpenCode sessions):
    `starting | running | waiting_approval | completed | failed | interrupted | idle`, derived from OpenCode's active-session map and last idle outcome. A stored `ACTIVE` task does **not** prove a process is running, and an idle session does not automatically complete a task.
 
-**Reconciliation requirements (planned; not yet fully implemented):**
+**Reconciliation requirements (partially implemented 2026-12-29 — coding-session restart truth, missing-session inspection, real follow-up resume, cancelled-session persistence; task-level recovery UI actions remain planned):**
 - On every poll/restart, reconcile stored execution records against the backend's active map and latest session state rather than trusting a persisted "running" flag.
 - When ZenAgentic restarts while a coding session is running, the UI must show the truth: either still `running` (if OpenCode reports it active), a terminal outcome, or `unknown/interrupted` requiring attention. Never display stale activity as live.
 - Interrupted or orphaned tasks must be recoverable: an interrupted session leaves the task in its last verified state with an explicit recovery action (retry/resume, mark failed, or return to pending), never silently marked completed.
