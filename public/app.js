@@ -112,6 +112,7 @@ const state = {
     busy: false,
     testing: false,
     checkToken: 0,
+    registryModelId: "",
   },
   coding: {
     status: null,
@@ -647,7 +648,8 @@ async function loadViewData(view) {
     setInboxBadge(dash.counts.unreadInbox);
   } else if (view === "chat") {
     await loadProviders();
-    const data = await api("/api/conversations");
+    const [data, modelsData] = await Promise.all([api("/api/conversations"), api("/api/models")]);
+    state.registryModels = modelsData.models || [];
     state.chat.conversations = data.conversations || [];
     if (!state.chat.initialized) {
       state.chat.initialized = true;
@@ -1229,6 +1231,23 @@ function chatProviderOptionsHtml() {
     .join("");
 }
 
+function selectedChatRegistryModel() {
+  const id = state.chat.registryModelId || "";
+  if (!id) return null;
+  return (state.registryModels || []).find((m) => m.id === id && m.enabled) || null;
+}
+
+function chatRegistryModelOptionsHtml() {
+  const enabled = (state.registryModels || []).filter((m) => m.enabled);
+  const opts = enabled
+    .map(
+      (m) =>
+        `<option value="${esc(m.id)}" ${m.id === state.chat.registryModelId ? "selected" : ""}>${esc(m.label)} — ${esc(m.providerId)}/${esc(m.modelId)}</option>`,
+    )
+    .join("");
+  return `<option value="" ${!state.chat.registryModelId ? "selected" : ""}>Provider default model</option>${opts}`;
+}
+
 function chatConversationOptionsHtml() {
   const items = state.chat.conversations
     .map(
@@ -1292,6 +1311,8 @@ function renderChat() {
         <div class="chat-toolbar">
           <label class="field-label" for="provider">Model provider</label>
           <select id="provider" aria-label="Model provider">${chatProviderOptionsHtml()}</select>
+          <label class="field-label" for="chatRegistryModel">Registry model</label>
+          <select id="chatRegistryModel" aria-label="Registry model (optional)">${chatRegistryModelOptionsHtml()}</select>
           <span id="statusBadge" class="status checking">Not checked</span>
         </div>
       </div>
@@ -1332,7 +1353,10 @@ function updateChatConnectionDom() {
   titleEl.textContent = provider.label;
   document.getElementById("connDescription").textContent = provider.description || "";
   document.getElementById("connUrl").textContent = provider.baseUrl;
-  document.getElementById("connModel").textContent = provider.model;
+  const registryModel = selectedChatRegistryModel();
+  document.getElementById("connModel").textContent = registryModel
+    ? `${registryModel.modelId} (selected registry model)`
+    : provider.model;
   const keyEl = document.getElementById("connKey");
   if (!provider.requiresApiKey) keyEl.textContent = "Not needed for this local provider";
   else if (provider.hasApiKey) keyEl.textContent = `API key provided (${provider.apiKeyEnv})`;
@@ -1342,7 +1366,12 @@ function updateChatConnectionDom() {
   const badge = document.getElementById("statusBadge");
   badge.textContent = status ? statusLabel(status.status) : "Not checked";
   badge.className = `status ${status ? status.status : "checking"}`;
-  document.getElementById("chatChecks").innerHTML = checksHtml(status, provider);
+  document.getElementById("chatChecks").innerHTML = checksHtml(
+    status,
+    registryModel ? { ...provider, model: registryModel.modelId } : provider,
+  );
+  const registrySelect = document.getElementById("chatRegistryModel");
+  if (registrySelect) registrySelect.value = registryModel ? registryModel.id : "";
   const msg = document.getElementById("connMessage");
   msg.textContent = status ? status.message || "" : "";
   msg.className = `conn-message ${status ? status.status : ""}`;
@@ -1366,7 +1395,7 @@ function renderChatMessagesDom() {
 
 function setChatBusy(value) {
   state.chat.busy = value;
-  const ids = ["send", "input", "provider", "newChat", "deleteChat", "testBtn", "inferBtn"];
+  const ids = ["send", "input", "provider", "chatRegistryModel", "newChat", "deleteChat", "testBtn", "inferBtn"];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.disabled = value || (id === "deleteChat" && !state.chat.activeConversationId) || ((id === "testBtn" || id === "inferBtn") && state.chat.testing);
@@ -1453,10 +1482,12 @@ async function sendChatMessage() {
       await refreshChatConversations();
     }
 
+    const registryModel = selectedChatRegistryModel();
     const data = await api("/api/chat", {
       method: "POST",
       body: {
         provider: provider.id,
+        ...(registryModel ? { modelRegistryId: registryModel.id } : {}),
         messages: state.chat.history,
         conversationId: state.chat.activeConversationId,
       },
@@ -1516,9 +1547,24 @@ function bindChatEvents() {
 
   providerEl.addEventListener("change", () => {
     setSelectedProvider(providerEl.value);
+    // A registry model belongs to one provider; clear it on provider change.
+    state.chat.registryModelId = "";
     updateChatConnectionDom();
     void runChatCheck("test");
   });
+
+  const registryModelEl = document.getElementById("chatRegistryModel");
+  if (registryModelEl) {
+    registryModelEl.addEventListener("change", () => {
+      state.chat.registryModelId = registryModelEl.value || "";
+      const model = selectedChatRegistryModel();
+      if (model && state.providers.some((p) => p.id === model.providerId)) {
+        setSelectedProvider(model.providerId);
+      }
+      updateChatConnectionDom();
+      void runChatCheck("test");
+    });
+  }
 
   conversationEl.addEventListener("change", async () => {
     const id = conversationEl.value;

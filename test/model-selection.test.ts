@@ -375,4 +375,11 @@ test("selection UI: Agents execution labels distinguish pinned registry, overrid
   assert.match(app, /Model override applies at execution/);
   assert.match(app, /No model pinned — execution picks a live free\/default OpenCode model/);
   assert.match(app, /never substitutes another model/);
+  // Chat can actually select a configured registry model (not only the
+  // provider default) and sends that selection to the backend.
+  assert.match(app, /id="chatRegistryModel"/);
+  assert.match(app, /chatRegistryModelOptionsHtml/);
+  assert.match(app, /selectedChatRegistryModel/);
+  assert.match(app, /\.\.\.\(registryModel \? \{ modelRegistryId: registryModel\.id \} : \{\}\)/);
+  assert.match(app, /selected registry model/);
 });
