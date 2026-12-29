@@ -2171,6 +2171,23 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         error: `Concurrency limit reached (${activeCount}/${orchestration.maxParallelSessions} active OpenCode sessions)`,
       };
     }
+    // Per-agent concurrency (profile field): count this agent's other tasks
+    // whose OpenCode sessions are actually active right now.
+    const agentActiveCount = store
+      .listTasks({ status: "ACTIVE" })
+      .filter(
+        (t) =>
+          t.id !== task.id &&
+          t.agentId === agent.id &&
+          t.executionSessionId !== null &&
+          Object.prototype.hasOwnProperty.call(activeMap, t.executionSessionId),
+      ).length;
+    if (agentActiveCount >= agent.maxConcurrency) {
+      return {
+        ok: false,
+        error: `Agent "${agent.name}" concurrency limit reached (${agentActiveCount}/${agent.maxConcurrency} active task(s) for this profile)`,
+      };
+    }
 
     const localModelRecord =
       store

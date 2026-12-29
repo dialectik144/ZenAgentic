@@ -2189,7 +2189,7 @@ function renderAgents() {
 
   viewRoot.innerHTML = `
     <div class="notice section">
-      <strong>Agents run via controlled task trees in Projects.</strong> Execution uses the OpenCode runtime (the default); edits and shell commands still need one-time approval in Coding Agent. Other runtimes below are stored configuration only — task execution is not implemented for them.
+      <strong>Agents run via controlled task trees in Projects.</strong> Execution uses the OpenCode runtime (the default); edits and shell commands still need one-time approval in Coding Agent. Other runtimes below are stored configuration only — task execution is not implemented for them. OpenCode itself always runs its <code>build</code> agent; your profile shapes the prompt, permissions, model, memory scope and budgets around it.
     </div>
 
     <div class="card section">
@@ -2249,6 +2249,7 @@ function renderAgents() {
           <div class="field">
             <label for="agentVerificationPolicy">Verification policy</label>
             <select id="agentVerificationPolicy">${verificationOptions}</select>
+            <span class="hint">Stored assignment only — automatic verification execution is not implemented.</span>
           </div>
         </div>
         <div class="field" style="margin-top: 0.65rem">
@@ -2268,7 +2269,7 @@ function renderAgents() {
           <input id="agentProjectIds" type="text" maxlength="1000" value="${esc((editing?.projectIds || []).join(", "))}" placeholder="Optional project ids" />
         </div>
         <div class="field" style="margin-top: 0.65rem">
-          <label for="agentPermissions">Permission labels (comma separated)</label>
+          <label for="agentPermissions">Permission labels (descriptive only — enforcement is via Tool permissions)</label>
           <input id="agentPermissions" type="text" maxlength="800" value="${esc((editing?.permissions || []).join(", "))}" placeholder="e.g. read, plan" />
         </div>
         <div class="form-actions">
@@ -2303,12 +2304,12 @@ function renderAgents() {
                   ? Object.entries(a.toolPermissions).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join(" ")
                   : `<span class="muted">inherit global</span>`
               }</dd>
-              <dt>Verification</dt><dd>${esc(a.verificationPolicyId || "none")}</dd>
+              <dt>Verification</dt><dd>${a.verificationPolicyId ? `${esc(a.verificationPolicyId)} <span class="muted">(stored only — verification execution unavailable)</span>` : "none"}</dd>
               <dt>Permission labels</dt><dd>${
                 a.permissions && a.permissions.length > 0
                   ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
                   : `<span class="muted">none</span>`
-              }</dd>
+              } <span class="muted">(descriptive only — not enforced)</span></dd>
               <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode"
                 ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it"
                 : a.registryModel

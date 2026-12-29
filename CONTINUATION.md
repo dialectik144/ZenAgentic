@@ -10,6 +10,14 @@ Last updated: 2026-12-29
 - **Working tree:** clean after the recovery commit.
 - **Running process:** **current build**, restarted 2026-12-29 for model discovery (ZenAgentic only; OpenCode untouched) on `http://127.0.0.1:3000`. Pre-restart DB backup copies are session-local under `/tmp/opencode/zen-pre-*/`; the live DB migrated in place.
 
+## Agent profiles match real execution (2026-12-29)
+
+- **Traced:** selected agent profile → `executeTaskNode` → OpenCode session. Already reaching OpenCode: purpose/instructions (in prompt), toolPermissions (session ruleset, most-restrictive chain intersection), model (registry pin / override / recorded fallback), memory access + context budget (memory selection), spending limits (budget caps), project scoping, runtime kind gate.
+- **Gap fixed — per-agent `maxConcurrency`:** was stored/displayed but never enforced. Execution now counts the agent's other ACTIVE tasks whose OpenCode sessions are actually active and fails clearly at the profile limit (global `maxParallelSessions` check unchanged, runs first).
+- **Unsupported options labelled:** verification policy is stored-only (verification execution unavailable) and permission *labels* are descriptive-only (enforcement is via Tool permissions) — Agents form hints and card rows now say so. Agents notice also clarifies OpenCode itself always runs its `build` agent; the profile shapes prompt/permissions/model/budgets around it.
+- **Fixture evidence** (`test/agent-profile-execution.test.ts`, labelled fixture): profile instructions/purpose present in the exact prompt sent to the fake OpenCode; `edit=*`/ `shell=*` deny rules present in session permissions; pinned model in session body; second same-agent task blocked by `maxConcurrency=1` with zero extra sessions created.
+- **Live evidence (disposable profile + scratch workspace on a throwaway instance, real OpenCode free model, $0):** task COMPLETED; OpenCode received purpose+instructions (codename markers verified in the user prompt), model `opencode/deepseek-v4.1-flash-free` via override, 8 tools denied in session rules; result contained the codename and exact file contents; diff empty; file unchanged. Temp instance/data removed afterwards; main server restarted (ZenAgentic only, DB backed up under `/tmp/opencode/zen-pre-profile/`, both completed sessions preserved).
+
 ## Windows handoff preparation (2026-12-29)
 
 - **Audit:** startup scripts are cross-platform (`package.json` uses `node` + `&&` only; test runner is `scripts/run-tests.mjs` with explicit file enumeration); platform-specific code stays in `src/platform.ts` (state dirs, executable lookup, environment detection) and guarded `/proc` reads in `src/benchmark.ts` (Linux-only, returns null elsewhere). No shell scripts, no hardcoded `/tmp`/`/usr` in app code. Source/data/credentials separation verified: `.gitignore` covers `.env`, `data/`, `*.db*`, OpenCode `service*.json`; secrets are env-config only.
@@ -64,7 +72,7 @@ Last updated: 2026-12-29
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **80 tests, 80 pass, 0 fail** (locally, Node 26; includes route-inventory/mobile source checks, legacy-DB regression, model discovery, and new `test/model-selection.test.ts`)
+- `npm test` → **82 tests, 82 pass, 0 fail** (locally, Node 26; includes route-inventory/mobile source checks, legacy-DB regression, model discovery/selection, and new `test/agent-profile-execution.test.ts`)
   - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
   - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.
   - Test discovery changed: `node --test dist/test` (worked only on Node 26) replaced by `scripts/run-tests.mjs`, which enumerates `dist/test/**/*.test.js` explicitly — the Node 22/24 failure mode seen in CI. Locally verified on Node 26 only; Node 22/24 and Windows CI re-runs remain unverified until pushed.
