@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
@@ -238,6 +239,44 @@ test("audit: unexpected internal errors return a generic 500 without leaking det
   } finally {
     await close(app);
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("audit: legacy pre-migration database opens and migrates instead of crashing at startup", () => {
+  // Regression: the live Android DB predates parent_task_id; creating
+  // idx_tasks_parent in the initial schema block crashed startup with
+  // "no such column: parent_task_id" before ensureColumn could migrate.
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-legacy-"));
+  const dbPath = join(dir, "legacy.db");
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', provider_id TEXT NOT NULL DEFAULT 'local-qwen', model TEXT NOT NULL DEFAULT '', permissions TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, project_id TEXT, agent_id TEXT, title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO tasks (id, title, status, created_at, updated_at)
+      VALUES ('legacy-task-1', 'Legacy task', 'PENDING', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    `);
+    raw.close();
+
+    const store = new ConversationStore(dbPath);
+    try {
+      assert.equal(store.schemaVersion, 4);
+      const task = store.getTask("legacy-task-1");
+      assert.ok(task);
+      assert.equal(task!.title, "Legacy task");
+      assert.equal(task!.parentTaskId, null);
+      assert.ok(store.listProjects() !== null);
+    } finally {
+      store.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

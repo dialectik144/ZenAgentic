@@ -5,16 +5,25 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest code commit:** the audit-fixes commit on top of `1590e6d` (distributed execution), on top of `e6d4ada` (see `git log`); **nothing new pushed** (approval required).
-- **GitHub state (verified 2026-12-29 via `git fetch` + `gh api`):** `origin/master` = `070988a` (`Update continuation notes for model management and routing milestone`); local `master` is **ahead by 8 commits**. The one CI run on the pushed commit is **52520150723** — see Windows status below.
-- **Working tree:** clean after the audit-fixes commit.
-- **Running process:** older ZenAgentic build still running on `http://127.0.0.1:3000` (left untouched; verified healthy during smoke checks). Latest build is in `dist/` and activates on next `npm start`.
+- **Latest code commit:** the API-integration-recovery commit (legacy-DB startup fix + frontend route inventory test) on top of `854d3a9` (audit fixes) and `1590e6d` (distributed execution); **nothing new pushed** (approval required).
+- **GitHub state (verified 2026-12-29 via `git fetch` + `gh api`):** `origin/master` = `070988a` (`Update continuation notes for model management and routing milestone`); local `master` is **ahead by 9 commits**. The one CI run on the pushed commit is **52520150723** — see Windows status below.
+- **Working tree:** clean after the recovery commit.
+- **Running process:** **current build**, restarted 2026-12-29 (ZenAgentic only; OpenCode untouched) on `http://127.0.0.1:3000`. The previous process (PID 22209, started 2023-03-29 by the device clock) was a stale build — see recovery notes below. A pre-restart DB backup copy is at `/tmp/opencode/zen-pre-restart/` (session-local; the live DB itself migrated in place).
+
+## API integration recovery (2026-12-29)
+
+- **Symptom:** Android UI showed "Unknown API endpoint" on Agents, Calendar, Integrations, Settings, Devices; Coding Agent/Projects/Models/Memory/Inbox loaded.
+- **Root cause (confirmed):** stale running process. Static files are read from disk per request (fresh `public/app.js`), but API routes come from the long-running process's in-memory build, which predated `/api/models`, `/api/integrations`, `/api/relationships`, `/api/workers`, `/api/remote-tasks`. Each failing page `Promise.all`s one of those (Calendar → integrations; Agents → models; Settings/Integrations → relationships; Devices → workers), so the whole view failed while older-route pages worked. No missing routes in the current build: a full inventory of **78 frontend method+path pairs** (`test/frontend-routes.test.ts`) reaches real handlers (handler-specific 4xx for dummy IDs expected; zero catch-all "Unknown API endpoint").
+- **Fix:** (1) rebuilt and restarted only ZenAgentic after confirming no active operation (sole coding session `completed`, no ACTIVE tasks) and backing up the DB; OpenCode process/sessions/permissions untouched and preserved (completed session still listed, status `completed`). (2) Restart exposed a real bug: startup crashed on the legacy live DB (`no such column: parent_task_id`) because `idx_tasks_parent` was created in the initial schema block before `ensureColumn` migrations. Fixed by creating that index after migrations (+ defensive `agents.description/provider_id/model` column guards). Regression test with a legacy-shaped DB in `test/audit-fixes.test.ts`.
+- **Verified live after restart:** `/api/health`, `/api/agents`, `/api/models`, `/api/integrations`, `/api/relationships`, `/api/workers`, `/api/remote-tasks`, `/api/registry`, `/api/usage`, `/api/errors`, `/api/tasks`, `/api/projects`, `/api/dashboard` all HTTP 200; UI serves the Devices view.
+- **Agent CRUD/persistence:** verified on a disposable instance (create → read → patch → process restart → renamed value persisted → delete → handler 404). Existing multi-agent tests also cover persistence.
+- **Local Qwen:** `http://127.0.0.1:8080/v1/models` connection refused — **configured, disconnected** (provider status reports exactly that; Ollama likewise disconnected, cloud providers unconfigured). Nothing installed or downloaded.
 
 ## Actual validation results (this environment)
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **70 tests, 70 pass, 0 fail** (locally, Node 26)
+- `npm test` → **72 tests, 72 pass, 0 fail** (locally, Node 26; includes new `test/frontend-routes.test.ts` inventory test and the legacy-DB startup regression test)
   - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
   - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.
   - Test discovery changed: `node --test dist/test` (worked only on Node 26) replaced by `scripts/run-tests.mjs`, which enumerates `dist/test/**/*.test.js` explicitly — the Node 22/24 failure mode seen in CI. Locally verified on Node 26 only; Node 22/24 and Windows CI re-runs remain unverified until pushed.

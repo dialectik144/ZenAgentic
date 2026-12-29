@@ -806,7 +806,6 @@ export class ConversationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks (updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id);
 
       CREATE TABLE IF NOT EXISTS task_dependencies (
         task_id TEXT NOT NULL,
@@ -1104,6 +1103,9 @@ export class ConversationStore {
     this.ensureColumn("provider_configs", "runtime_id", "TEXT");
     this.ensureColumn("provider_configs", "is_builtin", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("provider_configs", "location_class", "TEXT");
+    this.ensureColumn("agents", "description", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("agents", "provider_id", "TEXT NOT NULL DEFAULT 'local-qwen'");
+    this.ensureColumn("agents", "model", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("agents", "model_registry_id", "TEXT");
     this.ensureColumn("agents", "purpose", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("agents", "instructions", "TEXT NOT NULL DEFAULT ''");
@@ -1155,6 +1157,10 @@ export class ConversationStore {
     this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
     this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_usage_task ON usage_events (task_id);");
+    // Created after ensureColumn migrations: older databases may lack
+    // tasks.parent_task_id until the migration above runs (creating this
+    // index in the initial schema block crashed startup on legacy DBs).
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id);");
     const migrated = this.db
       .prepare("SELECT value FROM meta WHERE key = 'memory_visibility_migrated'")
       .get();
