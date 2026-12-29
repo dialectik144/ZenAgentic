@@ -1,6 +1,5 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,6 +18,11 @@ import {
 } from "./opencode.js";
 import type { PermissionRule } from "./opencode.js";
 import { estimateCostUsd } from "./pricing.js";
+import {
+  applySecurityHeaders,
+  checkRequestSecurity,
+  isLoopbackHostname,
+} from "./security.js";
 import { chat, testProviderConnection, testProviderInference } from "./providers.js";
 import type { FetchLike } from "./providers.js";
 import {
@@ -28,6 +32,7 @@ import {
   isMemoryVisibility,
   isTaskStatus,
   RUNTIME_KINDS,
+  SCHEMA_VERSION,
   TASK_STATUSES,
   TOOL_KINDS,
   VERIFICATION_TRIGGERS,
@@ -69,13 +74,6 @@ export interface AppOptions {
   store?: ConversationStore;
 }
 
-function applySecurityHeaders(res: ServerResponse): void {
-  res.setHeader("x-content-type-options", "nosniff");
-  res.setHeader("x-frame-options", "DENY");
-  res.setHeader("referrer-policy", "no-referrer");
-  res.setHeader("permissions-policy", "geolocation=(), microphone=(), camera=()");
-}
-
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   applySecurityHeaders(res);
@@ -85,30 +83,6 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
     "cache-control": "no-store",
   });
   res.end(payload);
-}
-
-export function isLoopbackHostname(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "127.0.0.1" || host === "localhost" || host === "::1";
-}
-
-function parseHostHeader(raw: string | undefined): string {
-  if (!raw) return "";
-  try {
-    return new URL(`http://${raw}`).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-function timingSafeEqualStrings(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) {
-    timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return timingSafeEqual(bufA, bufB);
 }
 
 async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
@@ -933,54 +907,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
 
-    // Host allowlist: reject DNS-rebinding / non-local Host headers unless
-    // non-loopback binding was explicitly enabled.
-    const hostName = parseHostHeader(req.headers.host);
-    if (!hostName || (!config.allowNonLoopback && !isLoopbackHostname(hostName))) {
-      sendJson(res, 403, { error: "Host not allowed (localhost only)" });
+    // Host allowlist, browser origin protections and optional bearer auth.
+    const securityCheck = checkRequestSecurity(req, {
+      authToken: config.authToken,
+      allowNonLoopback: config.allowNonLoopback,
+    });
+    if (!securityCheck.ok) {
+      for (const [key, value] of Object.entries(securityCheck.headers ?? {})) {
+        res.setHeader(key, value);
+      }
+      sendJson(res, securityCheck.status, { error: securityCheck.error });
       return;
-    }
-
-    // Browser origin / cross-site request protection for state-changing calls.
-    if (method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE") {
-      const origin = req.headers.origin;
-      if (typeof origin === "string") {
-        let originHost = "";
-        try {
-          originHost = new URL(origin).host;
-        } catch {
-          originHost = "";
-        }
-        if (!originHost || originHost.toLowerCase() !== (req.headers.host ?? "").toLowerCase()) {
-          sendJson(res, 403, { error: "Cross-origin request rejected" });
-          return;
-        }
-      }
-      if (req.headers["sec-fetch-site"] === "cross-site") {
-        sendJson(res, 403, { error: "Cross-site request rejected" });
-        return;
-      }
-    }
-
-    // Optional server-side authentication for /api/* (ZENAGENTIC_AUTH_TOKEN).
-    if (config.authToken && path.startsWith("/api/")) {
-      const authHeader =
-        typeof req.headers.authorization === "string" ? req.headers.authorization : "";
-      const tokenHeader =
-        typeof req.headers["x-zenagentic-token"] === "string"
-          ? req.headers["x-zenagentic-token"]
-          : "";
-      let provided = "";
-      if (authHeader.toLowerCase().startsWith("bearer ")) {
-        provided = authHeader.slice(7).trim();
-      } else if (tokenHeader) {
-        provided = tokenHeader.trim();
-      }
-      if (!provided || !timingSafeEqualStrings(provided, config.authToken)) {
-        res.setHeader("www-authenticate", "Bearer");
-        sendJson(res, 401, { error: "Authentication required" });
-        return;
-      }
     }
 
     // --- Health ---------------------------------------------------------
@@ -2108,12 +2045,34 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (wrapper.app !== undefined && wrapper.app !== "ZenAgentic") {
         throw new ProviderError('Field "export.app" must be "ZenAgentic"', 400);
       }
+      if (wrapper.schemaVersion !== undefined) {
+        const version = wrapper.schemaVersion;
+        if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+          throw new ProviderError(
+            'Field "export.schemaVersion" must be a positive integer',
+            400,
+          );
+        }
+        if (version > SCHEMA_VERSION) {
+          throw new ProviderError(
+            `Unsupported export schema version ${version}; this build supports up to ${SCHEMA_VERSION}.`,
+            400,
+          );
+        }
+      }
       const data =
         typeof wrapper.data === "object" &&
         wrapper.data !== null &&
         !Array.isArray(wrapper.data)
           ? (wrapper.data as Record<string, unknown>)
           : wrapper;
+      if (
+        wrapper.schemaVersion !== undefined &&
+        data !== wrapper &&
+        data.schemaVersion === undefined
+      ) {
+        data.schemaVersion = wrapper.schemaVersion;
+      }
       let result;
       try {
         result = store.importData(data, { mode });
@@ -2135,6 +2094,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         {
           app: "ZenAgentic",
           version: APP_VERSION,
+          schemaVersion: store.schemaVersion,
           exportedAt: new Date().toISOString(),
           data: store.exportData(),
         },

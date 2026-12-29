@@ -91,7 +91,7 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (40 tests)
+npm test              # build + node --test dist/test (43 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
 ```

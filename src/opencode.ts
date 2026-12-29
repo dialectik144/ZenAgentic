@@ -1,6 +1,9 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { detectEnvironment, openCodeStateDirs } from "./platform.js";
+
+export { detectEnvironment, openCodeStateDirs } from "./platform.js";
+export type { SystemEnvironment } from "./platform.js";
 
 /**
  * ZenAgentic ↔ OpenCode integration.
@@ -144,16 +147,7 @@ export function candidateServiceFiles(env: NodeJS.ProcessEnv = process.env): str
     }
   };
 
-  const home = env.HOME || env.USERPROFILE || homedir();
-  if (env.XDG_STATE_HOME) addDir(join(env.XDG_STATE_HOME, "opencode"));
-  addDir(join(home, ".local", "state", "opencode"));
-  if (env.LOCALAPPDATA) {
-    addDir(join(env.LOCALAPPDATA, "opencode", "state"));
-    addDir(join(env.LOCALAPPDATA, "opencode"));
-  }
-  if (env.APPDATA) addDir(join(env.APPDATA, "opencode"));
-  // Older OpenCode versions stored only a password in the config directory.
-  addDir(join(home, ".config", "opencode"));
+  for (const dir of openCodeStateDirs(env)) addDir(dir);
   return [...new Set(files)];
 }
 
@@ -428,46 +422,4 @@ export async function discoverOpenCodeService(
   return null;
 }
 
-export interface SystemEnvironment {
-  platform: NodeJS.Platform;
-  arch: string;
-  node: string;
-  environment: "windows" | "termux" | "termux-proot" | "linux" | "macos";
-  termux: boolean;
-  proot: boolean;
-  description: string;
-}
 
-export function detectEnvironment(env: NodeJS.ProcessEnv = process.env): SystemEnvironment {
-  const platform = process.platform;
-  const termux = existsSync("/data/data/com.termux") || Boolean(env.TERMUX_VERSION || env.PREFIX);
-  let proot = false;
-  try {
-    const release = readFileSync("/proc/version", "utf8");
-    proot = /proot/i.test(release);
-  } catch {
-    /* not linux */
-  }
-  let environment: SystemEnvironment["environment"];
-  if (platform === "win32") environment = "windows";
-  else if (platform === "darwin") environment = "macos";
-  else if (termux && proot) environment = "termux-proot";
-  else if (termux) environment = "termux";
-  else environment = "linux";
-  const descriptions: Record<SystemEnvironment["environment"], string> = {
-    windows: "Windows",
-    termux: "Android Termux",
-    "termux-proot": "Android Termux (Ubuntu proot)",
-    linux: "Linux",
-    macos: "macOS",
-  };
-  return {
-    platform,
-    arch: process.arch,
-    node: process.version,
-    environment,
-    termux,
-    proot,
-    description: descriptions[environment],
-  };
-}

@@ -45,13 +45,16 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (40 tests).
+- [x] `npm test` exits 0 with no skipped tests (43 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
 - [x] GitHub Actions workflow runs typecheck, tests and build on Ubuntu and Windows with Node 22 and 26 (added; remote execution not yet observed because nothing has been pushed).
 - [x] JSON export excludes API keys and OpenCode passwords; restore works into a fresh/disposable database and never replaces the database file while running.
+- [x] SQLite schema versioning/migration guard exists (`meta.schema_version = 2`); newer incompatible databases/exports are refused; older/legacy exports remain importable.
+- [x] SQLite WAL-consistent backup verified (`VACUUM INTO` includes committed WAL data) and backups exclude credentials/auth files.
 - [x] Restore is transactional: invalid export data returns HTTP 400 and leaves existing rows untouched.
+- [x] Platform-specific detection and state-directory discovery are isolated in `src/platform.ts`; HTTP request security is isolated in `src/security.ts`; application code does not spawn child processes.
 - [x] Existing live server/data left untouched during validation (disposable DATA_DIR/port used).
 - [x] All previous tests (33) still pass, plus new foundation tests (2).
 

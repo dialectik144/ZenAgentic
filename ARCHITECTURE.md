@@ -55,7 +55,7 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Capability | Status | Evidence / notes |
 | --- | --- | --- |
 | Core server, `.env` config, static UI serving, health endpoint | **Tested** | `test/server.test.ts`, `test/config.test.ts` |
-| SQLite workspace persistence + JSON export/restore + SQLite backup | **Tested** | `test/store.test.ts`, `test/workspace.test.ts`, `test/foundation.test.ts`; live restart/restore validation |
+| SQLite workspace persistence + JSON export/restore + SQLite backup + schema versioning | **Tested** | `test/store.test.ts`, `test/workspace.test.ts`, `test/foundation.test.ts` (schema guard/migration, WAL-consistent backup, incompatible export 400); live restart/restore validation |
 | Mission Control UI views (Dashboard, Chat, Coding Agent, Projects, Agents, Memory, Inbox, Settings) | **Unverified** | Implemented; `node --check`, ID checks, static HTTP tests pass; no headless browser is installed so visual/responsive behavior is not browser-automated |
 | Provider adapters (OpenAI-compatible, Anthropic), connection check, model availability, Test Prompt endpoint | **Tested** | `test/providers.test.ts`, `test/server.test.ts`, `test/workspace.test.ts` with fake upstreams |
 | Real Chat inference with DeepSeek / OpenAI / Claude / local Qwen | **Blocked** | Blocked on user-supplied cloud API key or a running local model server; no credentials in this environment |
@@ -113,7 +113,9 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
 | `src/config.ts` | Load `.env` + process env; define 4 built-in providers; parse `WORKSPACE_ROOTS` and `MODEL_PRICING` | Implemented |
 | `src/pricing.ts` | Parse `MODEL_PRICING` JSON; estimate USD cost from prompt/completion tokens | Implemented |
 | `src/providers.ts` | `Backend` interface + registry (`registerBackend`, `getBackend`); OpenAI-compatible and Anthropic chat and connection checks; model-availability verification; minimal inference test | Implemented |
-| `src/opencode.ts` | Discover running OpenCode service via env or `service.json`/`service-*.json`; Basic auth `opencode:<password>` in memory only; typed wrapper for OpenCode v2 API; `CODING_PERMISSIONS`; permission risk assessment; environment detection; never starts/restarts OpenCode | Implemented (tested with OpenCode v2.7.0) |
+| `src/opencode.ts` | Discover running OpenCode service via env or `service.json`/`service-*.json`; Basic auth `opencode:<password>` in memory only; typed wrapper for OpenCode v2 API; `CODING_PERMISSIONS`; permission risk assessment; never starts/restarts OpenCode | Implemented (tested with OpenCode v2.7.0) |
+| `src/platform.ts` | Lightweight platform adapter: Termux / proot / Windows / Linux / macOS detection and cross-platform OpenCode state directory candidates (`XDG_STATE_HOME`, `~/.local/state/opencode`, `%LOCALAPPDATA%`, `%APPDATA%`) | Implemented & tested |
+| `src/security.ts` | Lightweight HTTP security adapter: loopback Host allowlist, Origin/Sec-Fetch-Site checks, optional constant-time bearer-token auth, security headers | Implemented & tested (`test/security.test.ts`) |
 | `src/store.ts` | SQLite schema, migrations, conversation + workspace CRUD, registries, usage/cost/error records, export/backup | Implemented |
 | `src/server.ts` | HTTP server, static file serving with traversal guard, JSON API, validation, orchestration enforcement | Implemented |
 
@@ -272,7 +274,9 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 - `GET /api/backup` writes a consistent SQLite snapshot using `VACUUM INTO` and returns it as a `.db` download.
 - `POST /api/restore` accepts `{ export: <exported JSON>, mode?: "merge" | "replace", confirm?: "REPLACE" }`. It imports inside one SQLite transaction and never replaces the active database file. `merge` keeps existing rows and inserts missing ones by id; `replace` clears workspace data first and requires `confirm: "REPLACE"`. Invalid payloads return HTTP 400 and roll back. Imported data never contains secrets because none are stored or exported.
 - The browser Settings page exposes JSON export, SQLite backup download and merge restore. SQLite file restore is a documented offline procedure (`docs/SETUP.md`).
-- Automated tests in `test/foundation.test.ts` verify merge, replace, rollback on invalid data, preservation of existing rows and absence of secrets using disposable databases.
+- Automated tests in `test/foundation.test.ts` verify merge, replace, rollback on invalid data, preservation of existing rows, absence of secrets using disposable databases, schema-version guard/migration, and WAL-consistent backups.
+- **Schema versioning:** `meta.schema_version` (currently `2`, exported as `SCHEMA_VERSION` in `src/store.ts`) is stored in the database and included in exports. Unsupported newer database versions are refused on open; newer export `schemaVersion` values are rejected by restore with HTTP 400; older/legacy exports without a version remain importable. Migrations are idempotent (`CREATE TABLE IF NOT EXISTS`, `ensureColumn`, explicit data migrations) and preserve existing data.
+- **Backup consistency:** `VACUUM INTO` includes committed WAL frames; a test verifies a backup taken while the source connection is open contains projects, tasks, memory, usage and errors and opens cleanly as a new store. Backups/exports exclude `.env`, OpenCode `service.json`/passwords, `ZENAGENTIC_AUTH_TOKEN` and API keys.
 
 ## 11. Implementation order
 

@@ -131,7 +131,8 @@ curl -s -X POST http://127.0.0.1:3000/api/restore \
 
 - `mode: "merge"` (default) keeps existing rows and inserts missing ones by id. Provider settings/registries in the export are upserted; existing conversations/projects/tasks/agents/memory are not replaced.
 - `mode: "replace"` clears workspace data first and requires `"confirm": "REPLACE"`. It is available through the API only; use it only with a verified backup.
-- Validation errors (wrong app name, missing collections, invalid enum values, foreign-key failures) return HTTP 400 and roll back the entire transaction.
+- Validation errors (wrong app name, missing collections, invalid enum values, foreign-key failures, invalid or newer `schemaVersion`) return HTTP 400 and roll back the entire transaction.
+- The SQLite database stores `schema_version` in its `meta` table (currently `2`). A database written by a newer unsupported schema is refused at open rather than modified; older databases are migrated in place on startup.
 - A system notification "Workspace restored" is added to the Inbox on success.
 
 ### B. SQLite backup restore (server must be stopped)
@@ -156,26 +157,105 @@ PORT=3213 DATA_DIR=/tmp/zenagentic-restore-test npm start
 ```
 Automated coverage: `test/foundation.test.ts` exports from one store and restores into a separate disposable database in both merge and replace modes, verifying rollback on invalid payloads and absence of secrets.
 
-## Migration: Termux → Windows 11 (or reverse)
+## Migration: Android/Termux → Windows 11 (or reverse)
 
-1. Stop the server on the source machine.
-2. Copy the repository, excluding generated/local directories: `.git` (if you want history), `src/`, `public/`, `test/`, `docs/`, `AGENTS.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `README.md`, `CONTINUATION.md`, `package.json`, `package-lock.json`, `tsconfig.json`, `.env.example`, `.github/`.
-   - Do **not** copy `node_modules/` or `dist/`; rebuild on the target.
-   - Copy `.env` separately only if you intend to bring credentials (keep it out of Git).
-3. To migrate workspace data, choose one:
-   - Copy `data/zenagentic.db` while the source server is stopped, to `data/zenagentic.db` on the target (create `data/`), or
-   - Move a JSON export and use **Restore JSON** on the target.
-   - The SQLite database and JSON export are cross-platform.
-4. On the target:
-   ```sh
-   npm ci
-   npm run typecheck
-   npm test
-   npm run build
-   npm start
-   ```
-5. If you set `WORKSPACE_ROOTS`, use the target's absolute paths (Windows paths like `C:\projects` are supported, semicolon or comma separated).
-6. For the Coding Agent, ensure OpenCode is running and authenticated on the target, or set `OPENCODE_SERVICE_FILE` / `OPENCODE_SERVER_URL` + `OPENCODE_PASSWORD`.
+Goal: move the source, Git history, workspace data and configuration without copying credentials into Git or overwriting an active database. **Do not copy `node_modules/` or `dist/`**; rebuild on the target.
+
+### 1. Source and Git history (source machine)
+```sh
+cd ~/projects/ZenAgentic
+git status -sb
+git log --oneline -5
+```
+- Preferred: keep the Git repository with its full history:
+  ```sh
+  git bundle create ~/zenagentic.bundle --all
+  ```
+  Transfer `zenagentic.bundle` to the target, then on the target:
+  ```sh
+  git clone zenagentic.bundle ZenAgentic
+  cd ZenAgentic
+  git remote set-url origin https://github.com/dialectik144/ZenAgentic.git   # optional; do not push without approval
+  ```
+  Alternatively copy the whole folder including `.git` (excluding `node_modules/`, `dist/`, `data/`, `.env`), or clone from GitHub after an approved push.
+- Verify history on the target: `git log --oneline -5` and `git status -sb` must match the source branch (`master`).
+
+### 2. Supported dependencies (target)
+- Install **Node.js >= 22.13.0** (tested: v26.15.1 on Termux). `node:sqlite` is built in; no native build tools, Docker or database server are required.
+- `package-lock.json` is committed; use `npm ci` on the target. Runtime dependencies: none. Dev dependencies: `typescript`, `@types/node`.
+
+### 3. Application-data export (source machine)
+Choose one method:
+- **JSON export (recommended, safe while running):** in ZenAgentic **Settings → Export JSON**, or:
+  ```sh
+  curl -s http://127.0.0.1:3000/api/export -o zenagentic-export.json
+  ```
+  PowerShell:
+  ```powershell
+  Invoke-WebRequest http://127.0.0.1:3000/api/export -OutFile zenagentic-export.json
+  ```
+- **SQLite backup (consistent snapshot, excludes credentials):** in Settings → **Download SQLite backup**, or:
+  ```sh
+  curl -s http://127.0.0.1:3000/api/backup -o zenagentic-backup.db
+  ```
+- The JSON export contains a `schemaVersion`, conversations/messages, projects/tasks, agents, memory notes (with visibility), non-secret provider/model/runtime/tool/verification configuration, usage/error history and coding-session records. It never contains API keys, `.env`, OpenCode's `service.json`/password or `ZENAGENTIC_AUTH_TOKEN`.
+
+### 4. Application-data restore (target machine)
+```powershell
+cd C:\path\to\ZenAgentic
+npm ci
+npm run typecheck
+npm test
+npm run build
+npm start
+```
+- **JSON restore (recommended):** open `http://127.0.0.1:3000`, go to **Settings → Storage, export & backup → choose JSON file → Restore JSON (merge)**, or:
+  ```sh
+  curl -s -X POST http://127.0.0.1:3000/api/restore -H 'content-type: application/json' --data-binary @request.json
+  ```
+  where `request.json` is `{"export": <contents of zenagentic-export.json>, "mode":"merge"}`.
+  - `mode: "merge"` keeps existing records and inserts missing ones by id.
+  - `mode: "replace"` clears workspace data first and requires `"confirm": "REPLACE"` (API only; use only with a verified backup).
+  - Incompatible/newer `schemaVersion` or invalid data returns HTTP 400 and rolls back the whole import.
+- **SQLite restore (offline only):** stop ZenAgentic first, remove any stale sidecars, then copy the backup:
+  ```sh
+  rm -f data/zenagentic.db-wal data/zenagentic.db-shm
+  cp zenagentic-backup.db data/zenagentic.db
+  ```
+  In PowerShell:
+  ```powershell
+  Remove-Item data\zenagentic.db-wal, data\zenagentic.db-shm -ErrorAction SilentlyContinue
+  Copy-Item zenagentic-backup.db data\zenagentic.db -Force
+  ```
+  Never copy over the database while the server is running.
+
+### 5. Credential reconfiguration (target)
+Credentials are intentionally **not** migrated by export/restore. Create `.env` on the target from `.env.example` (gitignored) and set only what you need:
+- Provider keys: `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `CLAUDE_API_KEY`, or `LOCAL_*` settings.
+- Optional server auth: `ZENAGENTIC_AUTH_TOKEN` (single-user bearer token for `/api/*`).
+- Coding Agent / OpenCode: either let ZenAgentic discover the target's OpenCode registration file, or set `OPENCODE_SERVICE_FILE` / `OPENCODE_SERVER_URL` + `OPENCODE_PASSWORD`.
+- Optional workspace restriction: `WORKSPACE_ROOTS` using the target's absolute paths (e.g. `C:\projects`; comma or semicolon separated).
+- Never commit `.env`, `service.json` or tokens.
+
+### 6. OpenCode integration on the target
+- ZenAgentic does not install, start or restart OpenCode. Install/authenticate OpenCode separately on the target and check `opencode service status`.
+- ZenAgentic probes `%LOCALAPPDATA%\opencode\state`, `%LOCALAPPDATA%\opencode`, `%APPDATA%\opencode`, `%USERPROFILE%\.local\state\opencode` (plus `$XDG_STATE_HOME/opencode` and `~/.local/state/opencode` on Unix) for `service.json` / `service-*.json`.
+- Verify with `GET /api/coding/status` (must show `available: true` and the OpenCode version) and `GET /api/coding/workspaces`.
+
+### 7. Startup and validation (target)
+```sh
+npm run typecheck
+npm test
+npm run build
+npm start
+```
+```sh
+curl -s http://127.0.0.1:3000/api/health
+# {"ok":true,"name":"ZenAgentic","version":"0.1.0"}
+curl -s http://127.0.0.1:3000/api/dashboard   # counts and providers
+```
+- Open `http://127.0.0.1:3000` and confirm Dashboard counts, saved conversations, projects/tasks, agents, memory notes and coding sessions.
+- **Windows validation status:** the code uses cross-platform `node:path` and built-in SQLite, and CI (`.github/workflows/ci.yml`) is configured for Ubuntu and Windows on Node 22, 24 and 26, but the workflow has not run yet (nothing pushed) and Windows live operation is **unverified** until actually run on Windows 11. The Termux/proot environment is the currently validated environment.
 
 ## Troubleshooting
 
@@ -186,4 +266,4 @@ Automated coverage: `test/foundation.test.ts` exports from one store and restore
 - **`Refusing to bind to non-loopback HOST`** → set `ALLOW_NON_LOOPBACK=true` only if you intentionally bind a LAN address (and configure `ZENAGENTIC_AUTH_TOKEN`).
 - **Coding Agent says OpenCode service not found** → make sure OpenCode is running (`opencode service status`), or set `OPENCODE_SERVICE_FILE` / `OPENCODE_SERVER_URL` + `OPENCODE_PASSWORD` in `.env`.
 - **Connection statuses** → `Disconnected` = unreachable address; `Error` = server answered with an HTTP error (e.g. bad key, wrong model name); `Not configured` = missing cloud API key; `Authenticated` = address + credentials + model listing checked; `Inference ready` = a real test prompt succeeded.
-- **Windows tests/gates** → CI workflow `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22 and 26 after the repository is pushed (push requires explicit approval).
+- **Windows tests/gates** → CI workflow `.github/workflows/ci.yml` is configured to run typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26 after the repository is pushed (push requires explicit approval). Windows live runtime compatibility has not yet been validated and is not claimed.

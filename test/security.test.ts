@@ -6,6 +6,12 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
+import { openCodeStateDirs } from "../src/platform.js";
+import {
+  checkRequestSecurity,
+  isLoopbackHostname,
+  parseHostHeader,
+} from "../src/security.js";
 import { createApp } from "../src/server.js";
 import { ConversationStore } from "../src/store.js";
 
@@ -353,4 +359,177 @@ test("security: coding session list reconciles stale stored status against OpenC
     else process.env.OPENCODE_SERVICE_FILE = oldServiceFile;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("security: unauthorised requests cannot start agent actions or mutate state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-unauth-"));
+  const token = "auth-guard-token-456";
+  const store = new ConversationStore(":memory:");
+  const config = loadConfig({
+    DATA_DIR: dir,
+    WORKSPACE_ROOTS: dir,
+    ZENAGENTIC_AUTH_TOKEN: token,
+  });
+  const app = createApp(config, { store });
+  const port = await listen(app);
+  const base = `http://127.0.0.1:${port}`;
+  const post = (path: string, body: unknown, auth?: string) =>
+    fetch(base + path, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(auth ? { authorization: `Bearer ${auth}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  try {
+    // Coding session creation requires authentication
+    const createSession = await post("/api/coding/sessions", {
+      directory: dir,
+      providerID: "opencode",
+      modelId: "free-model",
+      agent: "build",
+      prompt: "do something",
+    });
+    assert.equal(createSession.status, 401);
+    assert.equal(store.listCodingSessions().length, 0);
+    assert.equal(
+      (await post("/api/coding/sessions", { directory: dir, prompt: "x" }, "wrong-token")).status,
+      401,
+    );
+
+    // Registry mutations require authentication
+    const addTool = await post("/api/registry/tools", {
+      name: "evil_plugin",
+      kind: "plugin",
+      permissions: { effect: "allow" },
+    });
+    assert.equal(addTool.status, 401);
+    assert.equal(store.listTools().length, 13);
+    assert.equal(store.getTool("evil_plugin"), null);
+
+    const addModel = await post("/api/registry/models", {
+      providerId: "local-qwen",
+      modelId: "evil-model",
+    });
+    assert.equal(addModel.status, 401);
+    assert.equal(store.listModels().some((m) => m.modelId === "evil-model"), false);
+
+    const addProject = await post("/api/projects", { name: "evil project" });
+    assert.equal(addProject.status, 401);
+    assert.equal(store.listProjects().length, 0);
+
+    const restore = await post("/api/restore", {
+      export: {
+        app: "ZenAgentic",
+        data: { projects: [{ id: "evil", name: "Evil", description: "", createdAt: "x", updatedAt: "y" }] },
+      },
+    });
+    assert.equal(restore.status, 401);
+    assert.equal(store.listProjects().length, 0);
+
+    // PATCH/DELETE are also protected
+    for (const [method, path, body] of [
+      ["PATCH", "/api/registry/orchestration", { maxParallelSessions: 9 }],
+      ["PATCH", "/api/registry/models/local-qwen:qwen2.5-7b-instruct", { enabled: false }],
+      ["DELETE", "/api/registry/tools/read", undefined],
+      ["DELETE", "/api/coding/sessions/nope", undefined],
+    ] as Array<[string, string, unknown]>) {
+      const res = await fetch(base + path, {
+        method,
+        headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(res.status, 401, `${method} ${path} must require auth`);
+    }
+    assert.equal(store.getOrchestrationSettings().maxParallelSessions, 1);
+    assert.equal(store.getModel("local-qwen:qwen2.5-7b-instruct")?.enabled, true);
+    assert.ok(store.getTool("read"));
+
+    // Export requires authentication too
+    assert.equal((await fetch(`${base}/api/export`)).status, 401);
+
+    // With the token, the same mutation succeeds
+    const authorisedProject = await post("/api/projects", { name: "Authorised" }, token);
+    assert.equal(authorisedProject.status, 201);
+    assert.equal(store.listProjects().length, 1);
+  } finally {
+    await close(app);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("security/platform adapters: pure request guard and cross-platform state dirs", () => {
+  assert.equal(isLoopbackHostname("127.0.0.1"), true);
+  assert.equal(isLoopbackHostname("localhost"), true);
+  assert.equal(isLoopbackHostname("::1"), true);
+  assert.equal(isLoopbackHostname("192.168.1.5"), false);
+  assert.equal(parseHostHeader("localhost:3000"), "localhost");
+  assert.equal(parseHostHeader("bad host"), "");
+
+  const base = {
+    method: "POST",
+    url: "/api/projects",
+    headers: { host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000" },
+  };
+  assert.deepEqual(checkRequestSecurity(base, { authToken: "", allowNonLoopback: false }), {
+    ok: true,
+  });
+  assert.equal(
+    checkRequestSecurity(
+      { ...base, headers: { host: "127.0.0.1:3000", origin: "http://evil.example" } },
+      { authToken: "", allowNonLoopback: false },
+    ).ok,
+    false,
+  );
+  const deniedHost = checkRequestSecurity(
+    { ...base, headers: { host: "evil.example" } },
+    { authToken: "", allowNonLoopback: false },
+  );
+  assert.equal(deniedHost.ok, false);
+  if (!deniedHost.ok) assert.equal(deniedHost.status, 403);
+  assert.equal(
+    checkRequestSecurity(
+      { ...base, headers: { host: "192.168.1.5:3000" } },
+      { authToken: "", allowNonLoopback: true },
+    ).ok,
+    true,
+  );
+  const authReq = {
+    method: "GET",
+    url: "/api/health",
+    headers: { host: "127.0.0.1:3000", authorization: "Bearer secret-token" },
+  };
+  assert.equal(
+    checkRequestSecurity(authReq, { authToken: "secret-token", allowNonLoopback: false }).ok,
+    true,
+  );
+  const wrongToken = checkRequestSecurity(authReq, {
+    authToken: "other-token",
+    allowNonLoopback: false,
+  });
+  assert.equal(wrongToken.ok, false);
+  if (!wrongToken.ok) assert.equal(wrongToken.status, 401);
+  // Static assets stay accessible without auth so the UI can prompt.
+  assert.equal(
+    checkRequestSecurity(
+      { method: "GET", url: "/index.html", headers: { host: "127.0.0.1:3000" } },
+      { authToken: "secret-token", allowNonLoopback: false },
+    ).ok,
+    true,
+  );
+
+  const dirs = openCodeStateDirs({
+    HOME: "/home/user",
+    XDG_STATE_HOME: "/xdg",
+    LOCALAPPDATA: "/local",
+    APPDATA: "/roam",
+  });
+  assert.ok(dirs.includes("/xdg/opencode"));
+  assert.ok(dirs.includes("/home/user/.local/state/opencode"));
+  assert.ok(dirs.includes("/local/opencode/state"));
+  assert.ok(dirs.includes("/local/opencode"));
+  assert.ok(dirs.includes("/roam/opencode"));
+  assert.ok(dirs.includes("/home/user/.config/opencode"));
 });

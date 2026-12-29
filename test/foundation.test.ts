@@ -2,9 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../src/config.js";
 import { candidateServiceFiles } from "../src/opencode.js";
 import { createApp } from "../src/server.js";
@@ -250,6 +258,16 @@ test("foundation: package metadata, cross-platform test script and OpenCode disc
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
   assert.match(ci, /ubuntu-latest/);
   assert.match(ci, /windows-latest/);
+  assert.match(ci, /node: \[22, 24, 26\]/);
+
+  // Process launching is not used by the application (no child_process in src/).
+  for (const file of readdirSync("src").filter((f) => f.endsWith(".ts"))) {
+    assert.equal(
+      readFileSync(join("src", file), "utf8").includes("child_process"),
+      false,
+      `${file} should not spawn processes`,
+    );
+  }
 
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-paths-"));
   try {
@@ -361,6 +379,116 @@ test("API: coding options retries briefly while a new OpenCode location loads mo
     await close(fake);
     if (oldFile === undefined) delete process.env.OPENCODE_SERVICE_FILE;
     else process.env.OPENCODE_SERVICE_FILE = oldFile;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("store: schema version guard, migration, incompatible export and WAL-consistent backup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-schema-"));
+  const dbPath = join(dir, "workspace.db");
+  const backupPath = join(dir, "backup.db");
+  try {
+    const store = new ConversationStore(dbPath);
+    assert.equal(store.schemaVersion, 2);
+    assert.equal(store.exportData().schemaVersion, 2);
+
+    const project = store.createProject("WAL Project", "desc");
+    const task = store.createTask({ title: "WAL Task", projectId: project.id });
+    store.updateTask(task.id, { status: "ACTIVE" });
+    store.createMemory({ title: "WAL Memory", content: "hello", projectId: project.id });
+    store.recordUsage({
+      provider: "local-qwen",
+      model: "fake-qwen",
+      source: "chat",
+      promptTokens: 3,
+      completionTokens: 2,
+      estimatedCostUsd: 0.0001,
+    });
+    store.recordError("local-qwen", 502, "test error");
+
+    // Backup while the connection is open and WAL has uncheckpointed frames.
+    store.backupTo(backupPath);
+    const backup = new ConversationStore(backupPath);
+    try {
+      assert.equal(backup.listProjects()[0]!.name, "WAL Project");
+      assert.equal(backup.getTask(task.id)?.status, "ACTIVE");
+      assert.equal(backup.listMemories()[0]!.title, "WAL Memory");
+      assert.equal(backup.usageSummary().requests, 1);
+      assert.equal(backup.errorCount(), 1);
+      assert.equal(backup.schemaVersion, 2);
+    } finally {
+      backup.close();
+    }
+    store.close();
+
+    // Simulate an older database without a schema_version marker: migration restores it.
+    const raw = new DatabaseSync(dbPath);
+    raw.prepare("DELETE FROM meta WHERE key = 'schema_version'").run();
+    raw.close();
+    const migrated = new ConversationStore(dbPath);
+    try {
+      assert.equal(migrated.listProjects()[0]!.name, "WAL Project");
+      assert.equal(migrated.schemaVersion, 2);
+    } finally {
+      migrated.close();
+    }
+    const rawCheck = new DatabaseSync(dbPath);
+    const versionRow = rawCheck
+      .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+      .get() as { value: string };
+    rawCheck.close();
+    assert.equal(versionRow.value, "2");
+
+    // A future schema version must be refused instead of being opened/mutated.
+    const rawFuture = new DatabaseSync(dbPath);
+    rawFuture.prepare("UPDATE meta SET value = '999' WHERE key = 'schema_version'").run();
+    rawFuture.close();
+    assert.throws(
+      () => new ConversationStore(dbPath),
+      /Unsupported ZenAgentic database schema version 999; this build supports up to 2/,
+    );
+
+    // Incompatible export schema versions are rejected; legacy exports without one still import.
+    const memory = new ConversationStore(":memory:");
+    try {
+      assert.throws(
+        () => memory.importData({ schemaVersion: 999, projects: [] }),
+        /Unsupported export schema version 999; this build supports up to 2/,
+      );
+      assert.throws(
+        () => memory.importData({ schemaVersion: "two", projects: [] }),
+        /schemaVersion.*positive integer/,
+      );
+      const legacy = memory.importData({
+        projects: [
+          {
+            id: "legacy-project",
+            name: "Legacy Project",
+            description: "no schemaVersion field",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      });
+      assert.equal(legacy.counts.projects, 1);
+      assert.equal(memory.getProject("legacy-project")?.name, "Legacy Project");
+      const v1 = memory.importData({
+        schemaVersion: 1,
+        projects: [
+          {
+            id: "v1-project",
+            name: "V1 Project",
+            description: "",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      });
+      assert.equal(v1.counts.projects, 1);
+    } finally {
+      memory.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -374,6 +374,9 @@ function importJson(value: unknown, fallback: unknown): string {
   return JSON.stringify(value ?? fallback);
 }
 
+/** Current SQLite schema version stored in meta.schema_version. */
+export const SCHEMA_VERSION = 2;
+
 const DEFAULT_TITLE = "New conversation";
 const MAX_TITLE_LENGTH = 80;
 
@@ -432,6 +435,27 @@ export class ConversationStore {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
+    }
+    // Schema version guard: never open a database written by a newer,
+    // unsupported ZenAgentic schema (which could corrupt data on write).
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    );
+    const existingVersionRow = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+      .get() as { value: string } | undefined;
+    if (existingVersionRow) {
+      const existingVersion = Number.parseInt(existingVersionRow.value, 10);
+      if (!Number.isInteger(existingVersion) || existingVersion < 1) {
+        throw new Error(
+          `Invalid ZenAgentic schema version in database: "${existingVersionRow.value}"`,
+        );
+      }
+      if (existingVersion > SCHEMA_VERSION) {
+        throw new Error(
+          `Unsupported ZenAgentic database schema version ${existingVersion}; this build supports up to ${SCHEMA_VERSION}. Upgrade ZenAgentic before opening this database.`,
+        );
+      }
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS conversations (
@@ -688,6 +712,15 @@ export class ConversationStore {
     this.seedRegistries();
     this.seedDefaultAgents();
     this.seedRoutingRules();
+    this.db
+      .prepare(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(String(SCHEMA_VERSION));
+  }
+
+  get schemaVersion(): number {
+    return SCHEMA_VERSION;
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {
@@ -2807,6 +2840,17 @@ export class ConversationStore {
     if (typeof data !== "object" || data === null || Array.isArray(data)) {
       throw new Error("Invalid export data: expected a JSON object");
     }
+    if (data.schemaVersion !== undefined) {
+      const version = data.schemaVersion;
+      if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+        throw new Error('Invalid export data: "schemaVersion" must be a positive integer');
+      }
+      if (version > SCHEMA_VERSION) {
+        throw new Error(
+          `Unsupported export schema version ${version}; this build supports up to ${SCHEMA_VERSION}.`,
+        );
+      }
+    }
     const knownKeys = [
       "conversations",
       "projects",
@@ -3383,6 +3427,7 @@ export class ConversationStore {
 
   exportData(): Record<string, unknown> {
     return {
+      schemaVersion: SCHEMA_VERSION,
       conversations: this.listConversations().map((c) => this.getConversation(c.id)),
       projects: this.listProjects(),
       agents: this.listAgents(),
