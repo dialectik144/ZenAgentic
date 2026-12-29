@@ -1,5 +1,5 @@
 {
-  "name": "agentfoundry",
+  "name": "zenagentic",
   "version": "0.1.0",
   "description": "Lightweight, local-first AI agent workshop with configurable model providers.",
   "private": true,

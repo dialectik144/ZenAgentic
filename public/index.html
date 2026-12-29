@@ -3,26 +3,62 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>AgentFoundry</title>
+    <title>ZenAgentic</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
         <span class="logo" aria-hidden="true">◆</span>
-        <span>AgentFoundry</span>
+        <span>ZenAgentic</span>
       </div>
       <div class="controls">
-        <label for="provider">Provider</label>
+        <label for="provider">Model provider</label>
         <select id="provider" aria-label="Model provider"></select>
+        <span id="statusBadge" class="status checking" role="status" aria-live="polite">
+          Not checked
+        </span>
         <button id="clear" type="button" class="ghost" title="Clear conversation">Clear</button>
       </div>
     </header>
 
+    <section class="connection" aria-label="Connection settings">
+      <div class="connection-head">
+        <div>
+          <strong id="connTitle">Connection</strong>
+          <p id="connDescription" class="hint"></p>
+        </div>
+        <button id="testBtn" type="button">Test Connection</button>
+      </div>
+      <dl class="connection-grid">
+        <div>
+          <dt>Model server address</dt>
+          <dd id="connUrl">—</dd>
+        </div>
+        <div>
+          <dt>Model name</dt>
+          <dd id="connModel">—</dd>
+        </div>
+        <div>
+          <dt>API key</dt>
+          <dd id="connKey">—</dd>
+        </div>
+      </dl>
+      <p id="connMessage" class="conn-message" role="status" aria-live="polite"></p>
+      <p class="hint">
+        The model server address is the web address of the AI backend. Local Qwen usually uses
+        <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
+        come from the <code>.env</code> file next to the app.
+      </p>
+    </section>
+
     <main id="messages" class="messages" aria-live="polite">
       <div class="empty" id="empty">
-        <h1>AgentFoundry</h1>
-        <p>Local-first AI agent workshop. Pick a provider above and start chatting.</p>
+        <h1>ZenAgentic</h1>
+        <p>
+          Local-first AI agent workshop. Choose a model provider, test the connection, then start
+          chatting.
+        </p>
       </div>
     </main>
 

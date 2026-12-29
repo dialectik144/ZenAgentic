@@ -1,15 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chatWithAnthropic, chatWithOpenAICompatible } from "../src/providers.js";
+import {
+  chatWithAnthropic,
+  chatWithOpenAICompatible,
+  checkAnthropic,
+  checkOpenAICompatible,
+  testProviderConnection,
+} from "../src/providers.js";
 import type { ProviderConfig } from "../src/types.js";
 
 const base: ProviderConfig = {
   id: "test",
   label: "Test",
+  description: "Test provider",
   kind: "openai-compatible",
   baseUrl: "http://example.invalid/v1/",
   model: "test-model",
   apiKey: "key-123",
+  requiresApiKey: false,
   available: true,
 };
 
@@ -98,4 +106,71 @@ test("missing content is reported as ProviderError", async () => {
     () => chatWithOpenAICompatible(base, [{ role: "user", content: "x" }], fetchImpl),
     /no message content/,
   );
+});
+
+test("openai-compatible connection check: connected / error / disconnected", async () => {
+  let seenUrl = "";
+  const ok = await checkOpenAICompatible(base, async (input) => {
+    seenUrl = String(input);
+    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  });
+  assert.equal(seenUrl, "http://example.invalid/v1/models");
+  assert.equal(ok.status, "connected");
+
+  const unauthorized = await checkOpenAICompatible(
+    base,
+    async () => new Response("{}", { status: 401, statusText: "Unauthorized" }),
+  );
+  assert.equal(unauthorized.status, "error");
+  assert.match(unauthorized.message, /rejected the API key/);
+
+  const notFound = await checkOpenAICompatible(base, async () => new Response("{}", { status: 404 }));
+  assert.equal(notFound.status, "error");
+  assert.match(notFound.message, /does not look like a chat API/);
+
+  const refused = await checkOpenAICompatible(base, async () => {
+    const err = new TypeError("fetch failed") as TypeError & { cause?: { code?: string } };
+    err.cause = { code: "ECONNREFUSED" };
+    throw err;
+  });
+  assert.equal(refused.status, "disconnected");
+  assert.match(refused.message, /ECONNREFUSED/);
+
+  const timeout = await checkOpenAICompatible(base, async () => {
+    const err = new Error("The operation was aborted due to timeout");
+    err.name = "TimeoutError";
+    throw err;
+  });
+  assert.equal(timeout.status, "disconnected");
+  assert.match(timeout.message, /Timed out/);
+});
+
+test("anthropic connection check checks /v1/models", async () => {
+  let seenUrl = "";
+  let seenKey = "";
+  const result = await checkAnthropic(
+    { ...base, kind: "anthropic", baseUrl: "http://example.invalid" },
+    async (input, init) => {
+      seenUrl = String(input);
+      seenKey = new Headers(init?.headers).get("x-api-key") ?? "";
+      return new Response("{}", { status: 200 });
+    },
+  );
+  assert.equal(seenUrl, "http://example.invalid/v1/models");
+  assert.equal(seenKey, "key-123");
+  assert.equal(result.status, "connected");
+});
+
+test("testProviderConnection reports unconfigured when API key is missing", async () => {
+  const result = await testProviderConnection({
+    ...base,
+    id: "deepseek",
+    requiresApiKey: true,
+    apiKeyEnv: "DEEPSEEK_API_KEY",
+    apiKey: "",
+    available: false,
+  });
+  assert.equal(result.status, "unconfigured");
+  assert.match(result.message, /DEEPSEEK_API_KEY/);
+  assert.equal(typeof result.checkedAt, "string");
 });

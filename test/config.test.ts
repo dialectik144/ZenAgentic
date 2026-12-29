@@ -57,5 +57,13 @@ test("loadConfig validates PORT and exposes no secrets publicly", () => {
   assert.equal(config.defaultProvider, "deepseek");
   const pub = publicProviders(config);
   assert.equal(JSON.stringify(pub).includes("secret-key"), false);
-  assert.deepEqual(Object.keys(pub[0]!).sort(), ["available", "id", "label", "model"]);
+  const local = pub.find((p) => p.id === "local-qwen")!;
+  assert.equal(local.requiresApiKey, false);
+  assert.equal(local.hasApiKey, false);
+  assert.equal(local.baseUrl, "http://127.0.0.1:8080/v1");
+  const deepseek = pub.find((p) => p.id === "deepseek")!;
+  assert.equal(deepseek.requiresApiKey, true);
+  assert.equal(deepseek.hasApiKey, true);
+  assert.equal(deepseek.apiKeyEnv, "DEEPSEEK_API_KEY");
+  assert.equal("apiKey" in deepseek, false);
 });

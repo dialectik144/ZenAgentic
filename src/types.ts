@@ -10,12 +10,26 @@ export type ProviderKind = "openai-compatible" | "anthropic";
 export interface ProviderConfig {
   id: string;
   label: string;
+  description: string;
   kind: ProviderKind;
   baseUrl: string;
   model: string;
   apiKey: string;
-  /** True when the provider has everything it needs (API key for cloud providers). */
+  /** True when this provider needs an API key (cloud providers). */
+  requiresApiKey: boolean;
+  /** Environment variable that supplies the API key, if any. */
+  apiKeyEnv?: string;
+  /** True when the provider has everything it needs to be used. */
   available: boolean;
+}
+
+export type ConnectionStatus = "connected" | "disconnected" | "error" | "unconfigured";
+
+export interface ProviderStatus {
+  id: string;
+  status: ConnectionStatus;
+  message: string;
+  checkedAt: string;
 }
 
 export interface ChatResult {

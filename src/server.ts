@@ -5,7 +5,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, publicProviders } from "./config.js";
 import type { AppConfig } from "./config.js";
-import { chat } from "./providers.js";
+import { chat, testProviderConnection } from "./providers.js";
 import type { FetchLike } from "./providers.js";
 import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage } from "./types.js";
@@ -106,7 +106,7 @@ export function createApp(
     const path = url.pathname;
 
     if (path === "/api/health" && method === "GET") {
-      sendJson(res, 200, { ok: true, name: "AgentFoundry", version: "0.1.0" });
+      sendJson(res, 200, { ok: true, name: "ZenAgentic", version: "0.1.0" });
       return;
     }
 
@@ -115,6 +115,19 @@ export function createApp(
         defaultProvider: config.defaultProvider,
         providers: publicProviders(config),
       });
+      return;
+    }
+
+    const testMatch = /^\/api\/providers\/([^/]+)\/(test|status)$/.exec(path);
+    if (testMatch && (method === "POST" || method === "GET")) {
+      const providerId = decodeURIComponent(testMatch[1]!);
+      const provider = config.providers.find((p) => p.id === providerId);
+      if (!provider) {
+        sendJson(res, 404, { error: `Unknown provider: ${providerId}` });
+        return;
+      }
+      const result = await testProviderConnection(provider, fetchImpl);
+      sendJson(res, 200, result);
       return;
     }
 
@@ -183,7 +196,7 @@ if (isMain) {
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : config.port;
-    console.log(`AgentFoundry listening on http://${config.host}:${port}`);
+    console.log(`ZenAgentic listening on http://${config.host}:${port}`);
     console.log(`Default provider: ${config.defaultProvider}`);
   });
   const shutdown = () => {
