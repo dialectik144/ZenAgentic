@@ -924,7 +924,10 @@ function renderDashboard() {
     : chatProvider
       ? chatProvider.model
       : null;
-  const codingReady = Boolean(opencodeIntegration && opencodeIntegration.enabled && opencodeIntegration.executionStatus === "available");
+  // executionStatus "available" only means the adapter is supported+enabled;
+  // "Ready" also requires a passed live check (lastState), never unchecked.
+  const codingReady = Boolean(opencodeIntegration && opencodeIntegration.enabled && opencodeIntegration.executionStatus === "available" && opencodeIntegration.lastState === "available");
+  const codingUnchecked = Boolean(opencodeIntegration && opencodeIntegration.enabled && !codingReady && opencodeIntegration.executionStatus === "available");
   const codingDisabled = Boolean(opencodeIntegration && opencodeIntegration.enabled === false);
   const waitingSessions = codingSessions.filter((s) => s.status === "waiting_approval");
   const runningSessions = codingSessions.filter((s) => s.status === "starting" || s.status === "running");
@@ -1008,7 +1011,7 @@ function renderDashboard() {
       <div class="card">
         <div class="card-head">
           <h3 class="card-title">Coding runtime (OpenCode)</h3>
-          <span class="chip ${codingReady ? "COMPLETED" : codingDisabled ? "FAILED" : "REVIEW"}">${codingReady ? "Ready" : codingDisabled ? "Turned off" : opencodeIntegration ? "Unavailable" : "Not set up"}</span>
+          <span class="chip ${codingReady ? "COMPLETED" : codingDisabled ? "FAILED" : "REVIEW"}">${codingReady ? "Ready" : codingDisabled ? "Turned off" : codingUnchecked ? "Enabled — not checked" : opencodeIntegration ? "Unavailable" : "Not set up"}</span>
         </div>
         ${
           !opencodeIntegration
@@ -1023,6 +1026,10 @@ function renderDashboard() {
                 ? `<p class="readiness-line"><strong>Ready for coding tasks.</strong></p>
                    <p class="readiness-next">${esc(opencodeIntegration.executionMessage || "OpenCode is enabled.")}</p>
                    <button type="button" class="btn sm primary" data-goto="coding">Start a coding task</button>`
+                : codingUnchecked
+                  ? `<p class="readiness-line"><strong>OpenCode is enabled but its connection has not been checked.</strong></p>
+                   <p class="readiness-next">Run Test in Integrations to check the live OpenCode service before starting a coding task.</p>
+                   <button type="button" class="btn sm primary" data-goto="integrations">Check in Integrations</button>`
                 : `<p class="readiness-line"><strong>OpenCode is enabled but not currently available.</strong></p>
                    <p class="readiness-next">${esc(opencodeIntegration.executionMessage || "Test the connection in Integrations.")}</p>
                    <button type="button" class="btn sm primary" data-goto="integrations">Check in Integrations</button>`

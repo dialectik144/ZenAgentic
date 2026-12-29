@@ -63,6 +63,11 @@ test("overview: readiness separates Chat provider from OpenCode runtime using re
   assert.match(app, /your messages will go to/);
   assert.match(app, /Coding runtime \(OpenCode\)/);
   assert.match(app, /opencodeIntegration\.executionStatus === "available"/);
+  // M1: "available" (supported+enabled) alone must not read as Ready; a passed
+  // live check (lastState) is required, unchecked shows "Enabled — not checked".
+  assert.match(app, /opencodeIntegration\.lastState === "available"/);
+  assert.match(app, /codingUnchecked/);
+  assert.match(app, /Enabled — not checked/);
   assert.match(app, /opencodeIntegration\.executionMessage/);
   assert.match(app, /Chat providers above are separate/);
 });
