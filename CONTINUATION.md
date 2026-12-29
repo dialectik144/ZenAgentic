@@ -5,10 +5,26 @@ Last updated: 2026-12-29
 ## Verified current state
 
 - **Branch:** `master`
-- **Latest code commit:** the integration-switches commit (OpenCode switch gates all coding/tool paths & persists; non-OpenCode kinds labelled execution-unavailable) on top of `48d126a` (model selection end-to-end); **nothing new pushed** (approval required).
+- **Latest code commit:** the workspace-permissions commit (server-blocked outside-path approvals, escaping-symlink workspace rejection, honest blocked UI) on top of `847d46a` (integration switches); **nothing new pushed** (approval required).
 - **GitHub state (verified 2026-12-29 via `git fetch` + `gh api`):** `origin/master` = `070988a` (`Update continuation notes for model management and routing milestone`); local `master` is **ahead by 9 commits**. The one CI run on the pushed commit is **52520150723** — see Windows status below.
-- **Working tree:** clean after the integration-switches commit.
-- **Running process:** **current build**, restarted 2026-12-29 for integration-switch fixes (ZenAgentic only, pid 28601; OpenCode untouched) on `http://127.0.0.1:3000`. Pre-restart DB backup under `/tmp/opencode/zen-pre-integrations/zenagentic.db`; existing 2 completed sessions preserved.
+- **Working tree:** clean after the workspace-permissions commit.
+- **Running process:** **current build**, restarted 2026-12-29 for workspace-permission fixes (ZenAgentic only, pid 31277; OpenCode untouched) on `http://127.0.0.1:3000`. Pre-restart DB backup under `/tmp/opencode/zen-pre-permissions/zenagentic.db`; existing 2 completed sessions preserved.
+
+## Workspace permissions verified and hardened (2026-12-29)
+
+- **Live trace (real OpenCode free model `opencode/deepseek-v4.1-flash-free`, $0, throwaway ZenAgentic + disposable project, harmless markers inside/outside):**
+  - Read inside workspace (`inside.txt`) succeeded; read outside absolute path (`/tmp/.../outside.txt`) was denied by OpenCode with `Permission denied: external_directory` and no content exposed.
+  - **Demonstrated escape:** a symlink inside the workspace (`escape-link.txt -> ../outside.txt`) was **followed by OpenCode's allowed read** and returned `OUTSIDE-MARKER-7f3a` (OpenCode's path-prefix check did not resolve symlinks). Fixed.
+  - **Demonstrated misleading UI state:** a shell approval request `cat /tmp/.../outside.txt` was labelled normal / “Runs a command in the selected workspace”, even though approving it would read outside the workspace. Fixed.
+  - Denied edit/shell approvals were already real: rejecting an inside edit or shell command returned `permission.rejected`, left workspace/outside files unchanged, and tool transcript recorded an error. Approving an inside-workspace shell command (`printf CHANGED > inside.txt`) succeeded and only changed the disposable workspace file.
+- **Fixes:**
+  1. `assessPermission(request, workspaceDir?)` now returns `blocked` and classifies shell/read/edit requests referencing absolute outside paths, `..` traversal, `$HOME`/`~`, Windows drive paths outside, or existing symlinks whose realpath is outside as high-risk **blocked** with an explicit reason. External-directory requests are always blocked.
+  2. Permission reply route (`POST /api/coding/sessions/:id/permissions/:requestId`) refuses `decision:"once"` for blocked requests with HTTP 403 “Approval blocked: … outside the selected workspace” and does **not** forward the approval to OpenCode; the pending request stays rejectable. Reject still forwards to OpenCode and blocks execution.
+  3. Workspace resolution now scans the workspace for symlinks whose real target is outside the canonical workspace and rejects such workspaces with HTTP 403 before coding options/sessions/tasks/model discovery (internal symlinks remain allowed). This closes the demonstrated OpenCode symlink-follow escape; note shell is not a full OS sandbox, so arbitrary computed paths remain a documented VM/container caveat.
+  4. Permission cards show a `Blocked` chip/reason and disable “Approve once” (“Approval blocked”) for server-blocked requests; still offer Reject. Policy text and UI hints updated to be honest about shell isolation.
+- **Automated evidence (`test/coding.test.ts`, `test/security.test.ts`):** unit checks for inside allowed vs absolute/`..`/external-directory/symlink blocked; fixture API test confirms inside-shell approval works, outside-shell/outside-edit/external-directory are `blocked:true` and approval returns 403 without reaching OpenCode, pending remains rejectable, rejection returns to OpenCode and produces tool error/no diff, files unchanged. Security test confirms workspace with escaping symlink is rejected by `/api/coding/options` and `/api/coding/sessions` (internal symlink alias allowed in live). Full suite **88/88 pass**.
+- **Post-fix live evidence:** workspace with `escape-link.txt -> outside.txt` rejected at `/api/coding/options` and `/api/coding/sessions` with HTTP 403 `Workspace contains a symlink that points outside the selected workspace`; after removing the escaping symlink while keeping internal `alias-link.txt -> inside.txt`, options returned 200 (197 models), reading alias returned only inside marker, direct outside read still denied by OpenCode, and shell `cat /tmp/.../outside.txt` appeared as `blocked:true, risk:high`; `POST decision:"once"` returned 403 “Approval blocked…”, did not execute, reject returned 200, transcript showed permission rejected, and outside marker file stayed unchanged. Temp instance/data removed; main ZenAgentic restarted onto current build after backup; existing 2 completed sessions preserved; OpenCode PID/service untouched.
+- **Remaining limitation (honest):** shell commands are not an OS-level sandbox; the server blocks obvious path escapes and symlink targets, but arbitrary computed/environment-obfuscated shell code cannot be proven confined — use a VM/container for hard isolation. Browser rendering of blocked chip not visually tested (no headless browser).
 
 ## Integration switches made truthful (2026-12-29)
 
@@ -109,7 +125,7 @@ Last updated: 2026-12-29
 
 - Environment: Android Termux (Ubuntu 26.04 proot), aarch64, Node v26.15.1, npm 11.21.3.
 - `npm run typecheck` → exit 0
-- `npm test` → **87 tests, 87 pass, 0 fail** (locally, Node 26; includes route-inventory/mobile source checks, legacy-DB regression, model discovery/selection, agent-profile execution, `test/review.test.ts`, `test/integrations.test.ts` persistence/gating/unavailable-execution tests, and expanded selected-model Chat/agent/reviewer truthfulness tests)
+- `npm test` → **88 tests, 88 pass, 0 fail** (locally, Node 26; includes route-inventory/mobile source checks, legacy-DB regression, model discovery/selection, agent-profile execution, `test/review.test.ts`, `test/integrations.test.ts`, and workspace-boundary approval/symlink tests)
   - Schema version assertions updated 4→5 for `coding_sessions.review_json`; foundation process-spawn guard now allows only `src/review.ts` (asserting `shell: false`, fixed `test/typecheck/lint` allowlist), all other `src/*.ts` still may not import `child_process`.
   - Previous 65 tests preserved and passing (schema-version assertions updated 3→4; routing fixture gained `locationClass: null`; no behavioural regressions).
   - New `test/audit-fixes.test.ts` (5 tests): compiled-test discovery via `scripts/run-tests.mjs`; non-loopback bind requires `ZENAGENTIC_AUTH_TOKEN`; `/api/chat` validates and applies `routeRequirements` (privacy/local-only blocked before provider calls, routing honours them); unexpected errors return generic 500 without leaking internals; CI/continuation docs match GitHub run 52520150723.

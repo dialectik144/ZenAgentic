@@ -288,6 +288,35 @@ test("security: symlink escapes blocked for workspaces and static files", async 
     assert.equal(insideLink.status, 503);
     assert.equal((await insideLink.text()).includes("TOP SECRET"), false);
 
+    // A workspace containing a symlink that points outside is rejected
+    // before any coding/OpenCode action can use it.
+    const project = join(root, "project");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "inside.txt"), "ok");
+    symlinkSync(join(outside, "secret.txt"), join(project, "leak.txt"));
+    symlinkSync(join(project, "inside.txt"), join(project, "alias.txt"));
+    const escapingWorkspace = await fetch(
+      `${base}/api/coding/options?directory=${encodeURIComponent(project)}`,
+    );
+    assert.equal(escapingWorkspace.status, 403);
+    assert.match(
+      (await escapingWorkspace.json()).error,
+      /symlink that points outside the selected workspace/,
+    );
+    const createInEscaping = await fetch(`${base}/api/coding/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        directory: project,
+        providerID: "opencode",
+        modelId: "free-model",
+        agent: "build",
+        prompt: "x",
+      }),
+    });
+    assert.equal(createInEscaping.status, 403);
+    assert.match((await createInEscaping.json()).error, /symlink that points outside/);
+
     // Static traversal with encoded dots stays blocked
     const traversal = await fetch(`${base}/..%2foutside%2fsecret.txt`);
     assert.equal([403, 404].includes(traversal.status), true);

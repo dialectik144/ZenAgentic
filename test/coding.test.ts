@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
@@ -316,7 +316,51 @@ function createFakeOpenCode(password: string, projectDir = "/tmp/zenagentic-fake
           time: { created: Date.now() },
         });
         const session = sessions.get(sessionID)!;
-        if (text.includes("cancel-me")) {
+        if (text.includes("outside-shell")) {
+          running.add(sessionID);
+          permissions.set(sessionID, [
+            {
+              id: `per_${sessionID}_1`,
+              sessionID,
+              action: "shell",
+              resources: ["cat /tmp/zenagentic-outside.txt"],
+              save: ["*"],
+            },
+          ]);
+        } else if (text.includes("outside-edit")) {
+          running.add(sessionID);
+          permissions.set(sessionID, [
+            {
+              id: `per_${sessionID}_1`,
+              sessionID,
+              action: "edit",
+              resources: ["../outside.txt"],
+              save: ["*"],
+            },
+          ]);
+        } else if (text.includes("outside-dir")) {
+          running.add(sessionID);
+          permissions.set(sessionID, [
+            {
+              id: `per_${sessionID}_1`,
+              sessionID,
+              action: "external_directory",
+              resources: ["/etc/*"],
+              save: ["*"],
+            },
+          ]);
+        } else if (text.includes("inside-shell")) {
+          running.add(sessionID);
+          permissions.set(sessionID, [
+            {
+              id: `per_${sessionID}_1`,
+              sessionID,
+              action: "shell",
+              resources: ["npm test"],
+              save: ["*"],
+            },
+          ]);
+        } else if (text.includes("cancel-me")) {
           running.add(sessionID);
           permissions.set(sessionID, [
             {
@@ -466,6 +510,58 @@ test("assessPermission flags sensitive paths and destructive commands", () => {
   assert.equal(assessPermission({ action: "external_directory", resources: ["/etc/*"] }).risk, "high");
   assert.equal(assessPermission({ action: "generate_image", resources: ["x"] }).risk, "high");
   assert.equal(assessPermission({ action: "read", resources: ["/home/u/.ssh/id_rsa"] }).risk, "high");
+  const ws = "/tmp/zenagentic-ws";
+  assert.equal(assessPermission({ action: "edit", resources: ["src/app.ts"] }, ws).blocked, false);
+  assert.equal(assessPermission({ action: "shell", resources: ["npm test"] }, ws).blocked, false);
+  assert.equal(
+    assessPermission({ action: "shell", resources: ["printf CHANGED > inside.txt"] }, ws).blocked,
+    false,
+  );
+  const outsideShell = assessPermission(
+    { action: "shell", resources: ["cat /tmp/zenagentic-outside.txt"] },
+    ws,
+  );
+  assert.equal(outsideShell.blocked, true);
+  assert.equal(outsideShell.risk, "high");
+  assert.match(outsideShell.reason, /outside the selected workspace/);
+  assert.equal(
+    assessPermission({ action: "shell", resources: ["cat ../outside.txt"] }, ws).blocked,
+    true,
+  );
+  assert.equal(
+    assessPermission({ action: "read", resources: ["../outside.txt"] }, ws).blocked,
+    true,
+  );
+  assert.equal(
+    assessPermission({ action: "edit", resources: ["/etc/passwd"] }, ws).blocked,
+    true,
+  );
+  assert.equal(
+    assessPermission({ action: "external_directory", resources: ["/etc/*"] }, ws).blocked,
+    true,
+  );
+  // A symlink inside the workspace that resolves outside is also blocked.
+  const linkDir = mkdtempSync(join(tmpdir(), "zenagentic-perm-link-"));
+  try {
+    const linkWs = join(linkDir, "ws");
+    mkdirSync(linkWs);
+    writeFileSync(join(linkDir, "outside.txt"), "outside");
+    try {
+      symlinkSync(join(linkDir, "outside.txt"), join(linkWs, "escape.txt"));
+      assert.equal(
+        assessPermission({ action: "shell", resources: ["cat escape.txt"] }, linkWs).blocked,
+        true,
+      );
+      assert.equal(
+        assessPermission({ action: "read", resources: ["escape.txt"] }, linkWs).blocked,
+        true,
+      );
+    } catch {
+      /* symlinks unavailable on this platform */
+    }
+  } finally {
+    rmSync(linkDir, { recursive: true, force: true });
+  }
 });
 
 test("CODING_PERMISSIONS restricts to workspace and asks for edits/shell", () => {
@@ -861,6 +957,145 @@ test("API: coding agent workflow with OpenCode service", async () => {
 
     // Unknown session 404
     assert.equal((await jsonRequest(`${base}/api/coding/sessions/nope`, "GET")).status, 404);
+  } finally {
+    await close(app);
+    store.close();
+    await close(fake.server);
+    for (const [key, value] of Object.entries(oldEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("API: coding workspace boundary blocks outside-path approvals; reject really prevents execution", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-boundary-"));
+  const workspaceRoot = join(dir, "workspace-root");
+  const workspace = join(workspaceRoot, "project");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "inside.txt"), "INSIDE\n");
+  writeFileSync(join(workspaceRoot, "outside.txt"), "OUTSIDE\n");
+  const password = "boundary-test-password";
+  const fake = createFakeOpenCode(password, workspace);
+  const oldEnv = {
+    OPENCODE_SERVICE_FILE: process.env.OPENCODE_SERVICE_FILE,
+    OPENCODE_SERVER_URL: process.env.OPENCODE_SERVER_URL,
+    OPENCODE_PASSWORD: process.env.OPENCODE_PASSWORD,
+  };
+  process.env.OPENCODE_SERVER_URL = await fake.start();
+  process.env.OPENCODE_PASSWORD = password;
+  delete process.env.OPENCODE_SERVICE_FILE;
+  const config = loadConfig({ DATA_DIR: join(dir, "data"), WORKSPACE_ROOTS: workspaceRoot });
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
+  const port = await listen(app);
+  const base = `http://127.0.0.1:${port}`;
+  const start = async (prompt: string) => {
+    const created = await jsonRequest(`${base}/api/coding/sessions`, "POST", {
+      directory: workspace,
+      providerID: "opencode",
+      modelId: "free-model",
+      agent: "build",
+      prompt,
+    });
+    assert.equal(created.status, 201, created.text);
+    const detail = await jsonRequest(`${base}/api/coding/sessions/${created.data.id}`, "GET");
+    assert.equal(detail.status, 200, detail.text);
+    return { id: created.data.id as string, perm: detail.data.opencode.permissions[0] };
+  };
+  try {
+    // Inside-workspace shell command is still approvable once.
+    const inside = await start("inside-shell");
+    assert.equal(inside.perm.action, "shell");
+    assert.equal(inside.perm.blocked, false);
+    assert.equal(inside.perm.risk, "normal");
+    const insideApprove = await jsonRequest(
+      `${base}/api/coding/sessions/${inside.id}/permissions/${inside.perm.id}`,
+      "POST",
+      { decision: "once" },
+    );
+    assert.equal(insideApprove.status, 200, insideApprove.text);
+    assert.equal(fake.replies.at(-1)!.decision, "once");
+
+    // Shell command referencing an outside absolute path: marked blocked/high
+    // risk in the UI/API, approval refused server-side, rejection blocks it.
+    const outsideShell = await start("outside-shell");
+    assert.equal(outsideShell.perm.blocked, true);
+    assert.equal(outsideShell.perm.risk, "high");
+    assert.match(outsideShell.perm.riskReason, /outside the selected workspace/);
+    const repliesBefore = fake.replies.length;
+    const blockedApprove = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideShell.id}/permissions/${outsideShell.perm.id}`,
+      "POST",
+      { decision: "once" },
+    );
+    assert.equal(blockedApprove.status, 403, blockedApprove.text);
+    assert.match(blockedApprove.data.error, /Approval blocked:.*outside the selected workspace/);
+    assert.equal(fake.replies.length, repliesBefore, "blocked approval must not reach OpenCode");
+    const stillPending = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideShell.id}`,
+      "GET",
+    );
+    assert.equal(stillPending.data.opencode.permissions.length, 1);
+    const rejectShell = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideShell.id}/permissions/${outsideShell.perm.id}`,
+      "POST",
+      { decision: "reject", message: "outside workspace" },
+    );
+    assert.equal(rejectShell.status, 200, rejectShell.text);
+    assert.equal(fake.replies.at(-1)!.decision, "reject");
+    const rejectedShell = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideShell.id}`,
+      "GET",
+    );
+    assert.equal(rejectedShell.data.opencode.status, "completed");
+    assert.equal(rejectedShell.data.opencode.messages[1].tools[0].status, "error");
+    assert.match(rejectedShell.data.opencode.messages[1].tools[0].error, /Rejected by user/);
+
+    // Edit with a parent-traversal path is blocked from approval; reject works.
+    const outsideEdit = await start("outside-edit");
+    assert.equal(outsideEdit.perm.action, "edit");
+    assert.equal(outsideEdit.perm.blocked, true);
+    assert.equal(outsideEdit.perm.risk, "high");
+    const editApprove = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideEdit.id}/permissions/${outsideEdit.perm.id}`,
+      "POST",
+      { decision: "once" },
+    );
+    assert.equal(editApprove.status, 403, editApprove.text);
+    const editReject = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideEdit.id}/permissions/${outsideEdit.perm.id}`,
+      "POST",
+      { decision: "reject" },
+    );
+    assert.equal(editReject.status, 200, editReject.text);
+    const rejectedEdit = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideEdit.id}`,
+      "GET",
+    );
+    assert.equal(rejectedEdit.data.opencode.diff.length, 0);
+    assert.equal(
+      readFileSync(join(workspaceRoot, "outside.txt"), "utf8"),
+      "OUTSIDE\n",
+    );
+
+    // External-directory request is always blocked from approval.
+    const outsideDir = await start("outside-dir");
+    assert.equal(outsideDir.perm.action, "external_directory");
+    assert.equal(outsideDir.perm.blocked, true);
+    const dirApprove = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideDir.id}/permissions/${outsideDir.perm.id}`,
+      "POST",
+      { decision: "once" },
+    );
+    assert.equal(dirApprove.status, 403, dirApprove.text);
+    const dirReject = await jsonRequest(
+      `${base}/api/coding/sessions/${outsideDir.id}/permissions/${outsideDir.perm.id}`,
+      "POST",
+      { decision: "reject" },
+    );
+    assert.equal(dirReject.status, 200, dirReject.text);
   } finally {
     await close(app);
     store.close();

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { detectEnvironment, openCodeStateDirs } from "./platform.js";
 
 export { detectEnvironment, openCodeStateDirs } from "./platform.js";
@@ -78,46 +78,131 @@ const SENSITIVE_PATH =
 const DANGEROUS_SHELL =
   /\b(rm|rmdir|dd|mkfs|sudo|chmod|chown|shutdown|reboot|kill|pkill)\b|\bgit\s+(push|reset\s+--hard|clean)\b|\bnpm\s+publish\b|\b(docker|kubectl|terraform|aws|gcloud|az|vercel|netlify|heroku|fly|railway|ssh|scp)\b|(\bcurl\b|\bwget\b)|>\s*\//i;
 
+function pathEscapesWorkspace(raw: string, workspace: string): boolean {
+  const value = raw.trim().replace(/^["']|["']$/g, "");
+  if (!value) return false;
+  if (
+    /(^|[^A-Za-z0-9_])~(\/|\\|$)/.test(value) ||
+    /\$\{?HOME\}?/i.test(value) ||
+    /%USERPROFILE%/i.test(value)
+  ) {
+    return true;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(value)) {
+    if (process.platform !== "win32") return true;
+    const ws = resolve(workspace);
+    const rel = relative(ws, resolve(value));
+    if (rel.startsWith("..") || isAbsolute(rel)) return true;
+  } else if (value.startsWith("/")) {
+    const ws = resolve(workspace);
+    const rel = relative(ws, resolve(value));
+    if (rel.startsWith("..") || isAbsolute(rel)) return true;
+  }
+  // Any parent traversal token is conservatively blocked: shell cwd changes
+  // make its real target ambiguous, so approval must not assume it is safe.
+  if (value.split(/[\\/]/).includes("..")) return true;
+  // Existing symlinks are resolved too: a symlink inside the workspace that
+  // points outside must not be usable through an approved request.
+  try {
+    const ws = existsSync(workspace) ? realpathSync(workspace) : resolve(workspace);
+    const candidate = isAbsolute(value) ? value : resolve(workspace, value);
+    if (existsSync(candidate)) {
+      const real = realpathSync(candidate);
+      const rel = relative(ws, real);
+      if (rel.startsWith("..") || isAbsolute(rel)) return true;
+    }
+  } catch {
+    /* unreadable/broken target is not usable */
+  }
+  return false;
+}
+
+function shellReferencesOutsideWorkspace(command: string, workspace: string): boolean {
+  const tokens = command.match(/(?:[^\s"'`<>|;&()]+|"[^"]*"|'[^']*')/g) ?? [];
+  for (const rawToken of tokens) {
+    const token = rawToken.replace(/^["']|["']$/g, "");
+    const candidates = [token];
+    if (token.includes("=")) {
+      candidates.push(token.slice(token.indexOf("=") + 1));
+    }
+    for (const candidate of candidates) {
+      if (pathEscapesWorkspace(candidate, workspace)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Classify a pending permission request for the approval UI.
- * Risk classification is advisory; the permission gate itself is enforced by
- * OpenCode using CODING_PERMISSIONS.
+ * Risk classification is advisory except `blocked`: when a workspace directory
+ * is given, requests referencing paths outside it are blocked from approval
+ * (server-enforced in the permission reply route). The underlying permission
+ * gate for other actions is still enforced by OpenCode using CODING_PERMISSIONS.
  */
-export function assessPermission(request: {
-  action?: string;
-  resources?: string[];
-}): { risk: "high" | "normal"; reason: string } {
+export function assessPermission(
+  request: {
+    action?: string;
+    resources?: string[];
+  },
+  workspaceDir?: string,
+): { risk: "high" | "normal"; reason: string; blocked: boolean } {
   const action = request.action ?? "";
   const resources = request.resources ?? [];
   const joined = resources.join(" ");
 
-  if (action === "read" || action === "edit" || action === "external_directory") {
-    if (resources.some((r) => SENSITIVE_PATH.test(r.replace(/\\/g, "/")))) {
-      return { risk: "high", reason: "Sensitive file access" };
+  if (action === "external_directory") {
+    return {
+      risk: "high",
+      reason: "Access outside the selected workspace is blocked",
+      blocked: true,
+    };
+  }
+  if (workspaceDir && (action === "read" || action === "edit")) {
+    if (resources.some((r) => pathEscapesWorkspace(r, workspaceDir))) {
+      return {
+        risk: "high",
+        reason: "Requested path is outside the selected workspace; approval is blocked",
+        blocked: true,
+      };
     }
   }
-  if (action === "external_directory") {
-    return { risk: "high", reason: "Access outside the selected workspace" };
+  if (workspaceDir && action === "shell") {
+    if (resources.some((r) => shellReferencesOutsideWorkspace(r, workspaceDir))) {
+      return {
+        risk: "high",
+        reason: "Command references a path outside the selected workspace; approval is blocked",
+        blocked: true,
+      };
+    }
+  }
+  if (action === "read" || action === "edit") {
+    if (resources.some((r) => SENSITIVE_PATH.test(r.replace(/\\/g, "/")))) {
+      return { risk: "high", reason: "Sensitive file access", blocked: false };
+    }
   }
   if (action === "generate_image") {
-    return { risk: "high", reason: "May incur provider charges" };
+    return { risk: "high", reason: "May incur provider charges", blocked: false };
   }
   if (action === "shell") {
     if (DANGEROUS_SHELL.test(joined)) {
-      return { risk: "high", reason: "Potentially destructive command or external/deployment action" };
+      return {
+        risk: "high",
+        reason: "Potentially destructive command or external/deployment action",
+        blocked: false,
+      };
     }
-    return { risk: "normal", reason: "Runs a command in the selected workspace" };
+    return { risk: "normal", reason: "Runs a command in the selected workspace", blocked: false };
   }
   if (action === "edit") {
-    return { risk: "normal", reason: "Changes files in the selected workspace" };
+    return { risk: "normal", reason: "Changes files in the selected workspace", blocked: false };
   }
   if (action === "webfetch" || action === "websearch") {
-    return { risk: "normal", reason: "Requests information from the internet" };
+    return { risk: "normal", reason: "Requests information from the internet", blocked: false };
   }
   if (action === "read") {
-    return { risk: "normal", reason: "Reads a project file" };
+    return { risk: "normal", reason: "Reads a project file", blocked: false };
   }
-  return { risk: "normal", reason: "" };
+  return { risk: "normal", reason: "", blocked: false };
 }
 
 /** Candidate OpenCode service registration files, in priority order. */

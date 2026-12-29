@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
@@ -514,6 +514,55 @@ function isInsideRoot(root: string, target: string): boolean {
 }
 
 /**
+ * Reject workspaces containing symlinks whose real target is outside the
+ * workspace. OpenCode's path-prefix permission check does not resolve
+ * symlinks, so a link inside the workspace could otherwise expose outside
+ * files to allowed read/edit actions.
+ */
+function assertNoEscapingSymlinks(workspace: string): void {
+  const root = realpathSync(workspace);
+  const stack = [""];
+  let visited = 0;
+  while (stack.length > 0) {
+    const relDir = stack.pop()!;
+    const absDir = relDir === "" ? root : join(root, relDir);
+    let entries: Array<{ name: string; isSymbolicLink(): boolean; isDirectory(): boolean }>;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > 100_000) {
+        throw new ProviderError(
+          "Workspace has too many entries to verify symlink containment safely.",
+          400,
+        );
+      }
+      const rel = relDir === "" ? entry.name : join(relDir, entry.name);
+      const abs = join(absDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        let real: string;
+        try {
+          real = realpathSync(abs);
+        } catch {
+          continue; // broken symlink cannot expose a target
+        }
+        if (!isInsideRoot(root, real)) {
+          throw new ProviderError(
+            `Workspace contains a symlink that points outside the selected workspace: ${rel}`,
+            403,
+          );
+        }
+      } else if (entry.isDirectory()) {
+        stack.push(rel);
+      }
+    }
+  }
+}
+
+/**
  * Resolve a workspace directory to its canonical real path, rejecting
  * non-existent paths, non-directories and symlink escapes outside the
  * optional WORKSPACE_ROOTS allowlist.
@@ -549,6 +598,7 @@ function resolveWorkspaceDirectory(input: unknown, roots: string[]): string {
       );
     }
   }
+  assertNoEscapingSymlinks(canonical);
   return canonical;
 }
 
@@ -1648,12 +1698,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (store.markPermissionNotice(permId, stored.id)) {
         const action = String(perm.action ?? "action");
         const resources = Array.isArray(perm.resources) ? perm.resources.map(String) : [];
-        const assessment = assessPermission({ action, resources });
+        const assessment = assessPermission({ action, resources }, stored.directory);
         store.createInbox(
           "approval",
           `Approval needed: ${action}`,
           `${stored.title}\n${resources.join(", ") || "(no resource)"}${
-            assessment.risk === "high" ? `\nHIGH RISK: ${assessment.reason}` : ""
+            assessment.blocked
+              ? `\nBLOCKED: ${assessment.reason}`
+              : assessment.risk === "high"
+                ? `\nHIGH RISK: ${assessment.reason}`
+                : ""
           }`,
         );
       }
@@ -6292,7 +6346,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const permissions = rawPermissions.map((perm) => {
         const action = typeof perm.action === "string" ? perm.action : "";
         const resources = Array.isArray(perm.resources) ? perm.resources.map(String) : [];
-        const assessment = assessPermission({ action, resources });
+        const assessment = assessPermission({ action, resources }, updated.directory);
         return {
           id: perm.id,
           sessionID: perm.sessionID,
@@ -6303,6 +6357,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           message: perm.message ?? "",
           risk: assessment.risk,
           riskReason: assessment.reason,
+          blocked: assessment.blocked,
         };
       });
       sendJson(res, 200, {
@@ -6401,6 +6456,27 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         message = body.message.slice(0, 1000);
       }
       const client = await requireAppOpenCodeClient();
+      if (decision === "once") {
+        const pendingResp = await client.listPermissions(id).catch(() => ({ data: [] }));
+        const pending = (Array.isArray(pendingResp.data) ? pendingResp.data : []).map((p) =>
+          asRecord(p),
+        );
+        const target = pending.find((p) => String(p.id ?? "") === requestId);
+        if (!target) {
+          throw new ProviderError(
+            "Permission request is no longer pending; refresh the session before responding.",
+            409,
+          );
+        }
+        const action = typeof target.action === "string" ? target.action : "";
+        const resources = Array.isArray(target.resources)
+          ? target.resources.map(String)
+          : [];
+        const assessment = assessPermission({ action, resources }, stored.directory);
+        if (assessment.blocked) {
+          throw new ProviderError(`Approval blocked: ${assessment.reason}`, 403);
+        }
+      }
       await client.replyPermission(id, requestId, decision, message);
       sendJson(res, 200, { ok: true, decision, requestId });
       return;

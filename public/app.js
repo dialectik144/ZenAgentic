@@ -4449,8 +4449,8 @@ function renderCoding() {
         <ul class="policy-list">
           <li><strong>Allowed:</strong> read, search (glob/grep), <code>git status</code>, <code>git diff</code>, <code>git log</code>, <code>git show</code> inside the selected workspace.</li>
           <li><strong>Approval required:</strong> file edits, shell commands (including tests), <code>.env</code> or other sensitive file reads, web fetches/searches.</li>
-          <li><strong>Blocked by default:</strong> access outside the workspace, subagents, browser, skill execution, image generation (may cost money), Code Mode execution.</li>
-          <li><strong>Never offered:</strong> “Allow always” — approvals apply once. Destructive commands are flagged in the approval card. For stronger isolation, run in a VM/container; shell directory detection is best effort.</li>
+          <li><strong>Blocked by default:</strong> access outside the workspace (external-directory reads/edits are denied by OpenCode; approval requests referencing outside paths are server-blocked), subagents, browser, skill execution, image generation (may cost money), Code Mode execution.</li>
+          <li><strong>Never offered:</strong> “Allow always” — approvals apply once. Destructive commands are flagged in the approval card. Shell is not an OS sandbox: approval blocks obvious outside-path references, but for hard isolation run in a VM/container.</li>
         </ul>
       </div>
     </div>
@@ -4702,17 +4702,17 @@ function codingPermissionsHtml(permissions) {
         ${permissions
           .map(
             (p) => `
-          <div class="permission-item ${p.risk === "high" ? "high-risk" : ""}">
+          <div class="permission-item ${p.risk === "high" || p.blocked ? "high-risk" : ""}">
             <div class="row spread">
               <span class="item-title">${esc(p.action)}</span>
-              <span class="chip ${p.risk === "high" ? "FAILED" : "REVIEW"}">${p.risk === "high" ? "High risk" : "Needs approval"}</span>
+              <span class="chip ${p.risk === "high" || p.blocked ? "FAILED" : "REVIEW"}">${p.blocked ? "Blocked" : p.risk === "high" ? "High risk" : "Needs approval"}</span>
             </div>
             <div class="mono small">${esc((p.resources || []).join(", ") || "(no resource)")}</div>
-            ${p.riskReason ? `<div class="small ${p.risk === "high" ? "danger-text" : "muted"}">${esc(p.riskReason)}</div>` : ""}
+            ${p.riskReason ? `<div class="small ${p.risk === "high" || p.blocked ? "danger-text" : "muted"}">${esc(p.riskReason)}</div>` : ""}
             ${p.message ? `<div class="small muted">${esc(p.message)}</div>` : ""}
             ${permissionFilesHtml(p)}
             <div class="item-actions">
-              <button type="button" class="btn sm primary" data-perm-decision="once" data-perm-id="${esc(p.id)}">Approve once</button>
+              <button type="button" class="btn sm primary" data-perm-decision="once" data-perm-id="${esc(p.id)}" ${p.blocked ? `disabled title="Approval blocked by workspace policy"` : ""}>${p.blocked ? "Approval blocked" : "Approve once"}</button>
               <button type="button" class="btn sm danger" data-perm-decision="reject" data-perm-id="${esc(p.id)}">Reject</button>
             </div>
           </div>`,
