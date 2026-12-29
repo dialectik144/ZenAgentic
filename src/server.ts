@@ -2676,12 +2676,159 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  /** Root→task agent chain, exactly as execution builds it (shared so the receipt previews the same chain). */
+  function agentChainForTask(task: Task, agent: Agent): { ancestors: Task[]; agentChain: Agent[] } {
+    const ancestors = store.getTaskAncestors(task.id);
+    const chainTasks = [...ancestors, task];
+    const agentChain: Agent[] = [];
+    for (const chainTask of chainTasks) {
+      if (!chainTask.agentId) continue;
+      const chainAgent = store.getAgent(chainTask.agentId);
+      if (chainAgent && !agentChain.some((a) => a.id === chainAgent.id)) {
+        agentChain.push(chainAgent);
+      }
+    }
+    if (!agentChain.some((a) => a.id === agent.id)) agentChain.push(agent);
+    return { ancestors, agentChain };
+  }
+
+  /**
+   * Pre-run context receipt: what execution *would* receive, computed with the
+   * same pure selectors execution uses (tool policy, memory selection, budget
+   * caps, playbook loader). Model/destination are only *configured* here —
+   * live OpenCode availability is decided at run and labelled as such. File
+   * and note contents are never included, only names/titles and reasons.
+   */
+  function buildTaskContextReceipt(task: Task) {
+    const agent = task.agentId ? store.getAgent(task.agentId) : null;
+    const agentChain = agent ? agentChainForTask(task, agent).agentChain : [];
+    let resolvedWorkspace: string | null = null;
+    let workspaceError = "";
+    if (task.workspace) {
+      try {
+        resolvedWorkspace = resolveWorkspaceDirectory(task.workspace, config.workspaceRoots);
+      } catch (err) {
+        workspaceError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const effective = agentChain.length > 0
+      ? computeEffectiveToolPolicy({ globalTools: store.listTools(), agentChain })
+      : null;
+    const memorySelection = agent
+      ? selectMemoriesForAgent({ store, agent, task, agentChain })
+      : null;
+    const accessRank: Record<Agent["memoryAccess"], number> = { none: 0, project: 1, all: 2 };
+    let effectiveMemoryAccess: Agent["memoryAccess"] | null = null;
+    for (const chainAgent of agentChain) {
+      if (!effectiveMemoryAccess || accessRank[chainAgent.memoryAccess] < accessRank[effectiveMemoryAccess]) {
+        effectiveMemoryAccess = chainAgent.memoryAccess;
+      }
+    }
+    let playbook: {
+      selected: string;
+      state: string;
+      toolboxFiles: string[];
+      skippedToolboxRefs: string[];
+    } | null = null;
+    if (task.playbookId) {
+      try {
+        const loaded = loadPlaybookContext({
+          playbookDir: config.playbookDir,
+          playbookId: task.playbookId,
+          workspaceDir: resolvedWorkspace,
+        });
+        playbook = {
+          selected: task.playbookTitle ?? loaded.playbook.title,
+          state: "preview resolved — contents are re-read at run",
+          toolboxFiles: loaded.toolboxFiles.map((f) => f.path),
+          skippedToolboxRefs: loaded.skippedToolboxRefs,
+        };
+      } catch (err) {
+        playbook = {
+          selected: task.playbookTitle ?? task.playbookId,
+          state: `selected — preview could not load it: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`,
+          toolboxFiles: [],
+          skippedToolboxRefs: [],
+        };
+      }
+    }
+    const selection = agent ? resolveAgentModelConfig(agent) : null;
+    const orchestration = store.getOrchestrationSettings();
+    const costCaps = [
+      { source: "task", usd: task.budgetLimitUsd },
+      { source: "agent", usd: agent?.spendingLimitUsd ?? null },
+      { source: "global per-task", usd: orchestration.perTaskSpendingLimitUsd },
+    ].filter((c): c is { source: string; usd: number } => typeof c.usd === "number");
+    const runtime = agent?.runtimeId ? store.getRuntime(agent.runtimeId) : null;
+    return {
+      agent: agent
+        ? { name: agent.name, runtime: runtime ? `${runtime.name} (${runtime.kind})` : agent.runtimeId ?? "default OpenCode runtime" }
+        : null,
+      model: selection && (selection.providerId || selection.modelId)
+        ? {
+            providerId: selection.providerId,
+            modelId: selection.modelId,
+            mode: selection.mode,
+            configuredProviderLocationClass: selection.provider?.locationClass ?? null,
+            state: "configured — live availability and exact model checked at run",
+          }
+        : null,
+      playbook,
+      memory: memorySelection
+        ? {
+            state: "preview at view time — re-selected at run with the same rules",
+            memories: memorySelection.memories.map((m) => ({
+              title: m.title,
+              visibility: m.visibility,
+              reason:
+                m.visibility === "global"
+                  ? "global note (applicable to every task)"
+                  : "selected by execution ranking (access scope + task relevance + context budget)",
+            })),
+            skippedForBudget: memorySelection.skippedForBudget,
+            irrelevantSkipped: memorySelection.irrelevantSkipped,
+          }
+        : null,
+      workspace: {
+        configured: task.workspace,
+        resolved: resolvedWorkspace,
+        state: task.workspace ? (workspaceError ? `invalid: ${workspaceError}` : "configured") : "not configured",
+      },
+      tools: effective
+        ? {
+            state: "computed with the same narrow-only policy execution applies",
+            deniedTools: effective.deniedTools,
+            policy: effective.policy,
+          }
+        : null,
+      privacy: {
+        localOnly: task.localOnly,
+        privacyRestricted: task.privacyRestricted,
+        effectiveMemoryAccess,
+        state: "flags configured — model destination is checked against them at run",
+      },
+      cost: {
+        caps: costCaps,
+        effectiveCeilingUsd: costCaps.length > 0 ? Math.min(...costCaps.map((c) => c.usd)) : null,
+        globalSpendingLimitUsd: orchestration.spendingLimitUsd,
+        state: "configured ceilings — reservation is checked at run",
+      },
+    };
+  }
+
   function enrichTask<T extends { successChecks: readonly string[]; executionSessionId: string | null }>(
     task: T,
     sessionById?: Map<string, ReturnType<ConversationStore["listCodingSessions"]>[number]>,
+    includeReceipt = false,
   ) {
     const verification = summarizeTaskVerification(task, sessionById);
-    return { ...task, verification: verification.state, verificationDetail: verification, execution: verification.execution };
+    return {
+      ...task,
+      verification: verification.state,
+      verificationDetail: verification,
+      execution: verification.execution,
+      ...(includeReceipt ? { contextReceipt: buildTaskContextReceipt(task as unknown as Task) } : {}),
+    };
   }
 
   function createTaskFromBody(
@@ -3037,17 +3184,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       };
     }
 
-    const ancestors = store.getTaskAncestors(task.id);
-    const chainTasks = [...ancestors, task];
-    const agentChain: Agent[] = [];
-    for (const chainTask of chainTasks) {
-      if (!chainTask.agentId) continue;
-      const chainAgent = store.getAgent(chainTask.agentId);
-      if (chainAgent && !agentChain.some((a) => a.id === chainAgent.id)) {
-        agentChain.push(chainAgent);
-      }
-    }
-    if (!agentChain.some((a) => a.id === agent.id)) agentChain.push(agent);
+    const { ancestors, agentChain } = agentChainForTask(task, agent);
     const effective = computeEffectiveToolPolicy({
       globalTools: store.listTools(),
       agentChain,
@@ -6096,7 +6233,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           sendJson(res, 404, { error: `Unknown task: ${id}` });
           return;
         }
-        sendJson(res, 200, enrichTask(task));
+        sendJson(res, 200, enrichTask(task, undefined, true));
         return;
       }
       if (method === "PATCH") {

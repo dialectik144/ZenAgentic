@@ -2631,6 +2631,30 @@ function renderProjects() {
                       </div>`
                           : ""
                       }
+                      ${detail.contextReceipt ? (() => {
+                        const r = detail.contextReceipt;
+                        const money = (v) => (v === null || v === undefined ? "none configured" : `$${Number(v).toFixed(4)}`);
+                        return `
+                      <details class="context-receipt">
+                        <summary>Pre-run context receipt — ${r.model ? esc(`${r.model.providerId}/${r.model.modelId}`) : "no model configured"} · ceiling ${esc(money(r.cost.effectiveCeilingUsd))}</summary>
+                        <div class="item-meta small muted"><span>Model: ${r.model ? esc(`${r.model.providerId}/${r.model.modelId}`) : "none configured"} — ${esc(r.model ? r.model.state : "no agent model configured; live default chosen at run")}</span></div>
+                        <div class="item-meta small muted"><span>Agent: ${r.agent ? esc(`${r.agent.name} (${r.agent.runtime})`) : "unassigned — execution needs an agent with an OpenCode runtime"}</span></div>
+                        <div class="item-meta small muted"><span>Playbook: ${r.playbook ? esc(`${r.playbook.selected} — ${r.playbook.state}; ${r.playbook.toolboxFiles.length} toolbox file(s)`) : "none selected"}</span></div>
+                        <div class="item-meta small muted"><span>Memory: ${r.memory ? `${r.memory.memories.length} note(s) would be included — ${esc(r.memory.state)}` : "no agent configured"}</span></div>
+                        <div class="item-meta small muted"><span>Workspace: ${esc(r.workspace.resolved || r.workspace.configured || "not configured")} — ${esc(r.workspace.state)}</span></div>
+                        <div class="item-meta small muted"><span>Tools: ${r.tools ? `${r.tools.deniedTools.length} denied — ${esc(r.tools.state)}` : "no agent configured"}</span></div>
+                        <div class="item-meta small muted"><span>Privacy: ${[r.privacy.localOnly ? "local-only" : null, r.privacy.privacyRestricted ? "privacy-restricted" : null, r.privacy.effectiveMemoryAccess ? `memory access ${r.privacy.effectiveMemoryAccess}` : null].filter(Boolean).join("; ") || "no restrictions stated"} — ${esc(r.privacy.state)}</span></div>
+                        <div class="item-meta small muted"><span>Cost ceiling: ${esc(money(r.cost.effectiveCeilingUsd))} effective (${r.cost.caps.map((c) => `${esc(c.source)} ${esc(money(c.usd))}`).join(", ") || "no per-task caps"}; global spending limit ${esc(money(r.cost.globalSpendingLimitUsd))}) — ${esc(r.cost.state)}</span></div>
+                        <details>
+                          <summary>Receipt details</summary>
+                          ${r.playbook && (r.playbook.toolboxFiles.length > 0 || r.playbook.skippedToolboxRefs.length > 0) ? `<div class="item-meta small muted"><span>Toolbox files: ${esc(r.playbook.toolboxFiles.join(", ") || "none loaded")}${r.playbook.skippedToolboxRefs.length ? `; skipped: ${esc(r.playbook.skippedToolboxRefs.join(", "))}` : ""}</span></div>` : ""}
+                          ${r.memory && r.memory.memories.length > 0 ? `<ul class="history-list">${r.memory.memories.map((m) => `<li><span>${esc(m.title)}</span><span>${esc(m.visibility)} — ${esc(m.reason)}</span></li>`).join("")}</ul>` : ""}
+                          ${r.memory ? `<div class="item-meta small muted"><span>Memory skipped at preview: ${r.memory.irrelevantSkipped} irrelevant, ${r.memory.skippedForBudget} over context budget</span></div>` : ""}
+                          ${r.tools ? `<div class="item-meta small muted"><span>Denied tools: ${esc(r.tools.deniedTools.join(", ") || "none")}</span></div><div class="item-meta small muted"><span>Tool policy: ${esc(Object.entries(r.tools.policy).map(([name, effect]) => `${name}=${effect}`).join(", ") || "none")}</span></div>` : ""}
+                          ${r.model && r.model.configuredProviderLocationClass ? `<div class="item-meta small muted"><span>Configured provider location class: ${esc(r.model.configuredProviderLocationClass)} (live destination checked at run)</span></div>` : ""}
+                        </details>
+                      </details>`;
+                      })() : ""}
                       ${(() => {
                         const proposal = state.taskProposals[t.id]?.proposal;
                         if (!proposal) return "";
