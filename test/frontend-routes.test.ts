@@ -117,7 +117,7 @@ test("frontend-routes: mobile layout rules and honest agent/model wording (sourc
   assert.match(app, /configured: \$\{p\.available/);
   assert.match(app, /connected:/);
   assert.match(app, /inference-ready:/);
-  assert.match(app, /<details class="advanced">/);
+  assert.match(app, /<details class="advanced" \$\{state\.settingsAdvancedOpen \? "open" : ""\}>/);
   assert.match(css, /details\.advanced/);
 });
 

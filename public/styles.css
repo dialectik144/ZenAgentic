@@ -360,6 +360,7 @@ a {
 
 .two-col {
   grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  align-items: start;
 }
 
 .stats-grid {
@@ -389,6 +390,10 @@ a {
   line-height: 1.25;
   margin-top: 0.25rem;
   font-variant-numeric: tabular-nums;
+}
+
+.stat-value.compact {
+  font-size: 1.05rem;
 }
 
 .stat-hint {
@@ -439,6 +444,21 @@ a {
   font-size: 0.74rem;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.pill.ok {
+  border-color: rgba(61, 220, 151, 0.55);
+  color: var(--ok);
+}
+
+.pill.bad {
+  border-color: rgba(255, 107, 129, 0.55);
+  color: var(--danger);
+}
+
+.pill.warn {
+  border-color: rgba(245, 185, 66, 0.55);
+  color: var(--warn);
 }
 
 .dot {
@@ -717,9 +737,9 @@ textarea {
 
 .form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 0.65rem;
-  align-items: end;
+  align-items: start;
 }
 
 .form-grid > * {
@@ -998,6 +1018,7 @@ details.advanced > summary:hover {
 .chat-toolbar select {
   flex: 1 1 12rem;
   max-width: 100%;
+  min-width: 0;
 }
 
 .connection {
@@ -1439,6 +1460,17 @@ details.advanced > summary:hover {
   stroke: rgba(255, 107, 129, 0.35);
 }
 
+.graph-node.graph-worker rect,
+.graph-node.graph-remote_task rect {
+  fill: rgba(79, 140, 255, 0.14);
+  stroke: rgba(79, 140, 255, 0.45);
+}
+
+.graph-node.graph-verification_policy rect {
+  fill: rgba(61, 220, 151, 0.12);
+  stroke: rgba(61, 220, 151, 0.4);
+}
+
 .graph-node text {
   fill: var(--text);
   font-size: 10px;
@@ -1762,7 +1794,12 @@ details.advanced > summary:hover {
   }
 
   .topbar-actions {
-    display: none;
+    display: flex;
+  }
+
+  .topbar-actions .pill {
+    max-width: 34vw;
+    font-size: 0.68rem;
   }
 }
 

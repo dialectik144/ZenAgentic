@@ -2287,6 +2287,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const memories = store.listMemories();
     const tasks = store.listTasks();
     const integrations = store.listIntegrations();
+    const verificationPolicies = store.listVerificationPolicies();
     const links: Array<Record<string, unknown>> = [];
     const add = (from: string, to: string, type: string, extra: Record<string, unknown> = {}) =>
       links.push({ from, to, type, ...extra });
@@ -2318,7 +2319,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           add(`agent:${agent.id}`, `project:${projectId}`, "project_access");
         }
       }
-      if (agent.verificationPolicyId) {
+      if (
+        agent.verificationPolicyId &&
+        verificationPolicies.some((p) => p.id === agent.verificationPolicyId)
+      ) {
         add(`agent:${agent.id}`, `verification_policy:${agent.verificationPolicyId}`, "verified_by");
       }
     }
@@ -2366,6 +2370,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         integrations: integrations.map((i) => ({ id: i.id, name: i.name, kind: i.kind, enabled: i.enabled, lastState: i.lastState })),
         workers: workers.map((w) => ({ id: w.id, name: w.name, status: w.status, capabilities: w.capabilities, networkType: w.networkType })),
         remoteTasks: remoteTasks.map((t) => ({ id: t.id, kind: t.kind, status: t.status, workerId: t.workerId ?? t.leaseWorkerId, projectTaskId: t.projectTaskId })),
+        verificationPolicies: verificationPolicies.map((p) => ({ id: p.id, name: p.name, enabled: p.enabled, trigger: p.trigger })),
       },
       links,
     };

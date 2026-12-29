@@ -93,6 +93,7 @@ const state = {
   discoveredSearch: "",
   opencodeDiscovered: null,
   routingPreview: null,
+  settingsAdvancedOpen: false,
   relationships: null,
   calendarIntegrations: [],
   devices: { workers: [], remoteTasks: [], counts: {}, newWorkerToken: null, taskDetails: {}, providers: [] },
@@ -255,6 +256,48 @@ function formatDate(iso) {
 
 function formatTokens(n) {
   return Number(n || 0).toLocaleString();
+}
+
+function formatObjectSummary(value, emptyLabel = "none") {
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.map((v) => String(v)).join(", ") : emptyLabel;
+  }
+  if (!value || typeof value !== "object") return emptyLabel;
+  const entries = Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== "");
+  if (entries.length === 0) return emptyLabel;
+  return entries
+    .map(([k, v]) => `${k}: ${v === true ? "yes" : v === false ? "no" : typeof v === "object" ? `${Object.keys(v).length} field(s)` : String(v)}`)
+    .join(", ");
+}
+
+function formatCapabilityMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const entries = Object.entries(value);
+  if (entries.length === 0) return "";
+  return entries
+    .map(([k, v]) => `${k}: ${v === true ? "yes" : v === false ? "no" : String(v)}`)
+    .join(", ");
+}
+
+function capabilitySpanHtml(label, value) {
+  const summary = formatCapabilityMap(value);
+  return summary ? `<span>${esc(label)}: ${esc(summary)}</span>` : "";
+}
+
+function remoteTaskCountsSummary(counts) {
+  const c = counts || {};
+  const num = (key) => Number(c[key] || 0);
+  const total = Object.values(c).reduce((sum, v) => sum + (Number.isFinite(Number(v)) ? Number(v) : 0), 0);
+  if (total === 0) return "No remote tasks yet";
+  const parts = [];
+  if (num("queued") > 0) parts.push(`${num("queued")} queued`);
+  const running = num("leased") + num("running");
+  if (running > 0) parts.push(`${running} running`);
+  if (num("uncertain") > 0) parts.push(`${num("uncertain")} uncertain`);
+  if (num("completed") > 0) parts.push(`${num("completed")} completed`);
+  const failed = num("failed") + num("cancelled") + num("timed_out");
+  if (failed > 0) parts.push(`${failed} failed/cancelled`);
+  return parts.length > 0 ? parts.join(" · ") : `${total} remote task(s)`;
 }
 
 function formatCost(usage) {
@@ -830,6 +873,9 @@ function renderDashboard() {
   for (const t of activeTasks) {
     if (t.agentId) activeByAgent.set(t.agentId, (activeByAgent.get(t.agentId) || 0) + 1);
   }
+  const opencodeIntegration = integrations.find((i) => i.id === "opencode") || null;
+  const costText = usage.requests === 0 ? "—" : formatCost(usage);
+  const costValueClass = costText.length > 10 ? "stat-value compact" : "stat-value";
 
   viewRoot.innerHTML = `
     <div class="hero">
@@ -873,7 +919,7 @@ function renderDashboard() {
       <div class="stat">
         <div class="stat-label">Remote workers</div>
         <div class="stat-value">${formatTokens(dash.devices?.onlineWorkers || 0)}<span class="muted"> / ${formatTokens((dash.devices?.workers || []).length)} online</span></div>
-        <div class="stat-hint">Remote tasks: ${esc(JSON.stringify(dash.devices?.remoteTaskCounts || {}))} — <button type="button" class="btn sm" data-goto="devices">Devices</button></div>
+        <div class="stat-hint">Remote tasks: ${esc(remoteTaskCountsSummary(dash.devices?.remoteTaskCounts))} — <button type="button" class="btn sm" data-goto="devices">Devices</button></div>
       </div>
       <div class="stat">
         <div class="stat-label">Memory notes</div>
@@ -902,8 +948,8 @@ function renderDashboard() {
       </div>
       <div class="stat">
         <div class="stat-label">Cost (reported / estimated)</div>
-        <div class="stat-value">${esc(formatCost(usage))}</div>
-        <div class="stat-hint">${usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} request(s) with unknown cost` : usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No pricing configured"}</div>
+        <div class="${costValueClass}">${esc(costText)}</div>
+        <div class="stat-hint">${usage.requests === 0 ? "No usage yet" : usage.unknownCostRequests > 0 ? `${usage.unknownCostRequests} request(s) with unknown cost` : usage.pricingModels && usage.pricingModels.length > 0 ? `Pricing configured for ${usage.pricingModels.length} model(s)` : "No pricing configured"}</div>
       </div>
     </div>
 
@@ -959,8 +1005,20 @@ function renderDashboard() {
                 .map((a) => {
                   const active = activeByAgent.get(a.id) || 0;
                   const runtimeDisabled = a.runtime && a.runtime.enabled === false;
-                  const label = runtimeDisabled ? "unavailable (runtime disabled)" : active > 0 ? `busy (${active} active task(s))` : "available (idle)";
-                  const cls = runtimeDisabled ? "FAILED" : active > 0 ? "ACTIVE" : "COMPLETED";
+                  const opencodeDisabled = Boolean(opencodeIntegration && opencodeIntegration.enabled === false);
+                  const opencodeUnavailable = Boolean(
+                    opencodeIntegration && opencodeIntegration.enabled && opencodeIntegration.executionStatus === "unavailable",
+                  );
+                  const label = runtimeDisabled
+                    ? "unavailable (runtime disabled)"
+                    : active > 0
+                      ? `busy (${active} active task(s))`
+                      : opencodeDisabled
+                        ? "configured (OpenCode disabled)"
+                        : opencodeUnavailable
+                          ? "configured (execution unavailable)"
+                          : "configured (idle)";
+                  const cls = runtimeDisabled ? "FAILED" : active > 0 ? "ACTIVE" : opencodeDisabled || opencodeUnavailable ? "REVIEW" : "";
                   return `
               <div class="list-item">
                 <div class="row spread"><span class="item-title">${esc(a.name)}</span><span class="chip ${cls}">${esc(label)}</span></div>
@@ -969,7 +1027,7 @@ function renderDashboard() {
                 })
                 .join("")}</div>`
         }
-        <p class="hint" style="margin-top:0.4rem">“Available” means configured; live OpenCode connection is shown in the Model source card.</p>
+        <p class="hint" style="margin-top:0.4rem">“Configured” means an agent profile exists; it does not mean OpenCode is reachable. See <button type="button" class="btn sm" data-goto="integrations">Integrations</button> or <button type="button" class="btn sm" data-goto="coding">Coding Agent</button> for the live OpenCode connection.</p>
       </div>
 
       <div class="card">
@@ -2994,7 +3052,7 @@ function renderDevices() {
                 <br><span class="muted">data: ${esc((w.dataClasses || []).join(", ") || "public only")}</span></td>
             <td>${esc(w.networkType || "none")}${w.networkAddress ? `<br><span class="mono">${esc(w.networkAddress)}</span>` : ""}</td>
             <td>${w.lastSeenAt ? formatDate(w.lastSeenAt) : "never"}${w.lastLatencyMs !== null && w.lastLatencyMs !== undefined ? `<br><span class="muted">heartbeat ${esc(w.lastLatencyMs)} ms</span>` : ""}</td>
-            <td>${esc(JSON.stringify(w.resources || {}))}<br><span class="muted">active tasks ${esc(w.activeTaskCount || 0)} / max ${esc(w.maxConcurrency || 1)}</span></td>
+            <td>${esc(formatObjectSummary(w.resources, "Not reported"))}<br><span class="muted">active tasks ${esc(w.activeTaskCount || 0)} / max ${esc(w.maxConcurrency || 1)}</span></td>
             <td>
               ${w.status === "pending" ? `<button type="button" class="btn sm primary" data-worker-approve="${esc(w.id)}">Approve</button>` : ""}
               ${w.status !== "revoked" ? `<button type="button" class="btn sm danger" data-worker-revoke="${esc(w.id)}">Revoke</button>` : ""}
@@ -3047,10 +3105,10 @@ function renderDevices() {
     <div class="section card">
       <h3 class="card-title">Register a worker (admin)</h3>
       <form id="dwCreateForm" class="form-grid">
-        <label>Name<input id="dwName" required maxlength="120" placeholder="e.g. desktop-gpu or vps-orchestrator"></label>
-        <label>Network type<select id="dwNetworkType"><option value="none">none / loopback</option><option value="tailscale">tailscale</option><option value="lan">lan</option><option value="other-private">other private</option></select></label>
-        <label>Network address (MagicDNS/IP, informational)<input id="dwNetworkAddress" maxlength="500" placeholder="desktop.tailnet.ts.net"></label>
-        <label>Max concurrency<input id="dwMaxConcurrency" type="number" min="1" max="32" value="1"></label>
+        <div class="field"><label for="dwName">Name</label><input id="dwName" type="text" required maxlength="120" placeholder="e.g. desktop-gpu or vps-orchestrator"></div>
+        <div class="field"><label for="dwNetworkType">Network type</label><select id="dwNetworkType"><option value="none">none / loopback</option><option value="tailscale">tailscale</option><option value="lan">lan</option><option value="other-private">other private</option></select></div>
+        <div class="field"><label for="dwNetworkAddress">Network address (MagicDNS/IP, informational)</label><input id="dwNetworkAddress" type="text" maxlength="500" placeholder="desktop.tailnet.ts.net"></div>
+        <div class="field"><label for="dwMaxConcurrency">Max concurrency</label><input id="dwMaxConcurrency" type="number" min="1" max="32" value="1"></div>
         <fieldset><legend>Capabilities</legend>
           ${["echo", "workspace-list", "workspace-read", "inference"].map((c) => `<label class="check"><input type="checkbox" class="dw-cap" value="${c}" ${c === "echo" ? "checked" : ""}> ${c}</label>`).join(" ")}
         </fieldset>
@@ -3063,12 +3121,12 @@ function renderDevices() {
     <div class="section card">
       <h3 class="card-title">Assign a remote task</h3>
       <form id="rtCreateForm" class="form-grid">
-        <label>Kind<select id="rtKind"><option value="echo">echo</option><option value="workspace-list">workspace-list</option><option value="workspace-read">workspace-read</option><option value="inference">inference</option></select></label>
-        <label>Worker<select id="rtWorker"><option value="">any authorised worker</option>${workers.filter((w) => w.status === "active").map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></label>
-        <label>Payload (JSON)<textarea id="rtPayload" rows="3">{"text": "hello from mission control"}</textarea></label>
-        <label>Idempotency key<input id="rtIdem" maxlength="200" placeholder="optional — resubmission returns the same task"></label>
-        <label>Timeout (ms)<input id="rtTimeout" type="number" min="1000" max="600000" placeholder="default"></label>
-        <label>Estimated cost USD<input id="rtCost" type="number" min="0" step="any" placeholder="unknown if empty"></label>
+        <div class="field"><label for="rtKind">Kind</label><select id="rtKind"><option value="echo">echo</option><option value="workspace-list">workspace-list</option><option value="workspace-read">workspace-read</option><option value="inference">inference</option></select></div>
+        <div class="field"><label for="rtWorker">Worker</label><select id="rtWorker"><option value="">any authorised worker</option>${workers.filter((w) => w.status === "active").map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></div>
+        <div class="field"><label for="rtPayload">Payload (JSON)</label><textarea id="rtPayload" rows="3">{"text": "hello from mission control"}</textarea></div>
+        <div class="field"><label for="rtIdem">Idempotency key</label><input id="rtIdem" type="text" maxlength="200" placeholder="optional — resubmission returns the same task"></div>
+        <div class="field"><label for="rtTimeout">Timeout (ms)</label><input id="rtTimeout" type="number" min="1000" max="600000" placeholder="default"></div>
+        <div class="field"><label for="rtCost">Estimated cost USD</label><input id="rtCost" type="number" min="0" step="any" placeholder="unknown if empty"></div>
         <label class="check"><input type="checkbox" id="rtPrivate"> Payload contains private/project data</label>
         <label class="check"><input type="checkbox" id="rtAllowRemote"> I authorise sending this data remotely</label>
         <button type="submit" class="btn primary">Queue remote task</button>
@@ -3130,8 +3188,8 @@ function renderDevices() {
         const events = (t.events || []).map((e) => `<div><span class="mono">${esc(e.createdAt)}</span> <strong>${esc(e.type)}</strong> ${esc(e.message)}${e.progress !== null && e.progress !== undefined ? ` (${esc(e.progress)}%)` : ""}</div>`).join("");
         row.innerHTML = `<td colspan="6"><div class="muted">Lease worker: ${esc(t.leaseWorkerId || "—")} · started ${esc(t.startedAt || "—")} · lease expires ${esc(t.leaseExpiresAt || "—")}</div>
           <div>${events || '<span class="muted">no events</span>'}</div>
-          ${t.evidence ? `<div class="muted">evidence (untrusted): ${esc(JSON.stringify(t.evidence))}</div>` : ""}
-          ${t.usage && Object.keys(t.usage).length ? `<div class="muted">usage (worker-reported): ${esc(JSON.stringify(t.usage))}</div>` : ""}</td>`;
+          ${t.evidence ? `<div class="muted">evidence (untrusted): ${esc(formatObjectSummary(t.evidence))}</div>` : ""}
+          ${t.usage && Object.keys(t.usage).length ? `<div class="muted">usage (worker-reported): ${esc(formatObjectSummary(t.usage))}</div>` : ""}</td>`;
       } catch (err) {
         row.innerHTML = `<td colspan="6" class="notice">${esc(err.message)}</td>`;
       }
@@ -3302,7 +3360,7 @@ function renderSettings() {
       </div>
     </div>
 
-    <details class="advanced">
+    <details class="advanced" ${state.settingsAdvancedOpen ? "open" : ""}>
       <summary>Advanced registries &amp; routing</summary>
       ${registrySectionHtml(state.registry)}
     </details>
@@ -3366,6 +3424,12 @@ function renderSettings() {
     }
   });
   bindRegistryEvents();
+  const advancedDetails = viewRoot.querySelector("details.advanced");
+  if (advancedDetails) {
+    advancedDetails.addEventListener("toggle", () => {
+      state.settingsAdvancedOpen = advancedDetails.open;
+    });
+  }
 }
 
 function registrySectionHtml(registry) {
@@ -3553,8 +3617,8 @@ function registrySectionHtml(registry) {
                   <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
                   <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
                   <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
-                  <span>declared: ${esc(JSON.stringify(m.capabilities || {}))}</span>
-                  <span>verified: ${esc(JSON.stringify(m.verifiedCapabilities || {}))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>
+                  ${capabilitySpanHtml("declared", m.capabilities)}
+                  ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
                 </span>
                 <span class="item-meta">
                   <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
@@ -3605,7 +3669,7 @@ function registrySectionHtml(registry) {
                 <span class="item-meta">
                   <span class="chip ${t.enabled ? "COMPLETED" : "FAILED"}">${t.enabled ? "enabled" : "disabled"}</span>
                   <span>effect: ${esc(t.permissions?.effect ?? "not set")}</span>
-                  <span class="mono">config: ${esc(JSON.stringify(t.config))}</span>
+                  <span>config: ${esc(formatObjectSummary(t.config, "none"))}</span>
                 </span>
                 <span class="item-meta"><span>${esc(t.description || "No description")}</span></span>
               </div>`,
@@ -3761,7 +3825,7 @@ function registrySectionHtml(registry) {
                 <span class="item-meta">
                   <span>agent: ${esc(r.agentId || "none")}</span>
                   <span>model: ${esc(r.modelRegistryId || "agent default")}</span>
-                  <span>requirements: ${esc(JSON.stringify(r.requirements || {}))}</span>
+                  <span>requirements: ${esc(formatObjectSummary(r.requirements, "none"))}</span>
                   <span>fallbacks: ${esc((r.fallbackModelIds || []).join(", ") || "none")}</span>
                 </span>
               </div>`,
@@ -3802,7 +3866,7 @@ function registrySectionHtml(registry) {
             </div>
             <div class="form-actions"><button type="submit" class="btn sm primary">Preview route</button></div>
           </form>
-          ${routingPreviewHtml(state.routingPreview)}
+          <div id="routingPreviewWrap">${routingPreviewHtml(state.routingPreview)}</div>
         </div>
       </div>
 
@@ -3821,6 +3885,9 @@ function registrySectionHtml(registry) {
                 <span>memories: ${state.relationships.nodes?.memories?.length || 0}</span>
                 <span>tasks: ${state.relationships.nodes?.tasks?.length || 0}</span>
                 <span>integrations: ${state.relationships.nodes?.integrations?.length || 0}</span>
+                <span>workers: ${state.relationships.nodes?.workers?.length || 0}</span>
+                <span>remote tasks: ${state.relationships.nodes?.remoteTasks?.length || 0}</span>
+                <span>verification policies: ${state.relationships.nodes?.verificationPolicies?.length || 0}</span>
               </div>
               <div class="stack" style="margin-top: 0.4rem">
                 ${
@@ -4373,7 +4440,12 @@ function bindRegistryEvents() {
             ...(minCtx === "" ? {} : { minContextTokens: Number(minCtx) }),
           },
         });
-        renderSettings();
+        const previewWrap = document.getElementById("routingPreviewWrap");
+        if (previewWrap) {
+          previewWrap.innerHTML = routingPreviewHtml(state.routingPreview);
+        } else {
+          renderSettings();
+        }
       } catch (err) {
         toast(err.message, "error");
       }
@@ -4550,6 +4622,10 @@ async function fetchCodingDetail(id, opts = {}) {
 function renderCoding() {
   const status = state.coding.status || { available: false };
   const env = status.environment;
+  const rawNotFoundMessage = String(status.message || "Start OpenCode to enable the Coding Agent.");
+  const notFoundTrail = rawNotFoundMessage.startsWith("OpenCode service not found.")
+    ? rawNotFoundMessage.slice("OpenCode service not found.".length).trim()
+    : rawNotFoundMessage;
   const statusNotice = status.available
     ? `<div class="notice info section">
         <strong>OpenCode is connected.</strong> Version ${esc(status.version || "unknown")} · found via ${esc(status.source || "service registration")}${env ? ` · ${esc(env.description)}` : ""}. Sessions are created on your existing OpenCode service and are not exposed publicly.
@@ -4560,7 +4636,7 @@ function renderCoding() {
         OpenCode itself is not modified; enable the integration to allow coding/tool requests.
       </div>`
       : `<div class="notice section">
-        <strong>OpenCode service not found.</strong> ${esc(status.message || "Start OpenCode to enable the Coding Agent.")}
+        <strong>OpenCode service not found.</strong> ${esc(notFoundTrail || "Start OpenCode to enable the Coding Agent.")}
         ZenAgentic does not start or restart OpenCode and never copies its credentials.
       </div>`;
   viewRoot.innerHTML = `
@@ -5714,8 +5790,8 @@ function modelManagementHtml(registry) {
                 <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
                 <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
                 <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
-                <span>declared: ${esc(JSON.stringify(m.capabilities || {}))}</span>
-                <span>verified: ${esc(JSON.stringify(m.verifiedCapabilities || {}))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>
+                ${capabilitySpanHtml("declared", m.capabilities)}
+                ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
               </span>
               <span class="item-meta">
                 <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
@@ -5931,6 +6007,9 @@ const GRAPH_CATEGORY_ORDER = [
   "task",
   "memory",
   "integration",
+  "worker",
+  "remote_task",
+  "verification_policy",
 ];
 const GRAPH_CATEGORY_LABELS = {
   agent: "Agents",
@@ -5942,17 +6021,23 @@ const GRAPH_CATEGORY_LABELS = {
   task: "Tasks",
   memory: "Memory",
   integration: "Integrations",
+  worker: "Workers",
+  remote_task: "Remote tasks",
+  verification_policy: "Verification policies",
 };
 const GRAPH_CATEGORY_VIEWS = {
   agent: "agents",
   model: "models",
   provider: "models",
   runtime: "models",
-  tool: "models",
+  tool: "settings",
   project: "projects",
   task: "projects",
   memory: "memory",
   integration: "integrations",
+  worker: "devices",
+  remote_task: "devices",
+  verification_policy: "settings",
 };
 
 function graphNodesFromState() {
@@ -5979,6 +6064,9 @@ function graphNodesFromState() {
   add("task", nodes.tasks, (x) => `${String(x.title || x.id).slice(0, 30)} [${x.status || ""}]`);
   add("memory", nodes.memories, (x) => x.title || x.id);
   add("integration", nodes.integrations, (x) => x.name || x.id);
+  add("worker", nodes.workers, (x) => x.name || x.id);
+  add("remote_task", nodes.remoteTasks, (x) => `${x.kind || "remote task"} [${x.status || ""}]`);
+  add("verification_policy", nodes.verificationPolicies, (x) => x.name || x.id);
   return out;
 }
 
@@ -6147,6 +6235,9 @@ function renderRelationshipGraph() {
     btn.addEventListener("click", () => {
       const category = btn.getAttribute("data-graph-open");
       const view = GRAPH_CATEGORY_VIEWS[category];
+      if ((category === "tool" || category === "verification_policy") && view === "settings") {
+        state.settingsAdvancedOpen = true;
+      }
       if (view) void navigate(view);
     });
   });
