@@ -1061,7 +1061,7 @@ function renderDashboard() {
         ${waitingSessions.length > 0 ? `<button type="button" class="btn sm primary" data-goto="coding">Review in Coding</button>` : ""}
         ${pendingApprovals > 0 ? `<button type="button" class="btn sm ${waitingSessions.length > 0 ? "" : "primary"}" data-goto="inbox">Open inbox</button>` : ""}
         ${runningSessions.length > 0 ? `<button type="button" class="btn sm" data-goto="coding">Open Coding</button>` : ""}
-        ${failedTasks.length > 0 ? `<span class="small muted">${failedTasks.length} failed task(s) — see Projects to retry or inspect.</span>` : ""}
+        ${failedTasks.length > 0 ? `<span class="small muted">${failedTasks.length} failed/cancelled task(s) — see Projects to retry or inspect.</span>` : ""}
       </div>
     </div>
 
@@ -1250,7 +1250,7 @@ function renderDashboard() {
                   (t) => `
               <div class="list-item">
                 <span class="item-title">${esc(t.title)}</span>
-                <span class="item-meta"><span class="chip FAILED">FAILED</span><span class="danger-text">${esc((t.error || "No error message").slice(0, 140))}</span></span>
+                <span class="item-meta"><span class="chip FAILED">${t.cancelled ? "cancelled" : "FAILED"}</span><span class="danger-text">${esc((t.error || "No error message").slice(0, 140))}</span></span>
               </div>`,
                 )
                 .join("")}</div>`
@@ -2029,10 +2029,13 @@ async function sendChatMessage() {
       data.memoryUsed && data.memoryUsed.length > 0
         ? ` · memory: ${data.memoryUsed.map((m) => m.title).join(", ")}`
         : "";
+    const retryNote = data.retries
+      ? ` · retried ${data.retries}× after a transient error (recorded in usage)`
+      : "";
     state.chat.messages[state.chat.messages.length - 1] = {
       role: "assistant",
       content: data.reply,
-      meta: `${data.provider} · ${data.model}${memoryNote}`,
+      meta: `${data.provider} · ${data.model}${memoryNote}${retryNote}`,
     };
     state.chat.history.push({ role: "assistant", content: data.reply });
     const statusKey = providerStatusKey(provider.id, registryModel?.id);
