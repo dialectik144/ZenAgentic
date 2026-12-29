@@ -53,7 +53,7 @@ export function parseDotEnv(content: string): Record<string, string> {
     if (!line || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
     if (eq <= 0) continue;
-    const key = line.slice(0, eq).trim();
+    const key = line.slice(0, eq).trim().replace(/^export\s+/, "");
     let value = line.slice(eq + 1).trim();
     if (
       (value.startsWith('"') && value.endsWith('"')) ||
@@ -61,7 +61,7 @@ export function parseDotEnv(content: string): Record<string, string> {
     ) {
       value = value.slice(1, -1);
     }
-    out[key] = value;
+    if (key) out[key] = value;
   }
   return out;
 }
@@ -82,7 +82,14 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
   const ollamaBase = value(env, "OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1");
   const deepseekKey = value(env, "DEEPSEEK_API_KEY");
   const openaiKey = value(env, "OPENAI_API_KEY");
-  const claudeKey = value(env, "CLAUDE_API_KEY");
+  const claudeDirectKey = value(env, "CLAUDE_API_KEY");
+  const anthropicAliasKey = value(env, "ANTHROPIC_API_KEY");
+  const claudeKey = claudeDirectKey || anthropicAliasKey;
+  const claudeKeyEnv = claudeDirectKey
+    ? "CLAUDE_API_KEY"
+    : anthropicAliasKey
+      ? "ANTHROPIC_API_KEY"
+      : "CLAUDE_API_KEY";
 
   return [
     {
@@ -147,14 +154,20 @@ export function buildProviderConfigs(env: Env): ProviderConfig[] {
       model: value(env, "CLAUDE_MODEL", "claude-3-5-haiku-latest"),
       apiKey: claudeKey,
       requiresApiKey: true,
-      apiKeyEnv: "CLAUDE_API_KEY",
+      apiKeyEnv: claudeKeyEnv,
       available: claudeKey.length > 0,
     },
   ];
 }
 
 export function loadConfig(env: Env = process.env): AppConfig {
-  const merged: Env = { ...loadDotEnv(), ...env };
+  const dotEnv = loadDotEnv();
+  const merged: Env = { ...dotEnv };
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && (v !== "" || !(k in merged) || merged[k] === "")) {
+      merged[k] = v;
+    }
+  }
   const providers = buildProviderConfigs(merged);
   const portRaw = value(merged, "PORT", "3000");
   const port = Number.parseInt(portRaw, 10);
