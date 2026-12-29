@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
 import { createApp } from "../src/server.js";
 import { ConversationStore } from "../src/store.js";
-import { emptyReviewState, type DeterministicCheckResult } from "../src/review.js";
+import { emptyReviewState, findAlteredTestFiles, type DeterministicCheckResult } from "../src/review.js";
 
 /**
  * Closed-loop task workflow regression checks.
@@ -162,6 +162,95 @@ test("closed-loop (fixture API): stated checks gate verified completion; blocked
   }
 });
 
+test("closed-loop (fixture API): a session that altered test files cannot satisfy the verified-completion gate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-closedloop-testgate-"));
+  const config = loadConfig({ DATA_DIR: join(dir, "data") });
+  const store = new ConversationStore(":memory:");
+  const appServer = createApp(config, { store });
+  const port = await listen(appServer);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const created = await req(base, "POST", "/api/tasks", {
+      title: "Fix the math bug",
+      description: "answer() returns 5 instead of 4",
+      successCondition: "npm test passes",
+      successChecks: ["test"],
+      workspace: dir,
+    });
+    assert.equal(created.status, 201, created.text);
+    const taskId = created.data.id as string;
+    const session = store.createCodingSession({
+      id: "closed-loop-session-testgate",
+      title: "Task: Fix the math bug",
+      directory: dir,
+      agent: "build",
+      providerId: "opencode",
+      modelId: "deepseek-v4.1-flash-free",
+      status: "completed",
+    });
+    store.updateTask(taskId, { executionSessionId: session.id, status: "ACTIVE" });
+    const reviewWith = (changedFiles: unknown[]) => ({
+      ...emptyReviewState(),
+      checks: [checkResult("test", "passed")],
+      checksStatus: "passed" as const,
+      checksRanAt: new Date().toISOString(),
+      diffCheckedAt: new Date().toISOString(),
+      changedFiles: changedFiles as never,
+    });
+
+    // Checks pass, but the session itself weakened the test file they ran:
+    // the recorded pass must not count as verified.
+    store.updateCodingSession(session.id, {
+      review: reviewWith([
+        { file: "src/math.js", status: "modified", additions: 1, deletions: 1, patch: "" },
+        { file: "test.js", status: "modified", additions: 1, deletions: 1, patch: "" },
+      ]),
+    });
+    const toReview = await req(base, "PATCH", `/api/tasks/${taskId}`, { status: "REVIEW" });
+    assert.equal(toReview.status, 200, toReview.text);
+    const weakened = await req(base, "GET", `/api/tasks/${taskId}`);
+    assert.equal(weakened.data.verification, "unverified");
+    assert.deepEqual(weakened.data.verificationDetail.alteredTestFiles, ["test.js"]);
+
+    const blocked = await req(base, "PATCH", `/api/tasks/${taskId}`, { status: "COMPLETED" });
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.data.error, /altered test file/);
+    const afterBlock = await req(base, "GET", `/api/tasks/${taskId}`);
+    assert.equal(afterBlock.data.status, "REVIEW");
+    assert.ok(afterBlock.data.history.some((h: any) => h.type === "completion_blocked"));
+
+    // A session that only changed source files still verifies normally.
+    store.updateCodingSession(session.id, {
+      review: reviewWith([
+        { file: "src/math.js", status: "modified", additions: 1, deletions: 1, patch: "" },
+      ]),
+    });
+    const completed = await req(base, "PATCH", `/api/tasks/${taskId}`, { status: "COMPLETED" });
+    assert.equal(completed.status, 200, completed.text);
+    assert.equal(completed.data.verification, "verified");
+  } finally {
+    await close(appServer);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closed-loop: altered-test detection matches test paths only", () => {
+  const diff = (file: string) => ({ file, status: "modified", additions: 1, deletions: 1, patch: "" });
+  assert.deepEqual(
+    findAlteredTestFiles([
+      diff("src/math.js"),
+      diff("test.js"),
+      diff("tests/unit/math.test.ts"),
+      diff("src/__tests__/api.spec.mjs"),
+      diff("src\\widget.test.tsx"),
+      diff("src/test-utils.js"),
+      diff("src/contest.js"),
+    ]),
+    ["test.js", "tests/unit/math.test.ts", "src/__tests__/api.spec.mjs", "src\\widget.test.tsx"],
+  );
+});
+
 test("closed-loop (fixture API): cancel stops work and retry resets it to pending", async () => {
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-closedloop-cancel-"));
   const config = loadConfig({ DATA_DIR: join(dir, "data") });
@@ -271,6 +360,7 @@ test("closed-loop UI (source checks): real Retry wiring, plain-language state, g
   // Approve & complete is disabled while stated checks are unverified.
   assert.match(appJs, /completionGated/);
   assert.match(appJs, /Approve &amp; complete/);
+  assert.match(appJs, /alteredTestFiles/);
   // Creation captures success condition + allowlisted checks + privacy flags.
   assert.match(appJs, /id="taskSuccessCondition"/);
   assert.match(appJs, /class="task-success-check" value="test"/);

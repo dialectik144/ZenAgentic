@@ -254,7 +254,7 @@ from this document without explicit approval.**
   backup *does* contain worker token hashes and must be handled as sensitive).
 - **Upgrade:** pull/build, `npm run typecheck && npm test`, back up first,
   restart the service, verify `/api/health` and Devices view. Schema
-  migrations run automatically on open (currently v4); downgrading below a
+  migrations run automatically on open (currently v6); downgrading below a
   migrated schema is refused — restore the pre-upgrade backup to roll back.
 - **Monitoring:** health endpoint + Devices view (worker online/latency,
   uncertain tasks), `GET /api/usage` for spend, inbox for failures. Alert on

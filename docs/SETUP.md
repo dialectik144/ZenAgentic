@@ -68,6 +68,7 @@ Environment variables override `.env`. `.env` is gitignored and must never be co
 | `ALLOW_NON_LOOPBACK` | `false` | Must be `true` to bind `HOST` to a non-loopback address |
 | `DEFAULT_PROVIDER` | `local-qwen` | Default Chat provider |
 | `DATA_DIR` | `./data` | Folder for `zenagentic.db` |
+| `PLAYBOOK_DIR` | *(empty = disabled)* | Personal Markdown playbook library **outside** this repository; never commit it (a root `playbooks/` folder is gitignored as a guard) |
 | `LOCAL_BASE_URL` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible server |
 | `LOCAL_MODEL` | `qwen2.5-7b-instruct` | Local model name |
 | `LOCAL_API_KEY` | `not-needed` | Local API key (most servers ignore it) |
@@ -137,7 +138,7 @@ curl -s -X POST http://127.0.0.1:3000/api/restore \
 - `mode: "merge"` (default) keeps existing rows and inserts missing ones by id. Provider settings/registries in the export are upserted; existing conversations/projects/tasks/agents/memory are not replaced.
 - `mode: "replace"` clears workspace data first and requires `"confirm": "REPLACE"`. It is available through the API only; use it only with a verified backup.
 - Validation errors (wrong app name, missing collections, invalid enum values, foreign-key failures, invalid or newer `schemaVersion`) return HTTP 400 and roll back the entire transaction.
-- The SQLite database stores `schema_version` in its `meta` table (currently `3`). A database written by a newer unsupported schema is refused at open rather than modified; older databases are migrated in place on startup.
+- The SQLite database stores `schema_version` in its `meta` table (currently `6`). A database written by a newer unsupported schema is refused at open rather than modified; older databases are migrated in place on startup.
 - A system notification "Workspace restored" is added to the Inbox on success.
 
 ### B. SQLite backup restore (server must be stopped)
@@ -151,6 +152,14 @@ curl -s -X POST http://127.0.0.1:3000/api/restore \
    ```
 4. Start ZenAgentic again: `npm start`.
 5. Verify via `GET /api/health` and the UI.
+
+PowerShell equivalent of steps 2–3:
+
+```powershell
+Copy-Item data\zenagentic.db data\zenagentic.db.before-restore
+Remove-Item data\zenagentic.db-wal, data\zenagentic.db-shm -ErrorAction SilentlyContinue
+Copy-Item zenagentic-backup.db data\zenagentic.db
+```
 
 ### Testing recovery with disposable data
 

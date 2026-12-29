@@ -44,6 +44,7 @@ existing Windows `data/` folder with an Android one without reading §4.
 npm ci            # or: npm install
 Copy-Item .env.example .env
 notepad .env      # set keys; keep HOST=127.0.0.1 for local-only use
+                  # optional: PLAYBOOK_DIR=C:\path\to\playbooks (outside this repo)
 npm run typecheck
 npm test
 npm run build
@@ -70,7 +71,7 @@ worker tokens. Workers re-register after a move (by design).
    `-wal`/`-shm` siblings together.
 2. Place them in the Windows `DATA_DIR` **only if that folder is new/empty**
    (never overwrite live Windows data blindly). Start the server; schema
-   migrates automatically (currently v4).
+   migrates automatically (currently v6).
 Treat the `.db` file as sensitive: it contains worker token *hashes*.
 
 Full procedure, WAL caveats, and disposable-data testing: SETUP.md §Restore
@@ -83,6 +84,7 @@ and §Migration.
 | Source code | repo folder | yes |
 | App data (SQLite, backups) | `DATA_DIR` (default `.\data`, gitignored) | no |
 | Secrets (API keys, `ZENAGENTIC_AUTH_TOKEN`, OpenCode password) | `.env` only (gitignored), referenced by env-var name in the UI | never |
+| Personal playbooks | a folder **outside** this repo, pointed to by `PLAYBOOK_DIR` in `.env` (e.g. `PLAYBOOK_DIR=C:\Users\<you>\Documents\ZenAgentic-Playbooks`) | never — a root `playbooks/` folder is also gitignored as a guard |
 
 Nothing in the app writes secrets to the database, exports, logs, or the
 browser. Provider keys are referenced by environment-variable *name* only.

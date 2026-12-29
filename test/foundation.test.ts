@@ -261,10 +261,11 @@ test("foundation: package metadata, cross-platform test script and OpenCode disc
   assert.match(ci, /node: \[22, 24, 26\]/);
 
   // Process launching is limited to the deterministic task-review runner
-  // (src/review.ts), which must use spawn without a shell and a fixed script
+  // (src/review.ts) and the MCP stdio client (src/mcp.ts). Both must use
+  // spawn without a shell; review.ts additionally uses a fixed script
   // allowlist. All other src modules must not spawn processes.
   for (const file of readdirSync("src").filter((f) => f.endsWith(".ts"))) {
-    if (file === "review.ts") continue;
+    if (file === "review.ts" || file === "mcp.ts") continue;
     assert.equal(
       readFileSync(join("src", file), "utf8").includes("child_process"),
       false,
@@ -274,6 +275,9 @@ test("foundation: package metadata, cross-platform test script and OpenCode disc
   const reviewSrc = readFileSync(join("src", "review.ts"), "utf8");
   assert.match(reviewSrc, /shell: false/);
   assert.equal(reviewSrc.includes("shell: true"), false);
+  const mcpSrc = readFileSync(join("src", "mcp.ts"), "utf8");
+  assert.match(mcpSrc, /shell: false/);
+  assert.equal(mcpSrc.includes("shell: true"), false);
   assert.match(reviewSrc, /DETERMINISTIC_SCRIPTS = \["test", "typecheck", "lint"\]/);
 
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-paths-"));

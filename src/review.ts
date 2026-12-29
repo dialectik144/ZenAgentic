@@ -263,6 +263,22 @@ export function diffSnapshotsMatch(a: ReviewDiffFile[], b: ReviewDiffFile[]): bo
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+const TEST_DIR_SEGMENTS = new Set(["test", "tests", "__tests__"]);
+
+/** True when a changed path looks like a test file (by directory or filename). */
+export function isTestFilePath(file: string): boolean {
+  const normalized = file.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.some((segment) => TEST_DIR_SEGMENTS.has(segment))) return true;
+  const base = segments[segments.length - 1] ?? "";
+  return /\.(test|spec)\.[^/]+$/.test(base) || /^test\.[^/]+$/.test(base);
+}
+
+/** Changed files that are test files — a pass recorded on these cannot verify the work. */
+export function findAlteredTestFiles(changedFiles: readonly ReviewDiffFile[]): string[] {
+  return changedFiles.map((entry) => entry.file).filter((file) => isTestFilePath(file));
+}
+
 function boundedDiff(diff: ReviewDiffFile[]): string {
   const parts: string[] = [];
   let total = 0;

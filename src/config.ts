@@ -18,6 +18,12 @@ export interface AppConfig {
    * existing directory can be selected (server binds to 127.0.0.1 by default).
    */
   workspaceRoots: string[];
+  /**
+   * Optional personal playbook library folder outside the repository
+   * (PLAYBOOK_DIR). Empty = library disabled. Playbook Markdown files are
+   * discovered here and never stored in the repository.
+   */
+  playbookDir: string;
   /** Optional bearer token protecting /api/* (ZENAGENTIC_AUTH_TOKEN). Empty = no token auth. */
   authToken: string;
   /** Must be explicitly true to bind a non-loopback HOST. */
@@ -167,6 +173,10 @@ export function loadConfig(env: Env = process.env): AppConfig {
       .map((s) => s.trim())
       .filter((s) => s.length > 0)
       .map((s) => resolve(s)),
+    playbookDir: (() => {
+      const raw = value(merged, "PLAYBOOK_DIR", "").trim();
+      return raw ? resolve(raw) : "";
+    })(),
     authToken: value(merged, "ZENAGENTIC_AUTH_TOKEN", ""),
     allowNonLoopback: value(merged, "ALLOW_NON_LOOPBACK", "false").toLowerCase() === "true",
     workerEnrolmentToken: value(merged, "ZENAGENTIC_WORKER_ENROLMENT_TOKEN", ""),

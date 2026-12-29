@@ -277,7 +277,7 @@ test("memory workflow: explicit Chat selection persists, enforces project scope 
       projectIds: [projectA.id],
       memoryAccess: "project",
     });
-    const taskA = store.createTask({ title: "Task A", projectId: projectA.id });
+    const taskA = store.createTask({ title: "Clean the project memory content", projectId: projectA.id });
     const selection = selectMemoriesForAgent({ store, agent: agentA, task: taskA });
     assert.deepEqual(
       selection.memories.map((m) => m.title).sort(),

@@ -6,6 +6,7 @@ dist/
 *.log
 .DS_Store
 data/
+/playbooks/
 *.db
 *.db-shm
 *.db-wal

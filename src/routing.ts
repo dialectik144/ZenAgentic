@@ -15,12 +15,23 @@ import type { ProviderStatus } from "./types.js";
 export interface RouteRequirements {
   needsTools?: boolean;
   needsStructuredOutput?: boolean;
+  needsImageInput?: boolean;
   minContextTokens?: number;
   localOnly?: boolean;
   privacyRestricted?: boolean;
   /** Explicitly allow authorised private-remote (e.g. Tailscale/LAN GPU) endpoints. Never allows public-cloud for privacy tasks. */
   allowPrivateRemote?: boolean;
 }
+
+export interface RoutingEvidenceSummary {
+  measuredOutcomes: number;
+  verifiedPass: number;
+  checkFailed?: number;
+  passRate: number | null;
+  mixedOutcomes?: boolean;
+}
+
+export const EVIDENCE_MIN_MEASURED_RUNS = 3;
 
 export interface RouteModelInput {
   model: ModelRecord;
@@ -29,6 +40,8 @@ export interface RouteModelInput {
   status: ProviderStatus | null;
   observations: ModelObservations;
   price: ResolvedPrice | null;
+  /** Recorded outcome evidence for this model/task type (measured only). */
+  evidence?: RoutingEvidenceSummary | null;
 }
 
 export interface RouteCandidateResult {
@@ -55,9 +68,11 @@ export interface RouteCandidateResult {
   observedLatencyMs: number | null;
   observedThroughputTps: number | null;
   observations: ModelObservations;
+  evidence: RoutingEvidenceSummary | null;
   providerStatus: string | null;
   supportsTools: boolean | null;
   supportsStructuredOutput: boolean | null;
+  supportsImageInput: boolean | null;
   contextLimit: number | null;
   outputLimit: number | null;
   tags: string[];
@@ -71,6 +86,8 @@ export interface RouteSelectionInput {
   rule: RoutingRule | null;
   manualModelRegistryId?: string | null;
   budget: BudgetSnapshot;
+  /** Opt-in: prefer models with enough measured outcomes (see EVIDENCE_MIN_MEASURED_RUNS). Default false keeps legacy ranking. */
+  useEvidence?: boolean;
 }
 
 export interface RouteSelectionResult {
@@ -134,6 +151,9 @@ function evaluateHardRequirements(
   }
   if (requirements.needsStructuredOutput && model.supportsStructuredOutput !== true) {
     reasons.push("Requires structured output; not declared/verified for this model");
+  }
+  if (requirements.needsImageInput && model.supportsImageInput !== true) {
+    reasons.push("Requires image input; model does not declare supportsImageInput (unknown is not support)");
   }
   if (
     requirements.minContextTokens !== undefined &&
@@ -247,9 +267,11 @@ export function selectRoute(input: RouteSelectionInput): RouteSelectionResult {
       observedLatencyMs: item.observations.avgLatencyMs,
       observedThroughputTps: item.observations.avgThroughputTps,
       observations: item.observations,
+      evidence: item.evidence ?? null,
       providerStatus: item.status ? item.status.status : null,
       supportsTools: item.model.supportsTools,
       supportsStructuredOutput: item.model.supportsStructuredOutput,
+      supportsImageInput: item.model.supportsImageInput ?? null,
       contextLimit: item.model.contextLimit,
       outputLimit: item.model.outputLimit,
       tags: item.model.tags,
@@ -330,13 +352,35 @@ export function selectRoute(input: RouteSelectionInput): RouteSelectionResult {
       }
     }
   } else {
-    const sorted =
+    const strategySorted =
       strategy === "low_latency"
         ? sortLowLatency(eligible)
         : sortLowCost(eligible); // low_cost, local_only, privacy_restricted
+    let sorted = strategySorted;
+    let evidenceNote = "";
+    if (input.useEvidence) {
+      const evidenced = eligible.filter(
+        (c) => c.evidence && c.evidence.measuredOutcomes >= EVIDENCE_MIN_MEASURED_RUNS,
+      );
+      if (evidenced.length > 0) {
+        const byEvidence = [...evidenced].sort((a, b) => {
+          const pa = a.evidence!.passRate ?? -1;
+          const pb = b.evidence!.passRate ?? -1;
+          if (pa !== pb) return pb - pa;
+          if (a.evidence!.verifiedPass !== b.evidence!.verifiedPass) {
+            return b.evidence!.verifiedPass - a.evidence!.verifiedPass;
+          }
+          return strategySorted.indexOf(a) - strategySorted.indexOf(b);
+        });
+        const rest = strategySorted.filter((c) => !evidenced.includes(c));
+        sorted = [...byEvidence, ...rest];
+        const top = byEvidence[0]!;
+        evidenceNote = ` Recorded evidence preferred: "${top.label}" has ${top.evidence!.measuredOutcomes} measured outcome(s), pass rate ${top.evidence!.passRate === null ? "unknown" : `${Math.round(top.evidence!.passRate * 100)}%`}.`;
+      }
+    }
     selected = sorted[0] ?? null;
     if (selected) {
-      selectionReason = `Selected "${selected.label}" by ${strategy} strategy among ${eligible.length} eligible model(s).`;
+      selectionReason = `Selected "${selected.label}" by ${strategy} strategy among ${eligible.length} eligible model(s).${evidenceNote}`;
     } else {
       selectionReason = `No eligible model for task type "${taskType}" under the current permissions, privacy, capability, availability and budget constraints.`;
     }

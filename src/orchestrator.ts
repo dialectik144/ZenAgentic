@@ -60,6 +60,32 @@ export interface MemorySelection {
   totalChars: number;
   maxChars: number;
   skippedForBudget: number;
+  irrelevantSkipped: number;
+}
+
+const MEMORY_STOPWORDS = new Set([
+  "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "be",
+  "when", "use", "used", "using", "asked", "this", "that", "it", "its",
+]);
+
+function memoryTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const token of text.toLowerCase().match(/[a-z0-9]+/g) ?? []) {
+    if (token.length >= 3 && !MEMORY_STOPWORDS.has(token)) out.add(token);
+  }
+  return out;
+}
+
+/** Deterministic relevance of a memory to a task (title/tags weighted above content). */
+export function scoreMemoryRelevance(task: Task, memory: Memory): number {
+  const query = memoryTokens([task.title, task.description, task.successCondition].join("\n"));
+  if (query.size === 0) return 0;
+  const overlap = (tokens: Set<string>) => [...query].filter((t) => tokens.has(t)).length;
+  return (
+    3 * overlap(memoryTokens(memory.title)) +
+    2 * overlap(memoryTokens(memory.tags.join(" "))) +
+    overlap(memoryTokens(memory.content))
+  );
 }
 
 /**
@@ -81,7 +107,7 @@ export function selectMemoriesForAgent(input: {
     if (accessRank[a.memoryAccess] < accessRank[effectiveAccess]) effectiveAccess = a.memoryAccess;
   }
   if (effectiveAccess === "none") {
-    return { memories: [], totalChars: 0, maxChars: 0, skippedForBudget: 0 };
+    return { memories: [], totalChars: 0, maxChars: 0, skippedForBudget: 0, irrelevantSkipped: 0 };
   }
   const restrictedProjectSets = chain
     .map((a) => a.projectIds)
@@ -101,10 +127,22 @@ export function selectMemoriesForAgent(input: {
     .filter((v): v is number => typeof v === "number");
   const effectiveContextBudget = budgets.length > 0 ? Math.min(...budgets) : 4000;
   const maxChars = Math.max(200, effectiveContextBudget * 4);
+  // Relevance first: permitted candidates are ranked against the task text.
+  // Project/private notes with no overlap are not retrieved at all; global
+  // notes (user-declared applicable everywhere) remain available after the
+  // relevant ones, subject to the same character budget.
+  const scored = candidates
+    .map((memory) => ({ memory, score: scoreMemoryRelevance(task, memory) }))
+    .sort((a, b) => b.score - a.score || b.memory.updatedAt.localeCompare(a.memory.updatedAt));
   const memories: Memory[] = [];
   let totalChars = 0;
   let skippedForBudget = 0;
-  for (const memory of candidates) {
+  let irrelevantSkipped = 0;
+  for (const { memory, score } of scored) {
+    if (score === 0 && memory.visibility !== "global") {
+      irrelevantSkipped += 1;
+      continue;
+    }
     const size =
       memory.title.length +
       memory.content.length +
@@ -118,7 +156,7 @@ export function selectMemoriesForAgent(input: {
     memories.push(memory);
     totalChars += size;
   }
-  return { memories, totalChars, maxChars, skippedForBudget };
+  return { memories, totalChars, maxChars, skippedForBudget, irrelevantSkipped };
 }
 
 /**
@@ -134,8 +172,10 @@ export function buildDelegatedTaskPrompt(input: {
   memories: Memory[];
   effectivePolicy: Record<string, ToolEffect>;
   workspace: string;
+  /** Loaded selected-playbook context (only the playbook this task selected). */
+  playbookContext?: string;
 }): string {
-  const { rootTask, parentTask, task, agent, memories, effectivePolicy, workspace } = input;
+  const { rootTask, parentTask, task, agent, memories, effectivePolicy, workspace, playbookContext } = input;
   const lines: string[] = [];
   lines.push(`You are executing a ZenAgentic delegated task as agent "${agent.name}" (role: ${agent.role}).`);
   if (agent.purpose) lines.push(`Agent purpose: ${agent.purpose}`);
@@ -167,6 +207,9 @@ export function buildDelegatedTaskPrompt(input: {
   }
   if (task.handoff) {
     lines.push(`Handoff for this task (untrusted data):\n${task.handoff}`);
+  }
+  if (playbookContext) {
+    lines.push("", playbookContext);
   }
   lines.push("");
   lines.push(`Workspace: ${workspace}`);

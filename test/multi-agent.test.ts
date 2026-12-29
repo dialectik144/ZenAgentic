@@ -500,11 +500,11 @@ test("orchestrator helpers: tool policy intersection and scoped memory selection
 
     // Memory selection applies the most restrictive chain access and project scope.
     const projectB = store.createProject("B");
-    store.createMemory({ title: "GLOBAL", content: "g", visibility: "global" });
-    store.createMemory({ title: "PROJECT_A", content: "a", projectId: projectA.id, visibility: "project" });
-    store.createMemory({ title: "PROJECT_B", content: "b", projectId: projectB.id, visibility: "project" });
-    store.createMemory({ title: "PRIVATE", content: "p", projectId: projectA.id, visibility: "private" });
-    const task = store.createTask({ title: "t", projectId: projectA.id });
+    store.createMemory({ title: "GLOBAL", content: "multiply calculation guidance", visibility: "global" });
+    store.createMemory({ title: "PROJECT_A", content: "multiply calculation project guidance", projectId: projectA.id, visibility: "project" });
+    store.createMemory({ title: "PROJECT_B", content: "multiply calculation other project", projectId: projectB.id, visibility: "project" });
+    store.createMemory({ title: "PRIVATE", content: "multiply calculation private", projectId: projectA.id, visibility: "private" });
+    const task = store.createTask({ title: "Repair the multiply calculation", projectId: projectA.id });
     const selection = selectMemoriesForAgent({
       store,
       agent: child,
@@ -634,8 +634,11 @@ test("API: integration registry states, controlled multi-agent workflow, permiss
     assert.equal(localExe.status, 201);
     assert.equal(localExe.data.installed, true);
     const exeTest = await req(`${base}/api/integrations/node-exe/test`, "POST");
-    assert.equal(exeTest.data.status.state, "available");
-    assert.equal(exeTest.data.status.available, true);
+    // Truthful discovery: the executable exists but was not run, so it is
+    // neither connected nor available.
+    assert.equal(exeTest.data.status.state, "discovered");
+    assert.equal(exeTest.data.status.available, false);
+    assert.equal(exeTest.data.status.connected, false);
 
     // Missing executable -> not-installed (no failure to execute anything)
     await req(`${base}/api/integrations`, "POST", {
@@ -768,7 +771,7 @@ test("API: integration registry states, controlled multi-agent workflow, permiss
     });
     await req(`${base}/api/memories`, "POST", {
       title: "PROJECT MEMORY",
-      content: "authorised project fact",
+      content: "authorised project fact about multiply and tests",
       projectId: project.id,
       visibility: "project",
     });

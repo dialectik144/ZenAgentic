@@ -22,7 +22,7 @@ test("principles: bounded chat retry is recorded and shown to the user, never si
   // The Chat UI surfaces a retry in the reply meta instead of hiding it.
   assert.match(app, /const retryNote = data\.retries/);
   assert.match(app, /retried \$\{data\.retries\}× after a transient error \(recorded in usage\)/);
-  assert.match(app, /meta: `\${data\.provider\} · \$\{data\.model\}\$\{memoryNote\}\$\{retryNote\}`/);
+  assert.match(app, /meta: `\${data\.provider\} · \$\{data\.model\}\$\{memoryNote\}\$\{retryNote\}\$\{imageNote\}`/);
 });
 
 test("principles: cancelled tasks keep an explicit cancelled state on the Dashboard", () => {

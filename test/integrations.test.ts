@@ -204,7 +204,9 @@ test("integrations: OpenCode switch persists across restart and actually gates c
     assert.equal(localExe.data.executionStatus, "unavailable");
     assert.match(localExe.data.executionMessage, /no tool\/runtime adapter/i);
     const exeTest = await req(`${base}/api/integrations/node-tool/test`, "POST");
-    assert.equal(exeTest.data.status.state, "available");
+    // Discovery only: found on disk, but not connected/available (no adapter).
+    assert.equal(exeTest.data.status.state, "discovered");
+    assert.equal(exeTest.data.status.connected, false);
     assert.equal(exeTest.data.status.executionAvailable, false);
     assert.equal(exeTest.data.integration.executionAvailable, false);
 

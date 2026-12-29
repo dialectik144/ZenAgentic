@@ -230,6 +230,7 @@ function routeModel(overrides: Partial<RouteModelInput> & { id: string; price?: 
       outputLimit: overrides.model?.outputLimit ?? null,
       supportsTools: overrides.model?.supportsTools ?? null,
       supportsStructuredOutput: overrides.model?.supportsStructuredOutput ?? null,
+      supportsImageInput: overrides.model?.supportsImageInput ?? null,
       inputPricePer1M: null,
       outputPricePer1M: null,
       pricingCurrency: "USD",

@@ -5,6 +5,13 @@ export interface ChatMessage {
   content: string;
 }
 
+/** One transient image attachment for a single chat request (never persisted). */
+export interface ChatImageAttachment {
+  fileName: string;
+  mediaType: string;
+  dataBase64: string;
+}
+
 export type ProviderKind = "openai-compatible" | "anthropic";
 
 export interface ProviderConfig {

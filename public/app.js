@@ -77,6 +77,8 @@ const state = {
   projects: [],
   agents: [],
   tasks: [],
+  playbooks: [],
+  playbooksConfigured: false,
   memories: [],
   inbox: { notifications: [], unreadCount: 0 },
   usage: null,
@@ -90,6 +92,7 @@ const state = {
   discoveredSearch: "",
   opencodeDiscovered: null,
   routingPreview: null,
+  routingRecommendation: null,
   settingsAdvancedOpen: false,
   overviewDetailsOpen: false,
   relationships: null,
@@ -98,6 +101,7 @@ const state = {
   graphFilter: "all",
   graphSelected: null,
   taskDetails: {},
+  taskProposals: {},
   editing: { projectId: null, agentId: null, memoryId: null },
   taskFilters: { projectId: "", status: "" },
   memoryFilters: { q: "", tag: "", projectId: "" },
@@ -118,6 +122,7 @@ const state = {
     selectedMemoryIds: [],
     localOnly: false,
     privacyRestricted: false,
+    attachment: null,
     detailsOpen: false,
     optionsOpen: false,
   },
@@ -752,14 +757,17 @@ async function loadViewData(view) {
     await loadCodingViewData();
   } else if (view === "projects") {
     await loadProviders();
-    const [p, t, a] = await Promise.all([
+    const [p, t, a, pb] = await Promise.all([
       api("/api/projects"),
       api("/api/tasks"),
       api("/api/agents"),
+      api("/api/playbooks"),
     ]);
     state.projects = p.projects || [];
     state.tasks = t.tasks || [];
     state.agents = a.agents || [];
+    state.playbooks = pb.playbooks || [];
+    state.playbooksConfigured = Boolean(pb.configured);
   } else if (view === "agents") {
     await loadProviders();
     const [data, modelsData, registry] = await Promise.all([
@@ -1784,6 +1792,9 @@ function renderChat() {
       </details>
 
       <form id="composer" class="composer">
+        <label class="btn sm ghost" for="chatImageInput">Attach image</label>
+        <input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+        <span id="chatImageChip" class="hint"></span>
         <textarea id="input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for new line)" aria-label="Message"></textarea>
         <button id="send" type="submit" class="btn primary">Send</button>
       </form>
@@ -1974,15 +1985,20 @@ async function sendChatMessage() {
   if (state.chat.busy) return;
   const inputEl = document.getElementById("input");
   const text = inputEl.value.trim();
-  if (!text) return;
+  const attachment = state.chat.attachment;
+  if (!text && !attachment) return;
   const provider = selectedProvider();
   if (!provider) {
     toast("No model provider configured.", "error");
     return;
   }
   inputEl.value = "";
-  state.chat.history.push({ role: "user", content: text });
-  state.chat.messages.push({ role: "user", content: text });
+  state.chat.attachment = null;
+  const chipEl = document.getElementById("chatImageChip");
+  if (chipEl) chipEl.textContent = "";
+  const userContent = text || `[image attached: ${attachment.fileName} (${attachment.mediaType})]`;
+  state.chat.history.push({ role: "user", content: userContent });
+  state.chat.messages.push({ role: "user", content: userContent });
   state.chat.messages.push({ role: "assistant", content: "…", meta: "thinking" });
   renderChatMessagesDom();
   setChatBusy(true);
@@ -2009,6 +2025,7 @@ async function sendChatMessage() {
       method: "POST",
       body: {
         provider: provider.id,
+        ...(attachment ? { image: attachment } : {}),
         ...(registryModel ? { modelRegistryId: registryModel.id } : {}),
         ...(state.chat.localOnly ? { localOnly: true } : {}),
         ...(state.chat.privacyRestricted ? { privacyRestricted: true } : {}),
@@ -2024,15 +2041,18 @@ async function sendChatMessage() {
     });
     const memoryNote =
       data.memoryUsed && data.memoryUsed.length > 0
-        ? ` · memory: ${data.memoryUsed.map((m) => m.title).join(", ")}`
+        ? ` · memory: ${data.memoryUsed.map((m) => m.title).join(", ")} (sent to ${data.memoryUsed[0].locationClass || "selected"} provider)`
         : "";
     const retryNote = data.retries
       ? ` · retried ${data.retries}× after a transient error (recorded in usage)`
       : "";
+    const imageNote = data.imageDestination
+      ? ` · image → ${data.imageDestination.providerId}/${data.imageDestination.modelId} (${data.imageDestination.locationClass})`
+      : "";
     state.chat.messages[state.chat.messages.length - 1] = {
       role: "assistant",
       content: data.reply,
-      meta: `${data.provider} · ${data.model}${memoryNote}${retryNote}`,
+      meta: `${data.provider} · ${data.model}${memoryNote}${retryNote}${imageNote}`,
     };
     state.chat.history.push({ role: "assistant", content: data.reply });
     const statusKey = providerStatusKey(provider.id, registryModel?.id);
@@ -2171,6 +2191,61 @@ function bindChatEvents() {
     });
   }
 
+  const imageInputEl = document.getElementById("chatImageInput");
+  const imageChipEl = document.getElementById("chatImageChip");
+  const renderImageChip = () => {
+    if (!imageChipEl) return;
+    const attachment = state.chat.attachment;
+    if (!attachment) {
+      imageChipEl.textContent = "";
+      return;
+    }
+    const registryModel = selectedChatRegistryModel();
+    const unsupported =
+      registryModel && registryModel.supportsImageInput !== true
+        ? " — warning: the selected model does not declare image input; the server will reject it"
+        : "";
+    imageChipEl.innerHTML = `${esc(attachment.fileName)} (${esc(attachment.mediaType)}) — sent only to the selected model for this message${unsupported} <button type="button" class="btn sm ghost" id="chatImageRemove">Remove</button>`;
+    const removeBtn = document.getElementById("chatImageRemove");
+    if (removeBtn) {
+      removeBtn.addEventListener("click", () => {
+        state.chat.attachment = null;
+        if (imageInputEl) imageInputEl.value = "";
+        renderImageChip();
+      });
+    }
+  };
+  if (imageInputEl) {
+    imageInputEl.addEventListener("change", () => {
+      const file = imageInputEl.files && imageInputEl.files[0];
+      if (!file) return;
+      if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type)) {
+        toast(`Unsupported image type "${file.type || "unknown"}". Use PNG, JPEG, WebP or GIF.`, "error");
+        imageInputEl.value = "";
+        return;
+      }
+      if (file.size > 6_000_000) {
+        toast("Image is larger than ~6 MB; choose a smaller image.", "error");
+        imageInputEl.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const comma = dataUrl.indexOf(",");
+        state.chat.attachment = {
+          fileName: file.name,
+          mediaType: file.type,
+          dataBase64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+        };
+        renderImageChip();
+      };
+      reader.onerror = () => toast("Could not read the selected image file.", "error");
+      reader.readAsDataURL(file);
+    });
+  }
+  renderImageChip();
+
   formEl.addEventListener("submit", (e) => {
     e.preventDefault();
     void sendChatMessage();
@@ -2263,7 +2338,11 @@ function taskVerificationText(t) {
     return `Verified — ${list} passed${ranAt ? ` (${formatDate(ranAt)})` : ""}`;
   }
   if (t.verification === "failed") return `Checks failed — ${list}`;
-  if (t.verification === "unverified") return `Unverified — ${list} not passed yet`;
+  if (t.verification === "unverified") {
+    const altered = t.verificationDetail?.alteredTestFiles;
+    if (Array.isArray(altered) && altered.length > 0) return `Unverified — session altered test file(s): ${altered.join(", ")}`;
+    return `Unverified — ${list} not passed yet`;
+  }
   return `Checks: ${list}`;
 }
 
@@ -2364,6 +2443,14 @@ function renderProjects() {
             <label class="check"><input type="checkbox" id="taskPrivacyRestricted"> Privacy restricted</label>
           </div>
           <p class="hint">Stated checks run in the workspace (fixed allowlist only) and must pass before this task can be marked completed; otherwise its outcome stays unverified.</p>
+          <div class="field">
+            <label for="taskPlaybook">Playbook (optional)</label>
+            <select id="taskPlaybook">
+              <option value="">No playbook</option>
+              ${state.playbooks.map((p) => `<option value="${esc(p.id)}">${esc(p.title)} — ${esc(p.purpose.slice(0, 80))}</option>`).join("")}
+            </select>
+            <p class="hint" id="taskPlaybookHint">${state.playbooksConfigured ? "A clear deterministic match is suggested as you type (no model call); you can override it. A selected playbook is loaded only for this task and sent to the coding model/provider recorded in the task history." : "No playbook folder configured (set PLAYBOOK_DIR). Your personal playbooks stay outside this repository."}</p>
+          </div>
           <div class="form-grid">
             <div class="field">
               <label for="taskProject">Project</label>
@@ -2373,19 +2460,26 @@ function renderProjects() {
               <label for="taskAgent">Assigned agent</label>
               <select id="taskAgent">${agentOptions}</select>
             </div>
-            <div class="field">
-              <label for="taskWorkspace">Workspace directory (optional)</label>
-              <input id="taskWorkspace" type="text" placeholder="/path/to/repo" />
-            </div>
-            <div class="field">
-              <label for="taskBudget">Budget limit USD (optional)</label>
-              <input id="taskBudget" type="number" min="0" step="0.0001" placeholder="inherit" />
-            </div>
-            <div class="field">
-              <label for="taskContextBudget">Context budget tokens (optional)</label>
-              <input id="taskContextBudget" type="number" min="100" step="1" placeholder="inherit" />
-            </div>
           </div>
+          <p class="hint" id="taskAgentModelLine"></p>
+          <p class="hint" id="taskToolScopeLine"></p>
+          <details>
+            <summary>Advanced options (workspace, budget, context)</summary>
+            <div class="form-grid">
+              <div class="field">
+                <label for="taskWorkspace">Workspace directory (optional)</label>
+                <input id="taskWorkspace" type="text" placeholder="/path/to/repo" />
+              </div>
+              <div class="field">
+                <label for="taskBudget">Budget limit USD (optional)</label>
+                <input id="taskBudget" type="number" min="0" step="0.0001" placeholder="inherit" />
+              </div>
+              <div class="field">
+                <label for="taskContextBudget">Context budget tokens (optional)</label>
+                <input id="taskContextBudget" type="number" min="100" step="1" placeholder="inherit" />
+              </div>
+            </div>
+          </details>
           <div class="form-actions">
             <button type="submit" class="btn primary">Create task</button>
           </div>
@@ -2498,7 +2592,13 @@ function renderProjects() {
                                <span>Coding session: ${esc(detail.execution.status)} · ${esc(detail.execution.agent)} · ${esc(detail.execution.providerId)}/${esc(detail.execution.modelId)}</span>
                                <span>Recorded tokens: ${formatTokens(detail.execution.recordedInputTokens || 0)} in / ${formatTokens(detail.execution.recordedOutputTokens || 0)} out</span>
                                <span>Recorded cost: ${detail.execution.recordedCostUsd === null || detail.execution.recordedCostUsd === undefined ? "unknown" : `$${Number(detail.execution.recordedCostUsd).toFixed(4)}`}</span>
+                               ${(detail.execution.changedFiles || []).length ? `<span>Changed files: ${esc(detail.execution.changedFiles.join(", "))}</span>` : ""}
                              </div>`
+                          : ""
+                      }
+                      ${
+                        detail.status === "ACTIVE"
+                          ? `<div class="item-meta small muted"><span>Cancel stops the running work. Back to pending only changes the task state.</span></div>`
                           : ""
                       }
                       ${
@@ -2506,6 +2606,27 @@ function renderProjects() {
                           ? `<div class="item-meta small muted"><span>Checks: ${detail.verificationDetail.checks.map((c) => `${esc(c.script)}=${esc(c.status)}`).join(", ")}${detail.verificationDetail.checksRanAt ? ` · ran ${esc(formatDate(detail.verificationDetail.checksRanAt))}` : ""}</span></div>`
                           : ""
                       }
+                      ${(() => {
+                        const proposal = state.taskProposals[t.id]?.proposal;
+                        if (!proposal) return "";
+                        if (proposal.status !== "pending") {
+                          return `<div class="item-meta small muted"><span>Playbook proposal (${esc(proposal.rule)}): ${esc(proposal.status)}</span></div>`;
+                        }
+                        return `
+                      <div class="item-meta"><strong>Playbook improvement proposal</strong> <span class="muted">(${esc(proposal.rule)}) — not saved unless you approve</span></div>
+                      <div class="item-meta small muted"><span>Evidence: ${esc((proposal.evidence || []).join("; "))}</span></div>
+                      <div class="item-meta small muted"><span>${esc(proposal.rationale)}</span></div>
+                      <details open><summary>Proposed diff</summary><pre>${esc(proposal.diff)}</pre></details>
+                      <div class="item-actions">
+                        <button type="button" class="btn sm primary" data-proposal-approve="${esc(proposal.id)}" data-proposal-task="${esc(t.id)}">Approve &amp; save</button>
+                        <button type="button" class="btn sm" data-proposal-reject="${esc(proposal.id)}" data-proposal-task="${esc(t.id)}">Reject</button>
+                      </div>
+                      <div class="field">
+                        <label for="proposalLine-${esc(proposal.id)}">Revise proposed line</label>
+                        <input id="proposalLine-${esc(proposal.id)}" type="text" maxlength="500" value="${esc(proposal.proposedLine)}" />
+                        <button type="button" class="btn sm" data-proposal-revise="${esc(proposal.id)}" data-proposal-task="${esc(t.id)}">Save revision</button>
+                      </div>`;
+                      })()}
                       <div class="item-meta small muted"><span>History:</span></div>
                       <ul class="history-list">${detail.history
                         .map(
@@ -2528,6 +2649,7 @@ function renderProjects() {
                     <span>Project: ${esc(t.projectName || "none")}</span>
                     <span>Agent: ${esc(t.agentName || "unassigned")}</span>
                     ${t.execution ? `<span>Model: ${esc(t.execution.providerId)}/${esc(t.execution.modelId)}</span>` : ""}
+                    <span>Playbook: ${esc(t.playbookTitle || "none")}</span>
                     <span>Parent: ${esc(parent ? parent.title : t.parentTaskId ? t.parentTaskId.slice(0, 8) : "none")}</span>
                     <span>Children: ${childCount}</span>
                     ${t.budgetLimitUsd !== null && t.budgetLimitUsd !== undefined ? `<span>Budget: $${Number(t.budgetLimitUsd).toFixed(4)}</span>` : ""}
@@ -2647,6 +2769,43 @@ function bindProjectsEvents() {
     });
   });
 
+  const updateTaskAgentLines = () => {
+    const modelLine = document.getElementById("taskAgentModelLine");
+    const toolLine = document.getElementById("taskToolScopeLine");
+    const agentSelect = document.getElementById("taskAgent");
+    const agent = agentSelect ? state.agents.find((a) => a.id === agentSelect.value) : null;
+    if (modelLine) {
+      if (!agent) {
+        modelLine.textContent =
+          "Coding model: chosen when the task runs; the actual model and cost are recorded in the task History.";
+      } else {
+        const sourceText =
+          agent.modelSource === "override"
+            ? "set on this agent"
+            : agent.modelSource === "registry"
+              ? "assigned in the model registry"
+              : "provider default; live availability is checked when the task runs";
+        modelLine.textContent = `Coding model: ${agent.effectiveProviderId || "provider"}/${agent.effectiveModel || "default"} (${sourceText}).`;
+      }
+    }
+    if (toolLine) {
+      const entries = agent ? Object.entries(agent.toolPermissions || {}) : [];
+      const defaults =
+        "Defaults: reading/searching allowed, edits and shell ask first, other tools off.";
+      if (!agent || entries.length === 0) {
+        toolLine.textContent = `Tools: ${defaults}`;
+      } else {
+        const effectWord = (effect) => (effect === "allow" ? "allowed" : effect === "ask" ? "asks first" : "off");
+        toolLine.textContent = `Tools: ${entries.map(([name, effect]) => `${name} ${effectWord(effect)}`).join(", ")}. ${defaults}`;
+      }
+    }
+  };
+  const taskAgentSelect = document.getElementById("taskAgent");
+  if (taskAgentSelect) {
+    taskAgentSelect.addEventListener("change", updateTaskAgentLines);
+    updateTaskAgentLines();
+  }
+
   const taskForm = document.getElementById("taskForm");
   taskForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2664,6 +2823,7 @@ function bindProjectsEvents() {
           title,
           description,
           successCondition: document.getElementById("taskSuccessCondition").value.trim(),
+          playbookId: document.getElementById("taskPlaybook").value || null,
           successChecks: [...document.querySelectorAll(".task-success-check:checked")].map((el) => el.value),
           ...(document.getElementById("taskLocalOnly").checked ? { localOnly: true } : {}),
           ...(document.getElementById("taskPrivacyRestricted").checked ? { privacyRestricted: true } : {}),
@@ -2680,6 +2840,49 @@ function bindProjectsEvents() {
       toast(err.message, "error");
     }
   });
+
+  // Playbook suggestion: deterministic (no model call). A clear match is
+  // pre-selected but stays overridable; an ambiguous match selects nothing
+  // and asks the user to choose instead of guessing.
+  const playbookSelect = document.getElementById("taskPlaybook");
+  const playbookHint = document.getElementById("taskPlaybookHint");
+  if (playbookSelect && playbookHint && state.playbooksConfigured) {
+    let userChosePlaybook = false;
+    playbookSelect.addEventListener("change", () => {
+      userChosePlaybook = true;
+    });
+    let suggestTimer = null;
+    const refreshPlaybookSuggestion = () => {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(async () => {
+        if (userChosePlaybook) return;
+        const params = new URLSearchParams({
+          title: document.getElementById("taskTitle").value,
+          description: document.getElementById("taskDescription").value,
+          successCondition: document.getElementById("taskSuccessCondition").value,
+        });
+        try {
+          const data = await api(`/api/playbooks/suggest?${params.toString()}`);
+          const suggestion = data.suggestion || { state: "none", candidates: [] };
+          if (suggestion.state === "matched" && suggestion.playbookId) {
+            playbookSelect.value = suggestion.playbookId;
+            const title = suggestion.candidates[0]?.title || suggestion.playbookId;
+            playbookHint.textContent = `Suggested playbook: ${title} (change it anytime, or choose No playbook). It will be loaded only for this task and sent to the coding model/provider recorded in the task history.`;
+          } else if (suggestion.state === "ambiguous") {
+            const names = (suggestion.candidates || []).map((c) => c.title).join(", ");
+            playbookHint.textContent = `Ambiguous match (${names}) — please choose a playbook or No playbook; nothing was selected for you.`;
+          } else {
+            playbookHint.textContent = "No matching playbook. Choose one above or No playbook.";
+          }
+        } catch {
+          /* suggestion is advisory only; manual selection still works */
+        }
+      }, 400);
+    };
+    for (const fieldId of ["taskTitle", "taskDescription", "taskSuccessCondition"]) {
+      document.getElementById(fieldId).addEventListener("input", refreshPlaybookSuggestion);
+    }
+  }
 
   const delegateForm = document.getElementById("delegateForm");
   delegateForm.addEventListener("submit", async (e) => {
@@ -2826,13 +3029,71 @@ function bindProjectsEvents() {
       try {
         if (state.taskDetails[id]) {
           delete state.taskDetails[id];
+          delete state.taskProposals[id];
         } else {
           state.taskDetails[id] = await api(`/api/tasks/${encodeURIComponent(id)}`);
+          try {
+            state.taskProposals[id] = await api(`/api/tasks/${encodeURIComponent(id)}/playbook-proposal`);
+          } catch {
+            state.taskProposals[id] = null;
+          }
         }
         renderProjects();
       } catch (err) {
         toast(err.message, "error");
       }
+    });
+  });
+
+  const refreshTaskProposal = async (taskId) => {
+    try {
+      state.taskProposals[taskId] = await api(`/api/tasks/${encodeURIComponent(taskId)}/playbook-proposal`);
+    } catch {
+      state.taskProposals[taskId] = null;
+    }
+    renderProjects();
+  };
+  document.querySelectorAll("[data-proposal-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-proposal-approve");
+      const taskId = btn.getAttribute("data-proposal-task");
+      try {
+        await api(`/api/playbooks/proposals/${encodeURIComponent(id)}/approve`, { method: "POST" });
+        toast("Playbook saved and verified", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await refreshTaskProposal(taskId);
+    });
+  });
+  document.querySelectorAll("[data-proposal-reject]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-proposal-reject");
+      const taskId = btn.getAttribute("data-proposal-task");
+      try {
+        await api(`/api/playbooks/proposals/${encodeURIComponent(id)}/reject`, { method: "POST" });
+        toast("Proposal rejected — playbook unchanged", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await refreshTaskProposal(taskId);
+    });
+  });
+  document.querySelectorAll("[data-proposal-revise]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-proposal-revise");
+      const taskId = btn.getAttribute("data-proposal-task");
+      const input = document.getElementById(`proposalLine-${id}`);
+      try {
+        await api(`/api/playbooks/proposals/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: { line: input ? input.value.trim() : "" },
+        });
+        toast("Revision saved (still not applied)", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await refreshTaskProposal(taskId);
     });
   });
 
@@ -3263,16 +3524,49 @@ function renderMemory() {
       </form>
     </div>
 
+    ${state.memories.some((m) => m.status === "proposed") ? `
     <div class="card">
       <div class="card-head">
-        <h3 class="card-title">Saved notes (${state.memories.length})</h3>
+        <h3 class="card-title">Proposed notes (not active until you approve)</h3>
+      </div>
+      <div class="stack">
+        ${state.memories
+          .filter((m) => m.status === "proposed")
+          .map(
+            (m) => `
+          <div class="item-card">
+            <div class="row spread">
+              <span class="item-title">${esc(m.title)}</span>
+              <div class="row">${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join(" ")}</div>
+            </div>
+            <div class="item-body">${esc(m.content)}</div>
+            <div class="item-meta small muted">
+              <span class="chip">${esc(m.visibility || "private")}</span>
+              ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
+              <span>Source: ${esc(m.source || "not specified")}</span>
+              <span>Updated ${esc(formatDate(m.updatedAt))}</span>
+            </div>
+            <div class="item-actions">
+              <button type="button" class="btn sm primary" data-approve-memory="${esc(m.id)}">Approve</button>
+              <button type="button" class="btn sm" data-reject-memory="${esc(m.id)}">Reject</button>
+              <button type="button" class="btn sm" data-edit-memory="${esc(m.id)}">Edit</button>
+            </div>
+          </div>`,
+          )
+          .join("")}
+      </div>
+    </div>` : ""}
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">Saved notes (${state.memories.filter((m) => m.status !== "proposed").length})</h3>
         ${state.memoryFilters.q || state.memoryFilters.tag || state.memoryFilters.projectId ? `<span class="pill">Filtered</span>` : ""}
       </div>
       <div class="stack">
         ${
           state.memories.length === 0
             ? `<div class="empty-state"><strong>No memory notes found</strong>${state.memoryFilters.q || state.memoryFilters.tag ? "Try clearing the search filters." : "Save your first note above."}</div>`
-            : state.memories
+            : state.memories.filter((m) => m.status !== "proposed")
                 .map(
                   (m) => `
               <div class="item-card">
@@ -3283,8 +3577,11 @@ function renderMemory() {
                 <div class="item-body">${esc(m.content)}</div>
                 <div class="item-meta small muted">
                   <span class="chip">${esc(m.visibility || "private")}</span>
+                  ${m.stale ? `<span class="chip REVIEW" title="Not updated in over 90 days">stale</span>` : ""}
+                  ${(m.conflictingWith || []).length ? `<span class="chip FAILED" title="Similar title, different content">conflicting</span>` : ""}
                   ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
                   <span>Source: ${esc(m.source || "not specified")}</span>
+                  <span>Created ${esc(formatDate(m.createdAt))}</span>
                   <span>Updated ${esc(formatDate(m.updatedAt))}</span>
                 </div>
                 <div class="item-actions">
@@ -3365,6 +3662,30 @@ function bindMemoryEvents() {
         await api(`/api/memories/${encodeURIComponent(id)}`, { method: "DELETE" });
         if (state.editing.memoryId === id) state.editing.memoryId = null;
         toast("Memory note deleted", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-approve-memory]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-approve-memory");
+      try {
+        await api(`/api/memories/${encodeURIComponent(id)}/approve`, { method: "POST" });
+        toast("Memory approved and now active", "ok");
+        await reloadCurrentView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
+  document.querySelectorAll("[data-reject-memory]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-reject-memory");
+      try {
+        await api(`/api/memories/${encodeURIComponent(id)}/reject`, { method: "POST" });
+        toast("Proposal rejected", "ok");
         await reloadCurrentView();
       } catch (err) {
         toast(err.message, "error");
@@ -4079,6 +4400,7 @@ function registrySectionHtml(registry) {
                   <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
                   <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
                   <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
+                  <span>image input: ${m.supportsImageInput === null || m.supportsImageInput === undefined ? "unknown" : m.supportsImageInput ? "yes" : "no"}</span>
                   ${capabilitySpanHtml("declared", m.capabilities)}
                   ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
                 </span>
@@ -4107,6 +4429,7 @@ function registrySectionHtml(registry) {
             <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
             <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
             <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelSupportsImage">Image input</label><select id="modelSupportsImage"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
             <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
             <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
             <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
@@ -4215,7 +4538,7 @@ function registrySectionHtml(registry) {
 
         <div class="item-card">
           <strong class="item-title">Unified integration registry</strong>
-          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. Only OpenCode has an execution adapter today; other kinds are unavailable for tool execution and their switch only gates discovery/test checks.</p>
+          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. OpenCode and MCP (stdio) have execution adapters; other kinds are discovery/test only and their switch only gates those checks.</p>
           <div class="stack">
             ${
               integrations.length === 0
@@ -4247,6 +4570,7 @@ function registrySectionHtml(registry) {
                   ${integrationExecutionLineHtml(i)}
                 </span>
                 ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
+                ${i.kind === "mcp" ? `<span class="item-meta"><input data-call-tool="${esc(i.id)}" type="text" placeholder="tool name" size="14" /> <input data-call-args="${esc(i.id)}" type="text" placeholder='{"text":"hi"}' size="20" /> <button type="button" class="btn sm" data-call-integration="${esc(i.id)}">Call tool</button></span>` : ""}
               </div>`,
                     )
                     .join("")
@@ -4259,9 +4583,10 @@ function registrySectionHtml(registry) {
               <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
               <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
               <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
-              <div class="field"><label for="integrationCommand">Command (optional; never executed by test)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
+              <div class="field"><label for="integrationCommand">Command (MCP stdio / local executable)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
               <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
               <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
+              <div class="field"><label for="integrationPermissions">Tool permission</label><select id="integrationPermissions"><option value="">none (no execution)</option><option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option></select></div>
               <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
               <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
             </div>
@@ -4325,6 +4650,7 @@ function registrySectionHtml(registry) {
               <label class="small"><input type="checkbox" id="previewNeedsStructured" /> needs structured output</label>
               <label class="small"><input type="checkbox" id="previewLocalOnly" /> local only</label>
               <label class="small"><input type="checkbox" id="previewPrivacy" /> privacy restricted</label>
+              <label class="small"><input type="checkbox" id="previewUseEvidence" /> use recorded evidence (opt-in)</label>
             </div>
             <div class="form-actions"><button type="submit" class="btn sm primary">Preview route</button></div>
           </form>
@@ -4392,6 +4718,14 @@ function routingPreviewHtml(preview) {
       <div class="item-meta"><span>Budget: recorded $${Number(budget.recordedCostUsd || 0).toFixed(4)} · pending $${Number(budget.pendingCostUsd || 0).toFixed(4)} · limit ${budget.spendingLimitUsd === null || budget.spendingLimitUsd === undefined ? "none" : "$" + Number(budget.spendingLimitUsd).toFixed(4)} · unknown-cost requests ${budget.unknownCostRequests || 0}</span></div>
       ${preview.fallback ? `<div class="item-meta"><span>Fallback: ${esc(preview.fallback.label)} — ${esc(preview.fallback.reason)}</span></div>` : ""}
       ${preview.escalation ? `<div class="notice" style="margin-top:0.4rem">Escalation recommended (requires approval): <strong>${esc(preview.escalation.label)}</strong> — ${esc(preview.escalation.reason)}</div>` : ""}
+      ${(() => {
+        const rec = state.routingRecommendation;
+        if (!rec || rec.taskType !== preview.taskType) return "";
+        if (rec.recommended) {
+          return `<div class="item-meta"><span>Evidence recommendation (advisory — review before adopting; defaults unchanged): <strong>${esc(rec.recommended.label)}</strong> — ${rec.recommended.measuredOutcomes} measured outcome(s), pass ${rec.recommended.passRate === null ? "unknown" : Math.round(rec.recommended.passRate * 100) + "%"}${rec.recommended.mixedOutcomes ? ", mixed outcomes" : ""}</span></div>`;
+        }
+        return `<div class="item-meta"><span>Evidence recommendation: insufficient recorded evidence for "${esc(rec.taskType)}" — no model recommended.</span></div>`;
+      })()}
       <div class="stack" style="margin-top: 0.4rem">
         ${(preview.candidates || [])
           .map(
@@ -4405,6 +4739,7 @@ function routingPreviewHtml(preview) {
               <span class="mono">${esc(c.providerId)}/${esc(c.modelId)}</span>
               <span>cost score: ${c.costScoreUsd === null ? "unknown" : "$" + Number(c.costScoreUsd).toFixed(6)}</span>
               <span>latency: ${c.observedLatencyMs === null ? "unknown" : Math.round(c.observedLatencyMs) + " ms"}</span>
+              ${c.evidence ? `<span>evidence: ${c.evidence.measuredOutcomes} measured outcome(s), pass ${c.evidence.passRate === null ? "unknown" : Math.round(c.evidence.passRate * 100) + "%"}${c.evidence.mixedOutcomes ? ", mixed" : ""}</span>` : ""}
               <span>tools: ${c.supportsTools === null ? "unknown" : c.supportsTools ? "yes" : "no"}</span>
               <span>structured: ${c.supportsStructuredOutput === null ? "unknown" : c.supportsStructuredOutput ? "yes" : "no"}</span>
               <span>context: ${c.contextLimit === null ? "unknown" : formatTokens(c.contextLimit)}</span>
@@ -4483,6 +4818,38 @@ function bindRegistryEvents() {
       }
     });
   });
+  document.querySelectorAll("[data-call-integration]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-call-integration");
+      const toolInput = document.querySelector(`[data-call-tool="${id}"]`);
+      const argsInput = document.querySelector(`[data-call-args="${id}"]`);
+      const tool = toolInput ? toolInput.value.trim() : "";
+      if (!tool) {
+        toast("Enter an MCP tool name first", "error");
+        return;
+      }
+      let args = {};
+      const rawArgs = argsInput ? argsInput.value.trim() : "";
+      if (rawArgs) {
+        try {
+          args = JSON.parse(rawArgs);
+        } catch {
+          toast("Tool arguments must be valid JSON", "error");
+          return;
+        }
+      }
+      try {
+        const res = await api(`/api/integrations/${encodeURIComponent(id)}/call`, {
+          method: "POST",
+          body: { tool, arguments: args },
+        });
+        const first = Array.isArray(res.result?.content) ? res.result.content[0] : null;
+        toast(`${tool}: ${first?.text ? String(first.text).slice(0, 160) : "ok"}`, "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  });
   document.querySelectorAll("[data-delete-integration]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-delete-integration");
@@ -4518,6 +4885,9 @@ function bindRegistryEvents() {
             command: document.getElementById("integrationCommand").value.trim(),
             authType: document.getElementById("integrationAuthType").value.trim() || "none",
             authEnv: document.getElementById("integrationAuthEnv").value.trim() || null,
+            permissions: document.getElementById("integrationPermissions").value
+              ? { effect: document.getElementById("integrationPermissions").value }
+              : {},
             capabilities: readTags(document.getElementById("integrationCapabilities").value),
             config: providerId ? { providerId } : {},
             enabled: true,
@@ -4752,6 +5122,7 @@ function bindRegistryEvents() {
             outputLimit: numOrNull("modelOutputLimit"),
             supportsTools: boolOrNull("modelSupportsTools"),
             supportsStructuredOutput: boolOrNull("modelSupportsStructured"),
+            supportsImageInput: boolOrNull("modelSupportsImage"),
             inputPricePer1M: numOrNull("modelInputPrice"),
             outputPricePer1M: numOrNull("modelOutputPrice"),
             runtimeId: document.getElementById("modelRuntime").value || null,
@@ -4899,9 +5270,17 @@ function bindRegistryEvents() {
             needsStructuredOutput: document.getElementById("previewNeedsStructured").checked,
             localOnly: document.getElementById("previewLocalOnly").checked,
             privacyRestricted: document.getElementById("previewPrivacy").checked,
+            useEvidence: document.getElementById("previewUseEvidence").checked,
             ...(minCtx === "" ? {} : { minContextTokens: Number(minCtx) }),
           },
         });
+        try {
+          state.routingRecommendation = await api(
+            `/api/routing/recommendations?taskType=${encodeURIComponent(document.getElementById("previewTaskType").value.trim() || "coding")}`,
+          );
+        } catch {
+          state.routingRecommendation = null;
+        }
         const previewWrap = document.getElementById("routingPreviewWrap");
         if (previewWrap) {
           previewWrap.innerHTML = routingPreviewHtml(state.routingPreview);
@@ -6011,7 +6390,7 @@ function scheduleCodingPoll() {
 
 function integrationExecutionInfo(i) {
   const supported =
-    i.executionSupported !== undefined ? i.executionSupported : i.kind === "opencode";
+    i.executionSupported !== undefined ? i.executionSupported : i.kind === "opencode" || i.kind === "mcp";
   const status =
     i.executionStatus ||
     (supported ? (i.enabled ? "available" : "disabled") : "unavailable");
@@ -6053,7 +6432,7 @@ function integrationRegistryCardHtml(registry) {
         <h3 class="card-title">Unified integration registry</h3>
         <span class="pill">${integrations.length} integration(s)</span>
       </div>
-      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. Only OpenCode has an execution adapter today; other kinds are unavailable for tool execution and their switch only gates discovery/test checks.</p>
+      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. OpenCode and MCP (stdio) have execution adapters; other kinds are discovery/test only and their switch only gates those checks.</p>
       <div class="stack">
         ${
           integrations.length === 0
@@ -6085,6 +6464,7 @@ function integrationRegistryCardHtml(registry) {
               ${integrationExecutionLineHtml(i)}
             </span>
             ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
+            ${i.kind === "mcp" ? `<span class="item-meta"><input data-call-tool="${esc(i.id)}" type="text" placeholder="tool name" size="14" /> <input data-call-args="${esc(i.id)}" type="text" placeholder='{"text":"hi"}' size="20" /> <button type="button" class="btn sm" data-call-integration="${esc(i.id)}">Call tool</button></span>` : ""}
           </div>`,
                 )
                 .join("")
@@ -6097,9 +6477,10 @@ function integrationRegistryCardHtml(registry) {
           <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
           <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
           <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
-          <div class="field"><label for="integrationCommand">Command (optional; never executed by test)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
+          <div class="field"><label for="integrationCommand">Command (MCP stdio / local executable)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
           <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
           <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
+          <div class="field"><label for="integrationPermissions">Tool permission</label><select id="integrationPermissions"><option value="">none (no execution)</option><option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option></select></div>
           <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
           <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
         </div>
@@ -6252,6 +6633,7 @@ function modelManagementHtml(registry) {
                 <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
                 <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
                 <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
+                <span>image input: ${m.supportsImageInput === null || m.supportsImageInput === undefined ? "unknown" : m.supportsImageInput ? "yes" : "no"}</span>
                 ${capabilitySpanHtml("declared", m.capabilities)}
                 ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
               </span>
@@ -6280,6 +6662,7 @@ function modelManagementHtml(registry) {
           <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
           <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
           <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+          <div class="field"><label for="modelSupportsImage">Image input</label><select id="modelSupportsImage"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
           <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
           <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
           <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
@@ -6378,7 +6761,7 @@ function renderIntegrationsView() {
   const registry = state.registry || {};
   viewRoot.innerHTML = `
     <div class="notice info section">
-      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. Only OpenCode has a real execution adapter today (its enable switch blocks coding/tool requests when disabled). MCP, plugin, local-executable, service, remote-api and custom entries are <strong>unavailable for tool execution</strong> — they are configuration/discovery only, and their enable switch only gates their Test check.
+      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. OpenCode has a real execution adapter (its enable switch blocks coding/tool requests when disabled), and MCP over stdio now executes for real: Test performs an MCP handshake + tools/list, and Call runs a discovered tool only when the integration is enabled and its permission effect is explicitly <strong>allow</strong>. Plugin, local-executable, service, remote-api and custom entries remain <strong>unavailable for tool execution</strong> — discovery/test only.
     </div>
     ${integrationRegistryCardHtml(registry)}
     ${relationshipGraphCardHtml()}

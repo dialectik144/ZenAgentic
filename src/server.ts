@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
@@ -19,6 +19,7 @@ import {
 } from "./opencode.js";
 import type { PermissionRule } from "./opencode.js";
 import { findExecutable } from "./platform.js";
+import { callMcpTool, listMcpTools, McpError, parseMcpCommand } from "./mcp.js";
 import {
   buildDelegatedTaskPrompt,
   computeEffectiveToolPolicy,
@@ -39,12 +40,25 @@ import { chat, testProviderConnection, testProviderInference } from "./providers
 import {
   buildReviewMessages,
   diffSnapshotsMatch,
+  findAlteredTestFiles,
   normalizeReviewDiff,
   parseModelReviewReport,
   reviewContradictsChecks,
   runDeterministicChecks,
 } from "./review.js";
 import type { CodingReviewState, ReviewDiffFile, ReviewIssue } from "./review.js";
+import {
+  analyzePlaybookGap,
+  applyProposalToContent,
+  buildUnifiedDiff,
+  discoverPlaybooks,
+  formatPlaybookContext,
+  loadPlaybookContext,
+  playbookContentHash,
+  resolvePlaybookPath,
+  suggestPlaybook,
+} from "./playbooks.js";
+import type { PlaybookInfo } from "./playbooks.js";
 import type { FetchLike } from "./providers.js";
 import {
   AGENT_MEMORY_ACCESS,
@@ -90,7 +104,7 @@ import type {
   VerificationTrigger,
 } from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
-import type { ChatMessage, ChatResult, ProviderConfig, ProviderStatus } from "./types.js";
+import type { ChatImageAttachment, ChatMessage, ChatResult, ProviderConfig, ProviderStatus } from "./types.js";
 import { APP_VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 1_000_000;
@@ -304,6 +318,94 @@ function parseLocationClassField(body: Record<string, unknown>): LocationClass |
   return body.locationClass;
 }
 
+/** Credential-looking content must never be stored as (shared) memory. */
+function containsCredentialLike(text: string): boolean {
+  return (
+    /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(text) ||
+    /\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/.test(text) ||
+    /(?:api[_-]?key|secret|password|passwd|token)\s*[:=]\s*\S{4,}/i.test(text) ||
+    /Bearer\s+[A-Za-z0-9._-]{10,}/.test(text)
+  );
+}
+
+function assertNoCredentialMemory(title: string, content: string): void {
+  if (containsCredentialLike(title) || containsCredentialLike(content)) {
+    throw new ProviderError(
+      "Refusing to store credential-like content as memory. Remove secrets/keys/tokens and save the note again.",
+      400,
+    );
+  }
+}
+
+const MEMORY_STALE_DAYS = 90;
+
+/** Provenance enrichment for list/single reads: stale + conflicting flags (computed, not stored). */
+function enrichMemories(memories: ReturnType<ConversationStore["listMemories"]>) {
+  const now = Date.now();
+  const titleTokens = (title: string) =>
+    new Set(title.toLowerCase().match(/[a-z0-9]+/g)?.filter((t) => t.length >= 3) ?? []);
+  const conflicts = new Map<string, string[]>();
+  const capped = memories.slice(0, 300);
+  for (let i = 0; i < capped.length; i += 1) {
+    for (let j = i + 1; j < capped.length; j += 1) {
+      const a = capped[i]!;
+      const b = capped[j]!;
+      if (a.visibility !== b.visibility || a.projectId !== b.projectId) continue;
+      if (a.content === b.content) continue;
+      const ta = titleTokens(a.title);
+      const tb = titleTokens(b.title);
+      const union = new Set([...ta, ...tb]);
+      if (union.size === 0) continue;
+      const intersection = [...ta].filter((t) => tb.has(t)).length;
+      if (intersection / union.size >= 0.5) {
+        conflicts.set(a.id, [...(conflicts.get(a.id) ?? []), b.id]);
+        conflicts.set(b.id, [...(conflicts.get(b.id) ?? []), a.id]);
+      }
+    }
+  }
+  return memories.map((m) => {
+    const updatedMs = Date.parse(m.updatedAt);
+    return {
+      ...m,
+      stale: Number.isFinite(updatedMs) && now - updatedMs > MEMORY_STALE_DAYS * 86_400_000,
+      conflictingWith: conflicts.get(m.id) ?? [],
+    };
+  });
+}
+
+const CHAT_IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const MAX_CHAT_IMAGE_BASE64_CHARS = 8_000_000;
+
+/**
+ * Parse one transient chat image attachment. The bytes are used only for
+ * this request's provider call: they are never stored in conversations or
+ * forwarded anywhere beyond the selected, capability-checked destination.
+ */
+function parseChatImage(raw: unknown): ChatImageAttachment | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ProviderError('Field "image" must be an object { fileName, mediaType, dataBase64 }', 400);
+  }
+  const rec = raw as Record<string, unknown>;
+  const mediaType = typeof rec.mediaType === "string" ? rec.mediaType.trim().toLowerCase() : "";
+  if (!CHAT_IMAGE_MEDIA_TYPES.includes(mediaType)) {
+    throw new ProviderError(
+      `Unsupported image media type "${mediaType || "missing"}". Allowed: ${CHAT_IMAGE_MEDIA_TYPES.join(", ")}.`,
+      400,
+    );
+  }
+  const dataBase64 = typeof rec.dataBase64 === "string" ? rec.dataBase64.replace(/\s+/g, "") : "";
+  if (!dataBase64 || dataBase64.length > MAX_CHAT_IMAGE_BASE64_CHARS || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64) || dataBase64.length % 4 !== 0) {
+    throw new ProviderError(
+      `Field "image.dataBase64" must be valid base64 of at most ~6 MB decoded (max ${MAX_CHAT_IMAGE_BASE64_CHARS} characters).`,
+      400,
+    );
+  }
+  const rawName = typeof rec.fileName === "string" ? rec.fileName.trim() : "";
+  const fileName = (rawName.split(/[\\/]/).pop() || "image").slice(0, 200);
+  return { fileName, mediaType, dataBase64 };
+}
+
 function parseRouteRequirements(raw: unknown): Record<string, unknown> {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -313,6 +415,7 @@ function parseRouteRequirements(raw: unknown): Record<string, unknown> {
   for (const key of [
     "needsTools",
     "needsStructuredOutput",
+    "needsImageInput",
     "localOnly",
     "privacyRestricted",
     "allowPrivateRemote",
@@ -813,7 +916,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
   }
 
   function integrationExecutionState(record: ReturnType<ConversationStore["listIntegrations"]>[number]) {
-    const supported = record.kind === "opencode";
+    const supported = record.kind === "opencode" || record.kind === "mcp";
     if (!supported) {
       return {
         executionSupported: false,
@@ -828,7 +931,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         executionSupported: true,
         executionAvailable: false,
         executionStatus: "disabled" as const,
-        executionMessage: "Execution disabled: OpenCode coding and tool requests are blocked.",
+        executionMessage:
+          record.kind === "mcp"
+            ? "Execution disabled: MCP tool calls are blocked."
+            : "Execution disabled: OpenCode coding and tool requests are blocked.",
       };
     }
     if (!record.installed) {
@@ -847,7 +953,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         executionMessage: "Execution unavailable: integration is marked as not configured.",
       };
     }
-    const failedStates = ["failed", "not-installed", "not-configured", "unauthenticated", "disabled"];
+    const failedStates = ["failed", "not-installed", "not-configured", "unauthenticated", "disabled", "unsupported"];
     if (failedStates.includes(record.lastState)) {
       return {
         executionSupported: true,
@@ -856,14 +962,26 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         executionMessage: `Execution unavailable: last check state is "${record.lastState}".`,
       };
     }
+    if (record.kind === "mcp" && record.lastState !== "available") {
+      return {
+        executionSupported: true,
+        executionAvailable: false,
+        executionStatus: "unavailable" as const,
+        executionMessage: `Execution unavailable: MCP handshake has not passed (last state "${record.lastState || "unchecked"}"). Run Test first.`,
+      };
+    }
     return {
       executionSupported: true,
       executionAvailable: true,
       executionStatus: "available" as const,
       executionMessage:
         record.lastState === "available"
-          ? "OpenCode runtime and tools are available (last check passed)."
-          : "OpenCode runtime is enabled; run Test to refresh readiness.",
+          ? record.kind === "mcp"
+            ? "MCP tools are available (last handshake passed)."
+            : "OpenCode runtime and tools are available (last check passed)."
+          : record.kind === "mcp"
+            ? "MCP runtime is enabled; run Test to perform a real handshake."
+            : "OpenCode runtime is enabled; run Test to refresh readiness.",
     };
   }
 
@@ -1922,6 +2040,29 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const usage = store.usageSummary();
     const settings = store.getOrchestrationSettings();
     const budget = budgetTracker.snapshot(usage, settings);
+    const useEvidence = params.useEvidence === true || params.useEvidence === "true";
+    if (useEvidence) {
+      const projectId =
+        typeof params.projectId === "string" && params.projectId.trim() ? params.projectId.trim() : null;
+      const byKey = new Map(
+        store
+          .getRoutingOutcomeEvidence(projectId)
+          .filter((s) => s.taskType === taskType)
+          .map((s) => [`${s.providerId}\u0000${s.modelId}`, s] as const),
+      );
+      for (const item of routeModels) {
+        const summary = byKey.get(`${item.model.providerId}\u0000${item.model.modelId}`);
+        item.evidence = summary
+          ? {
+              measuredOutcomes: summary.measuredOutcomes,
+              verifiedPass: summary.verifiedPass,
+              checkFailed: summary.checkFailed,
+              passRate: summary.passRate,
+              mixedOutcomes: summary.mixedOutcomes,
+            }
+          : null;
+      }
+    }
     const result = selectRoute({
       taskType,
       strategy,
@@ -1930,6 +2071,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       rule,
       manualModelRegistryId: effectiveManual,
       budget,
+      useEvidence,
     });
     return { ...result, rule };
   }
@@ -1947,6 +2089,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     state: string;
     message: string;
     checkedAt: string;
+    capabilities?: string[];
   }
 
   async function testIntegration(record: ReturnType<ConversationStore["getIntegration"]> & object): Promise<IntegrationStatus> {
@@ -2040,10 +2183,62 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         message: status.message,
       };
     }
-    if (
-      record.kind === "local-executable" ||
-      (record.kind === "mcp" && record.command && !record.endpoint)
-    ) {
+    if (record.kind === "mcp" && record.command && !record.endpoint) {
+      // Real stdio handshake: connected/available are only claimed after the
+      // server answers initialize + tools/list within the configured timeout.
+      const exe = findExecutable(record.command, config.env);
+      if (!exe) {
+        return {
+          ...base,
+          installed: false,
+          failed: true,
+          state: "not-installed",
+          message: `Executable not found: ${parseMcpCommand(record.command).exe || record.command}`,
+        };
+      }
+      if (!record.configured) {
+        return {
+          ...base,
+          installed: true,
+          configured: false,
+          state: "not-configured",
+          message: "Integration is not marked as configured; refusing to spawn the MCP server.",
+        };
+      }
+      const timeoutRaw = Number(record.config.timeoutMs);
+      const timeoutMs =
+        Number.isInteger(timeoutRaw) && timeoutRaw >= 250 && timeoutRaw <= 15000 ? timeoutRaw : 5000;
+      const env: Record<string, string> = {};
+      if (record.authEnv) {
+        const value = config.env[record.authEnv] ?? process.env[record.authEnv];
+        if (value) env[record.authEnv] = value;
+      }
+      try {
+        const tools = await listMcpTools(record.command, { env, timeoutMs });
+        const names = tools.map((t) => t.name);
+        return {
+          ...base,
+          installed: true,
+          configured: true,
+          connected: true,
+          authenticated: false,
+          available: true,
+          failed: false,
+          state: "available",
+          message: `MCP handshake succeeded over stdio (${names.length} tool(s): ${names.join(", ") || "none"}). Stdio transport has no authentication.`,
+          capabilities: names,
+        };
+      } catch (err) {
+        return {
+          ...base,
+          installed: true,
+          failed: true,
+          state: "failed",
+          message: `MCP stdio check failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+    if (record.kind === "local-executable") {
       if (!record.command) {
         return {
           ...base,
@@ -2062,15 +2257,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           message: `Executable not found: ${record.command}`,
         };
       }
+      // Discovery only: the executable exists but was not run, so it is
+      // neither connected nor available for execution.
       return {
         ...base,
         installed: true,
-        connected: true,
-        authenticated: true,
-        available: true,
+        connected: false,
+        authenticated: false,
+        available: false,
         failed: false,
-        state: "available",
-        message: `Executable found: ${exe} (not executed by this check).`,
+        state: "discovered",
+        message: `Executable found: ${exe} (discovery only — not executed; no execution adapter for this kind).`,
       };
     }
     if (record.endpoint) {
@@ -2094,6 +2291,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           ...base,
           state: "not-configured",
           message: "Integration is not marked as configured.",
+        };
+      }
+      if (record.kind === "mcp") {
+        return {
+          ...base,
+          failed: true,
+          state: "unsupported",
+          message: "MCP HTTP transport is not implemented; configure an MCP stdio command instead (a plain GET is not an MCP handshake).",
         };
       }
       const headers: Record<string, string> = {};
@@ -2162,11 +2367,180 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return TASK_SUCCESS_CHECKS.filter((c) => wanted.has(c));
   }
 
+  function listPlaybooks(): PlaybookInfo[] {
+    return discoverPlaybooks(config.playbookDir);
+  }
+
+  /**
+   * Resolve a task's playbook selection. `undefined` inherits from the parent
+   * (delegates) or selects nothing (root tasks) — a suggestion is never
+   * silently applied. An explicit id must exist in the configured library.
+   */
+  function parsePlaybookField(
+    body: Record<string, unknown>,
+    parent?: { playbookId: string | null; playbookTitle: string | null } | null,
+  ): { playbookId: string | null; playbookTitle: string | null } {
+    const raw = getNullableId(body, "playbookId");
+    if (raw === undefined) {
+      return {
+        playbookId: parent?.playbookId ?? null,
+        playbookTitle: parent?.playbookTitle ?? null,
+      };
+    }
+    if (raw === null) return { playbookId: null, playbookTitle: null };
+    if (!config.playbookDir) {
+      throw new ProviderError(
+        "Playbook library is not configured: set PLAYBOOK_DIR to the folder holding your personal playbooks.",
+        400,
+      );
+    }
+    const found = listPlaybooks().find((p) => p.id === raw);
+    if (!found) {
+      throw new ProviderError(`Unknown playbook: ${raw}`, 400);
+    }
+    return { playbookId: found.id, playbookTitle: found.title };
+  }
+
+  function suggestPlaybookForTask(task: {
+    title: string;
+    description?: string;
+    successCondition?: string;
+  }) {
+    return suggestPlaybook(
+      listPlaybooks(),
+      [task.title, task.description ?? "", task.successCondition ?? ""].join("\n"),
+    );
+  }
+
+  /**
+   * Propose (never silently save as active) a memory from a task outcome.
+   * Idempotent per task via the `task:<id>` source tag.
+   */
+  function proposeMemoryFromTask(task: ReturnType<ConversationStore["getTask"]> & object) {
+    const source = `task:${task.id}`;
+    const existing = store.listMemories().find((m) => m.source === source);
+    if (existing) return { memory: existing, created: false, error: null as string | null };
+    const result = (task.result ?? "").trim();
+    if (!result) return { memory: null, created: false, error: "Task has no recorded result to propose from." };
+    const title = `Outcome: ${task.title}`.slice(0, 160);
+    const content = result.slice(0, 2000);
+    if (containsCredentialLike(title) || containsCredentialLike(content)) {
+      return { memory: null, created: false, error: "Refusing to propose a memory from credential-like task content." };
+    }
+    const memory = store.createMemory({
+      title,
+      content,
+      tags: ["task-outcome"],
+      source,
+      projectId: task.projectId,
+      visibility: task.projectId ? "project" : "global",
+      status: "proposed",
+    });
+    store.addTaskEvent(
+      task.id,
+      "memory_proposed",
+      `Proposed memory "${memory.title}" from the task outcome (inactive until approved in Memory).`,
+    );
+    return { memory, created: true, error: null as string | null };
+  }
+
+  function readPlaybookFile(playbookId: string): { path: string; content: string } | null {
+    const path = resolvePlaybookPath(config.playbookDir, playbookId);
+    if (!path) return null;
+    try {
+      return { path, content: readFileSync(path, "utf8") };
+    } catch {
+      return null;
+    }
+  }
+
+  function buildProposalFields(
+    taskId: string,
+    candidate: { line: string; summary: string },
+    content: string,
+    playbookId: string,
+  ) {
+    const changelogEntry = `- ${new Date().toISOString().slice(0, 10)}: ${candidate.summary} (from task ${taskId.slice(0, 8)})`;
+    const proposedContent = applyProposalToContent(content, { line: candidate.line, changelogEntry });
+    return { changelogEntry, diff: buildUnifiedDiff(content, proposedContent, playbookId) };
+  }
+
+  /**
+   * Identify a reusable playbook gap from a task's evidence (failed checks,
+   * altered test files, user corrections). Deterministic — no model call.
+   * Returns the stored latest proposal when one exists for this task;
+   * otherwise creates a pending proposal only when the playbook text lacks
+   * guidance for the evidenced failure mode. Nothing is ever saved to the
+   * playbook file here.
+   */
+  function getOrCreateTaskPlaybookProposal(taskId: string) {
+    const task = store.getTask(taskId);
+    if (!task) return null;
+    if (!task.playbookId) {
+      return { proposal: null, reason: "No playbook selected for this task." };
+    }
+    const file = readPlaybookFile(task.playbookId);
+    if (!file) {
+      return { proposal: null, reason: "Selected playbook file is missing from the library." };
+    }
+    const currentHash = playbookContentHash(file.content);
+    const existing = store.getLatestPlaybookProposalForTask(taskId);
+    if (
+      existing &&
+      (existing.playbookHash === currentHash ||
+        (existing.status === "approved" && existing.savedHash === currentHash))
+    ) {
+      return { proposal: existing, reason: "" };
+    }
+    const summary = summarizeTaskVerification(task);
+    const history = store.getTask(taskId)?.history ?? [];
+    const corrected = history.filter((h) => h.type === "user_corrected");
+    const evidence: string[] = [];
+    if (summary.alteredTestFiles.length > 0) {
+      evidence.push(`session altered test file(s): ${summary.alteredTestFiles.join(", ")}`);
+    }
+    for (const c of summary.checks) {
+      if (c.status === "failed") evidence.push(`stated check ${c.script} recorded failed`);
+    }
+    for (const h of history) {
+      if (h.type === "completion_blocked") evidence.push(`completion blocked: ${h.message}`);
+    }
+    for (const h of corrected) evidence.push(`user correction (${h.createdAt}): ${h.message}`);
+    const { candidate, reason } = analyzePlaybookGap(file.content, {
+      alteredTestFiles: summary.alteredTestFiles,
+      failedChecks: summary.checks.filter((c) => c.status === "failed").map((c) => c.script),
+      userCorrected: corrected.length > 0,
+    });
+    if (!candidate) return { proposal: null, reason };
+    if (existing && existing.status === "pending") {
+      // Playbook changed since the pending proposal was generated: it is
+      // stale and approval will refuse; surface it rather than regenerating.
+      return { proposal: existing, reason: "" };
+    }
+    const fields = buildProposalFields(taskId, candidate, file.content, task.playbookId);
+    const proposal = store.createPlaybookProposal({
+      taskId,
+      playbookId: task.playbookId,
+      playbookTitle: task.playbookTitle,
+      rule: candidate.rule,
+      status: "pending",
+      evidence,
+      rationale: candidate.rationale,
+      proposedLine: candidate.line,
+      diff: fields.diff,
+      changelogEntry: fields.changelogEntry,
+      playbookHash: currentHash,
+      savedHash: null,
+    });
+    return { proposal, reason: "" };
+  }
+
   /**
    * Verification summary for a task from its linked coding session's recorded
    * deterministic checks. State is "verified" only when every stated check
-   * has a recorded pass; anything else (not run, unavailable, failed, or a
-   * stated check that was not among those run) is never presented as verified.
+   * has a recorded pass; anything else (not run, unavailable, failed, a
+   * stated check that was not among those run, or a session that altered the
+   * test files its recorded pass ran on) is never presented as verified.
    */
   function summarizeTaskVerification(
     task: { successChecks: readonly string[]; executionSessionId: string | null },
@@ -2188,13 +2562,19 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           recordedInputTokens: session.recordedInputTokens,
           recordedOutputTokens: session.recordedOutputTokens,
           recordedCostUsd: session.recordedCostUsd,
+          changedFiles: (session.review?.changedFiles ?? []).map((f) => f.file),
         }
       : null;
     const stated = [...task.successChecks];
     if (stated.length === 0) {
-      return { state: "not_stated" as const, checks: [], checksStatus: null, checksRanAt: null, execution };
+      return { state: "not_stated" as const, checks: [], checksStatus: null, checksRanAt: null, execution, alteredTestFiles: [] };
     }
     const review = session?.review ?? null;
+    // A pass recorded on tests the session itself altered proves nothing:
+    // surface those files and never report the task as verified.
+    const alteredTestFiles = stated.includes("test")
+      ? findAlteredTestFiles(review?.changedFiles ?? [])
+      : [];
     const ranChecks = review?.checks ?? [];
     const checks = stated.map((script) => {
       const hit = ranChecks.find((c) => c.script === script);
@@ -2212,6 +2592,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         checksStatus: review?.checksStatus ?? "not_run",
         checksRanAt: review?.checksRanAt ?? null,
         execution,
+        alteredTestFiles,
       };
     }
     if (checks.some((c) => c.status !== "passed")) {
@@ -2221,6 +2602,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         checksStatus: review.checksStatus,
         checksRanAt: review.checksRanAt,
         execution,
+        alteredTestFiles,
+      };
+    }
+    if (alteredTestFiles.length > 0) {
+      return {
+        state: "unverified" as const,
+        checks,
+        checksStatus: review.checksStatus,
+        checksRanAt: review.checksRanAt,
+        execution,
+        alteredTestFiles,
       };
     }
     return {
@@ -2229,6 +2621,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       checksStatus: review.checksStatus,
       checksRanAt: review.checksRanAt,
       execution,
+      alteredTestFiles,
     };
   }
 
@@ -2260,6 +2653,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     const successCondition = statedSuccessCondition.trim() !== "" ? statedSuccessCondition : parent?.successCondition ?? "";
     const successChecks =
       parsedSuccessChecks !== undefined ? parsedSuccessChecks : parent?.successChecks ?? [];
+    const playbook = parsePlaybookField(body, parent);
     // Privacy/local restrictions are inherited and can only be narrowed (never removed).
     const localOnly =
       (getBooleanField(body, "localOnly") ?? false) || Boolean(parent?.localOnly);
@@ -2373,6 +2767,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         description,
         successCondition,
         successChecks,
+        playbookId: playbook.playbookId,
+        playbookTitle: playbook.playbookTitle,
         projectId,
         agentId,
         parentTaskId,
@@ -2517,9 +2913,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         `Task ready for review (unverified): ${current.title}`,
         `Stated success checks (${current.successChecks.join(", ")}) must run and pass in Coding Agent before this task can be marked completed.`,
       );
+      proposeMemoryFromTask(store.getTask(taskId) ?? current);
       return true;
     }
     const result = store.updateTask(taskId, { ...fields, status: "COMPLETED" });
+    if (result) proposeMemoryFromTask(result);
     return Boolean(result);
   }
 
@@ -2695,6 +3093,24 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
     }
 
+    // Load only this task's selected playbook (plus its referenced toolbox
+    // files) into this execution's context. The destination is the model
+    // resolved above; it is recorded in the context_selected event below.
+    let loadedPlaybook: ReturnType<typeof loadPlaybookContext> | null = null;
+    if (task.playbookId) {
+      try {
+        loadedPlaybook = loadPlaybookContext({
+          playbookDir: config.playbookDir,
+          playbookId: task.playbookId,
+          workspaceDir: workspace,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Selected playbook "${task.playbookTitle ?? task.playbookId}" could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
     const memorySelection = selectMemoriesForAgent({ store, agent, task, agentChain });
     const rootTask = ancestors[0] ?? task;
     const parentTask = ancestors[ancestors.length - 1] ?? null;
@@ -2706,6 +3122,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       memories: memorySelection.memories,
       effectivePolicy: effective.policy,
       workspace,
+      playbookContext: loadedPlaybook ? formatPlaybookContext(loadedPlaybook) : undefined,
     });
 
     const orchestration = store.getOrchestrationSettings();
@@ -2818,7 +3235,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           memorySelection.memories.length > 0
             ? ` [${memorySelection.memories.map((m) => `${m.title} (${m.visibility})`).join(", ")}]`
             : ""
-        }, ${memorySelection.skippedForBudget} skipped by budget (${memorySelection.totalChars}/${memorySelection.maxChars} chars); ${effective.deniedTools.length} tool(s) denied; runtime ${runtime.name}; model ${model.providerID}/${model.id}; model selection: ${modelSource}`,
+        }, ${memorySelection.skippedForBudget} skipped by budget (${memorySelection.totalChars}/${memorySelection.maxChars} chars), ${memorySelection.irrelevantSkipped} irrelevant skipped; ${effective.deniedTools.length} tool(s) denied; runtime ${runtime.name}; model ${model.providerID}/${model.id}; model selection: ${modelSource}${
+          memorySelection.memories.length > 0 ? `; memory sent to model ${model.providerID}/${model.id}` : ""
+        }${
+          loadedPlaybook
+            ? `; playbook ${loadedPlaybook.playbook.title} (${loadedPlaybook.playbook.id}) + ${loadedPlaybook.toolboxFiles.length} toolbox file(s) loaded for model ${model.providerID}/${model.id}`
+            : "; no playbook selected"
+        }`,
       );
       store.addTaskEvent(
         task.id,
@@ -3740,6 +4163,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       });
       const supportsTools = getNullableBooleanField(body, "supportsTools");
       const supportsStructuredOutput = getNullableBooleanField(body, "supportsStructuredOutput");
+      const supportsImageInput = getNullableBooleanField(body, "supportsImageInput");
       const inputPricePer1M = getNumberField(body, "inputPricePer1M", { allowNull: true });
       const outputPricePer1M = getNumberField(body, "outputPricePer1M", { allowNull: true });
       const pricingCurrency = getString(body, "pricingCurrency", { max: 3 }) || "USD";
@@ -3764,6 +4188,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           outputLimit,
           supportsTools,
           supportsStructuredOutput,
+          supportsImageInput,
           inputPricePer1M,
           outputPricePer1M,
           pricingCurrency,
@@ -3831,6 +4256,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         if (body.supportsStructuredOutput !== undefined) {
           changes.supportsStructuredOutput = getNullableBooleanField(body, "supportsStructuredOutput");
+        }
+        if (body.supportsImageInput !== undefined) {
+          changes.supportsImageInput = getNullableBooleanField(body, "supportsImageInput");
         }
         if (body.pricingCurrency !== undefined) {
           const currency = getString(body, "pricingCurrency", { required: true, max: 3 })!;
@@ -4282,6 +4710,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           "minContextTokens",
           "localOnly",
           "privacyRestricted",
+          "useEvidence",
+          "projectId",
         ]) {
           const v = url.searchParams.get(key);
           if (v !== null) params[key] = v;
@@ -4292,6 +4722,109 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         Object.assign(params, body);
       }
       sendJson(res, 200, await runRouteSelection(params));
+      return;
+    }
+
+    // Recorded-evidence summaries (measured vs estimated vs missing are kept
+    // separate; advisory only — recommendations never change defaults or
+    // trigger a paid call, and no task content is sent anywhere for analysis).
+    if (path === "/api/routing/evidence" && method === "GET") {
+      const taskType = url.searchParams.get("taskType");
+      const projectId = url.searchParams.get("projectId");
+      const summaries = store
+        .getRoutingOutcomeEvidence(projectId)
+        .filter((s) => !taskType || s.taskType === taskType);
+      const usageByModel = store.usageSummary().byModel;
+      sendJson(res, 200, {
+        taskType: taskType ?? null,
+        projectId: projectId ?? null,
+        boundedSessions: 2000,
+        models: summaries.map((s) => {
+          const registered = store.findModel(s.providerId, s.modelId);
+          return {
+            ...s,
+            modelRegistryId: registered?.id ?? null,
+            label: registered?.label ?? null,
+            enabled: registered?.enabled ?? null,
+          };
+        }),
+        usageByModel,
+        usageScope: "global-all-projects (usage events carry no task type/project)",
+        unavailable: [
+          "Coding-session latency is not recorded (latency_ms is null for opencode-coding-agent usage); latency evidence comes from chat/review usage only.",
+          "Chat/review usage carries no task type or project, so its latency/cost aggregates are global, not per task type.",
+          ...(projectId ? ["Project filter applies to task outcomes; usage aggregates above remain global."] : []),
+        ],
+      });
+      return;
+    }
+
+    if (path === "/api/routing/recommendations" && method === "GET") {
+      const taskType = url.searchParams.get("taskType") ?? "coding";
+      const projectId = url.searchParams.get("projectId");
+      const summaries = store.getRoutingOutcomeEvidence(projectId);
+      const byKey = new Map(summaries.map((s) => [`${s.providerId}\u0000${s.modelId}\u0000${s.taskType}`, s] as const));
+      const usageByKey = new Map(store.usageSummary().byModel.map((u) => [`${u.provider}\u0000${u.model}`, u] as const));
+      const zeroSummary = (providerId: string, modelId: string) => ({
+        providerId,
+        modelId,
+        taskType,
+        runs: 0,
+        verifiedPass: 0,
+        checkFailed: 0,
+        unverified: 0,
+        executionFailed: 0,
+        measuredOutcomes: 0,
+        passRate: null,
+        mixedOutcomes: false,
+        reportedCostUsd: null,
+        estimatedCostUsd: null,
+        unknownCostRequests: 0,
+        latencyMeasuredRuns: 0,
+        latencyMissingRuns: 0,
+        avgLatencyMs: null,
+      });
+      const candidates = store.listModels().map((model) => {
+        const summary =
+          byKey.get(`${model.providerId}\u0000${model.modelId}\u0000${taskType}`) ??
+          zeroSummary(model.providerId, model.modelId);
+        const usage = usageByKey.get(`${model.providerId}\u0000${model.modelId}`);
+        return {
+          ...summary,
+          modelRegistryId: model.id,
+          label: model.label,
+          enabled: model.enabled,
+          evidenceState:
+            summary.measuredOutcomes >= 3 ? "measured" : summary.measuredOutcomes > 0 ? "insufficient" : "missing",
+          usageAvgLatencyMs: usage?.avgLatencyMs ?? null,
+        };
+      });
+      const ranked = candidates
+        .filter((c) => c.evidenceState === "measured")
+        .sort((a, b) => {
+          const pa = a.passRate ?? -1;
+          const pb = b.passRate ?? -1;
+          if (pa !== pb) return pb - pa;
+          if (a.verifiedPass !== b.verifiedPass) return b.verifiedPass - a.verifiedPass;
+          const la = a.usageAvgLatencyMs ?? Number.POSITIVE_INFINITY;
+          const lb = b.usageAvgLatencyMs ?? Number.POSITIVE_INFINITY;
+          if (la !== lb) return la - lb;
+          const ca = a.reportedCostUsd ?? Number.POSITIVE_INFINITY;
+          const cb = b.reportedCostUsd ?? Number.POSITIVE_INFINITY;
+          if (ca !== cb) return ca - cb;
+          return a.label.localeCompare(b.label);
+        });
+      const recommended = ranked[0] ?? null;
+      sendJson(res, 200, {
+        taskType,
+        projectId: projectId ?? null,
+        state: recommended ? "recommendation" : "insufficient-evidence",
+        recommended,
+        candidates,
+        requiresReview: true,
+        appliesAutomatically: false,
+        note: "Advisory only, computed from stored records. Defaults are unchanged and no paid call was made; adopt a recommendation by assigning the model in a routing rule or agent profile.",
+      });
       return;
     }
 
@@ -4416,6 +4949,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         lastState: status.state,
         lastMessage: status.message,
         lastCheckedAt: status.checkedAt,
+        ...(status.capabilities ? { capabilities: status.capabilities } : {}),
       })!;
       const view = publicIntegrationView(updated);
       sendJson(res, 200, {
@@ -4428,6 +4962,71 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           executionMessage: view.executionMessage,
         },
       });
+      return;
+    }
+
+    const integrationCallMatch = /^\/api\/integrations\/([^/]+)\/call$/.exec(path);
+    if (integrationCallMatch && method === "POST") {
+      const id = decodeParam(integrationCallMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid integration id", 400);
+      const record = store.getIntegration(id);
+      if (!record) {
+        sendJson(res, 404, { error: `Unknown integration: ${id}` });
+        return;
+      }
+      if (record.kind !== "mcp") {
+        throw new ProviderError(
+          `Tool execution is unsupported for ${record.kind} integrations; only MCP (stdio) has a call adapter.`,
+          400,
+        );
+      }
+      if (!record.enabled) {
+        throw new ProviderError(`Integration "${id}" is disabled; MCP tool calls are blocked.`, 409);
+      }
+      if (!record.installed || !record.configured) {
+        throw new ProviderError(
+          `Integration "${id}" is ${!record.installed ? "not installed" : "not configured"}; run Test after fixing its registry state.`,
+          409,
+        );
+      }
+      const effect = typeof record.permissions.effect === "string" ? record.permissions.effect : null;
+      if (effect !== "allow") {
+        throw new ProviderError(
+          `Permission denied: integration permissions.effect must be explicitly "allow" to call MCP tools (got ${effect === null ? "none" : `"${effect}"`}).`,
+          403,
+        );
+      }
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const tool = getString(body, "tool", { required: true, max: 120 })!;
+      const args = getObjectField(body, "arguments") ?? {};
+      if (record.capabilities.length === 0) {
+        throw new ProviderError("No discovered MCP tools for this integration; run Test to perform a handshake first.", 409);
+      }
+      if (!record.capabilities.includes(tool)) {
+        throw new ProviderError(
+          `Unknown tool "${tool}" for this MCP server. Discovered tools: ${record.capabilities.join(", ")}. Run Test to refresh.`,
+          400,
+        );
+      }
+      if (!findExecutable(record.command, config.env)) {
+        throw new ProviderError(`MCP executable not found: ${parseMcpCommand(record.command).exe || record.command}`, 409);
+      }
+      const timeoutRaw = Number(record.config.timeoutMs);
+      const timeoutMs =
+        Number.isInteger(timeoutRaw) && timeoutRaw >= 250 && timeoutRaw <= 15000 ? timeoutRaw : 5000;
+      const env: Record<string, string> = {};
+      if (record.authEnv) {
+        const value = config.env[record.authEnv] ?? process.env[record.authEnv];
+        if (value) env[record.authEnv] = value;
+      }
+      try {
+        const result = await callMcpTool(record.command, tool, args, { env, timeoutMs });
+        sendJson(res, 200, { integrationId: id, tool, result });
+      } catch (err) {
+        if (err instanceof McpError) throw new ProviderError(err.message, 502);
+        throw err;
+      }
       return;
     }
 
@@ -5049,6 +5648,29 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    // --- Playbooks (personal library outside the repo) -------------------
+    // Metadata only: file contents are never listed here, and no model call
+    // is made to suggest a playbook for a task.
+    if (path === "/api/playbooks" && method === "GET") {
+      sendJson(res, 200, { configured: config.playbookDir !== "", playbooks: listPlaybooks() });
+      return;
+    }
+
+    if (path === "/api/playbooks/suggest" && method === "GET") {
+      sendJson(res, 200, {
+        configured: config.playbookDir !== "",
+        suggestion: suggestPlaybook(
+          listPlaybooks(),
+          [
+            url.searchParams.get("title") ?? "",
+            url.searchParams.get("description") ?? "",
+            url.searchParams.get("successCondition") ?? "",
+          ].join("\n"),
+        ),
+      });
+      return;
+    }
+
     // --- Tasks ----------------------------------------------------------
     if (path === "/api/tasks" && method === "GET") {
       await reconcileTaskExecutions();
@@ -5077,7 +5699,110 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (path === "/api/tasks" && method === "POST") {
       const body = await readJsonObject(req, res);
       if (body === null) return;
-      sendJson(res, 201, enrichTask(createTaskFromBody(body)));
+      const created = enrichTask(createTaskFromBody(body));
+      // Report (but do not apply) the deterministic suggestion when the
+      // caller made no explicit playbook choice.
+      sendJson(res, 201, {
+        ...created,
+        playbookSuggestion: created.playbookId ? null : suggestPlaybookForTask(created),
+      });
+      return;
+    }
+
+    const taskPlaybookProposalMatch = /^\/api\/tasks\/([^/]+)\/playbook-proposal$/.exec(path);
+    if (taskPlaybookProposalMatch && method === "GET") {
+      const id = decodeParam(taskPlaybookProposalMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid task id", 400);
+      if (!store.getTask(id)) {
+        sendJson(res, 404, { error: `Unknown task: ${id}` });
+        return;
+      }
+      const result = getOrCreateTaskPlaybookProposal(id);
+      sendJson(res, 200, result ?? { proposal: null, reason: "No playbook selected for this task." });
+      return;
+    }
+
+    const playbookProposalActionMatch = /^\/api\/playbooks\/proposals\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (playbookProposalActionMatch && method === "POST") {
+      const id = decodeParam(playbookProposalActionMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid proposal id", 400);
+      const proposal = store.getPlaybookProposal(id);
+      if (!proposal) {
+        sendJson(res, 404, { error: `Unknown playbook proposal: ${id}` });
+        return;
+      }
+      if (playbookProposalActionMatch[2] === "reject") {
+        const updated = store.updatePlaybookProposal(id, { status: "rejected" });
+        sendJson(res, 200, { proposal: updated });
+        return;
+      }
+      // Approve: apply only after re-verifying the file is unchanged since
+      // generation, then save atomically and verify the saved version.
+      if (proposal.status !== "pending") {
+        throw new ProviderError(`Proposal is ${proposal.status}; only a pending proposal can be approved.`, 409);
+      }
+      const file = readPlaybookFile(proposal.playbookId);
+      if (!file) {
+        throw new ProviderError("Selected playbook file is missing from the library; nothing was saved.", 409);
+      }
+      if (playbookContentHash(file.content) !== proposal.playbookHash) {
+        throw new ProviderError(
+          "Playbook changed since this proposal was generated; nothing was saved. Review the current file and regenerate the proposal.",
+          409,
+        );
+      }
+      const newContent = applyProposalToContent(file.content, {
+        line: proposal.proposedLine,
+        changelogEntry: proposal.changelogEntry,
+      });
+      const tmpPath = `${file.path}.tmp-${randomUUID()}`;
+      writeFileSync(tmpPath, newContent, "utf8");
+      renameSync(tmpPath, file.path);
+      const saved = readFileSync(file.path, "utf8");
+      const savedHash = playbookContentHash(saved);
+      const verified =
+        saved.includes(proposal.proposedLine) && saved.includes(proposal.changelogEntry) && saved !== file.content;
+      if (!verified) {
+        store.updatePlaybookProposal(id, { status: "save_failed", savedHash });
+        throw new ProviderError("Saved playbook failed verification; the proposal was marked save_failed.", 500);
+      }
+      const updated = store.updatePlaybookProposal(id, { status: "approved", savedHash });
+      sendJson(res, 200, { proposal: updated, verified: true, savedHash });
+      return;
+    }
+
+    const playbookProposalPatchMatch = /^\/api\/playbooks\/proposals\/([^/]+)$/.exec(path);
+    if (playbookProposalPatchMatch && method === "PATCH") {
+      const id = decodeParam(playbookProposalPatchMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid proposal id", 400);
+      const proposal = store.getPlaybookProposal(id);
+      if (!proposal) {
+        sendJson(res, 404, { error: `Unknown playbook proposal: ${id}` });
+        return;
+      }
+      if (proposal.status !== "pending") {
+        throw new ProviderError(`Proposal is ${proposal.status}; only a pending proposal can be revised.`, 409);
+      }
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const line = getString(body, "line", { required: true, max: 500 })!.replace(/\s+/g, " ").trim();
+      if (!line.startsWith("-")) {
+        throw new ProviderError('Revised line must be a Markdown list item starting with "-".', 400);
+      }
+      const file = readPlaybookFile(proposal.playbookId);
+      if (!file) {
+        throw new ProviderError("Selected playbook file is missing from the library.", 409);
+      }
+      if (playbookContentHash(file.content) !== proposal.playbookHash) {
+        throw new ProviderError("Playbook changed since this proposal was generated; revise after reviewing the current file.", 409);
+      }
+      const fields = buildProposalFields(proposal.taskId, { line, summary: proposal.rationale ? proposal.changelogEntry.replace(/^- \d{4}-\d{2}-\d{2}: /, "").replace(/ \(from task [^)]+\)$/, "") : line }, file.content, proposal.playbookId);
+      const updated = store.updatePlaybookProposal(id, {
+        proposedLine: line,
+        diff: fields.diff,
+        changelogEntry: fields.changelogEntry,
+      });
+      sendJson(res, 200, { proposal: updated });
       return;
     }
 
@@ -5284,6 +6009,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const body = await readJsonObject(req, res);
         if (body === null) return;
         const changes: Parameters<ConversationStore["updateTask"]>[1] = {};
+        const prePatchTask = store.getTask(id);
         if (body.title !== undefined) {
           changes.title = getString(body, "title", { required: true, max: 200 });
         }
@@ -5296,6 +6022,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const patchSuccessChecks = parseSuccessChecksField(body);
         if (patchSuccessChecks !== undefined) {
           changes.successChecks = patchSuccessChecks;
+        }
+        if (body.playbookId !== undefined) {
+          const playbook = parsePlaybookField(body, null);
+          changes.playbookId = playbook.playbookId;
+          changes.playbookTitle = playbook.playbookTitle;
         }
         if (body.projectId !== undefined) {
           changes.projectId = getNullableId(body, "projectId");
@@ -5372,7 +6103,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
               });
               if (summary.state !== "verified") {
                 const detail =
-                  summary.state === "failed"
+                  summary.alteredTestFiles.length > 0
+                    ? `the coding session altered test file(s) (${summary.alteredTestFiles.join(", ")}) so the recorded pass cannot be trusted`
+                    : summary.state === "failed"
                     ? `stated check(s) did not pass (${summary.checks
                         .map((c) => `${c.script}=${c.status}`)
                         .join(", ")})`
@@ -5406,6 +6139,21 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           sendJson(res, 404, { error: `Unknown task: ${id}` });
           return;
         }
+        // A user edit to the result/success contract of an already-executed
+        // task is a correction: record it as evidence for playbook-gap
+        // analysis (never silently applied to any playbook).
+        if (
+          prePatchTask?.executionSessionId &&
+          (changes.result !== undefined || changes.successCondition !== undefined || changes.successChecks !== undefined)
+        ) {
+          const fields = [
+            changes.result !== undefined ? "result" : null,
+            changes.successCondition !== undefined ? "successCondition" : null,
+            changes.successChecks !== undefined ? "successChecks" : null,
+          ].filter(Boolean);
+          store.addTaskEvent(id, "user_corrected", `User corrected ${fields.join(", ")} after execution.`);
+          updated = store.getTask(id)!;
+        }
         if (depsToSet !== undefined) {
           try {
             store.setTaskDependencies(id, depsToSet);
@@ -5431,6 +6179,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
               `Task completed: ${updated.title}`,
               `${updated.projectName ? `Project: ${updated.projectName}.` : "No project assigned."}${verifiedChecks}`,
             );
+            proposeMemoryFromTask(updated);
           } else if (changes.status === "FAILED") {
             store.createInbox(
               "task_failed",
@@ -5677,7 +6426,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const q = url.searchParams.get("q") ?? undefined;
       const tag = url.searchParams.get("tag") ?? undefined;
       const projectId = url.searchParams.get("projectId") ?? undefined;
-      sendJson(res, 200, { memories: store.listMemories({ q, tag, projectId }) });
+      sendJson(res, 200, { memories: enrichMemories(store.listMemories({ q, tag, projectId })) });
       return;
     }
 
@@ -5697,6 +6446,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (body === null) return;
       const title = getString(body, "title", { required: true, max: 160 })!;
       const content = getString(body, "content", { required: true, max: 20000 })!;
+      assertNoCredentialMemory(title, content);
       const tags = getStringArray(body, "tags") ?? [];
       const source = getString(body, "source", { max: 240 }) ?? "";
       const projectId = getNullableId(body, "projectId") ?? null;
@@ -5722,6 +6472,50 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
+    if (path === "/api/memories/propose" && method === "POST") {
+      const body = await readJsonObject(req, res);
+      if (body === null) return;
+      const taskId = getString(body, "taskId", { required: true, max: 200 })!;
+      const task = store.getTask(taskId);
+      if (!task) {
+        sendJson(res, 404, { error: `Unknown task: ${taskId}` });
+        return;
+      }
+      const outcome = proposeMemoryFromTask(task);
+      if (!outcome.memory) {
+        const status = outcome.error && outcome.error.includes("credential") ? 409 : 400;
+        throw new ProviderError(outcome.error ?? "Could not propose a memory from this task.", status);
+      }
+      sendJson(res, outcome.created ? 201 : 200, outcome.memory);
+      return;
+    }
+
+    const memoryActionMatch = /^\/api\/memories\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (memoryActionMatch && method === "POST") {
+      const id = decodeParam(memoryActionMatch[1]!);
+      if (id === null) throw new ProviderError("Invalid memory id", 400);
+      const memory = store.getMemory(id);
+      if (!memory) {
+        sendJson(res, 404, { error: `Unknown memory: ${id}` });
+        return;
+      }
+      if (memoryActionMatch[2] === "approve") {
+        if (memory.status !== "proposed") {
+          throw new ProviderError("Only a proposed memory can be approved.", 409);
+        }
+        assertNoCredentialMemory(memory.title, memory.content);
+        const updated = store.updateMemory(id, { status: "active" });
+        sendJson(res, 200, updated);
+        return;
+      }
+      if (memory.status !== "proposed") {
+        throw new ProviderError("Only a proposed memory can be rejected (delete active memories with DELETE).", 409);
+      }
+      store.deleteMemory(id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     const memoryMatch = /^\/api\/memories\/([^/]+)$/.exec(path);
     if (memoryMatch) {
       const id = decodeParam(memoryMatch[1]!);
@@ -5735,7 +6529,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           sendJson(res, 404, { error: `Unknown memory: ${id}` });
           return;
         }
-        sendJson(res, 200, memory);
+        sendJson(res, 200, enrichMemories(store.listMemories()).find((m) => m.id === id) ?? memory);
         return;
       }
       if (method === "PATCH") {
@@ -5771,6 +6565,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           changes.visibility = body.visibility;
         }
         try {
+          const existingMemory = store.getMemory(id);
+          if (existingMemory) {
+            assertNoCredentialMemory(
+              changes.title ?? existingMemory.title,
+              changes.content ?? existingMemory.content,
+            );
+          }
           const updated = store.updateMemory(id, changes);
           if (!updated) {
             sendJson(res, 404, { error: `Unknown memory: ${id}` });
@@ -6029,6 +6830,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         return;
       }
       const typedMessages = messages as ChatMessage[];
+      const imageAttachment = parseChatImage(body.image);
 
       // Explicit memory selection for this Chat request. Nothing is included
       // unless listed in memoryIds; project scope is enforced server-side.
@@ -6069,6 +6871,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         if (!memory) {
           throw new ProviderError(`Unknown memory note: ${memoryId}`, 400);
         }
+        if (memory.status !== "active") {
+          throw new ProviderError(
+            `Memory note "${memory.title}" is a proposal, not active memory. Approve it in the Memory view before selecting it for Chat.`,
+            400,
+          );
+        }
         if (memory.visibility === "project") {
           if (memoryProjectId === null || memory.projectId !== memoryProjectId) {
             throw new ProviderError(
@@ -6104,7 +6912,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             ]
           : [];
       const requestMessages: ChatMessage[] = [...memoryPromptMessages, ...typedMessages];
-      const memoryUsed = selectedMemories.map((memory) => ({
+      const memoryUsed: Array<{
+        id: string;
+        title: string;
+        visibility: string;
+        projectId: string | null;
+        locationClass?: string;
+      }> = selectedMemories.map((memory) => ({
         id: memory.id,
         title: memory.title,
         visibility: memory.visibility,
@@ -6164,6 +6978,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         Object.assign(routeParams, routeRequirements);
         if (localOnly) routeParams.localOnly = true;
         if (privacyRestricted) routeParams.privacyRestricted = true;
+        if (imageAttachment) routeParams.needsImageInput = true;
         const routeResult = await runRouteSelection(routeParams);
         if (!routeResult.selected) {
           const escalation = routeResult.escalation
@@ -6254,10 +7069,33 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           );
         }
       }
+      // Retrieved memory is about to be sent to this exact destination.
+      for (const entry of memoryUsed) {
+        entry.locationClass = effectiveLocationClass(resolved, resolved.runtime);
+      }
       const provider = { ...resolved, model: targetModelId };
       const modelRecord = registryModel ?? store.findModel(resolved.id, targetModelId);
+      if (imageAttachment && modelRecord?.supportsImageInput !== true) {
+        // Capability is never inferred from a model name: only a model whose
+        // registry record declares image input may receive the image.
+        throw new ProviderError(
+          `Image input is not supported by the selected model "${resolved.id}/${targetModelId}": it does not declare supportsImageInput in the model registry (unknown is treated as unsupported). Choose a model with declared image support or remove the image.`,
+          400,
+        );
+      }
       const price = resolveModelPrice(modelRecord, targetModelId, config.pricing);
-      const promptChars = requestMessages.reduce((n, m) => n + m.content.length, 0);
+      const promptChars =
+        requestMessages.reduce((n, m) => n + m.content.length, 0) +
+        (imageAttachment ? imageAttachment.dataBase64.length : 0);
+      const imageDestination = imageAttachment
+        ? {
+            fileName: imageAttachment.fileName,
+            mediaType: imageAttachment.mediaType,
+            providerId: provider.id,
+            modelId: provider.model,
+            locationClass: effectiveLocationClass(resolved, resolved.runtime),
+          }
+        : null;
       const maxOutput = modelRecord?.outputLimit ?? 1024;
       const reservation = estimateReservationUsd(price, promptChars, maxOutput);
       const requestId = randomUUID();
@@ -6281,6 +7119,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const result = await chat(toProviderConfig(provider), requestMessages, fetchImpl, {
           timeoutMs: settings.defaultTimeoutMs,
           maxRetries: 1,
+          image: imageAttachment,
         });
         const latencyMs = Date.now() - startedAt;
         recordUsageFor(store, config, result, {
@@ -6298,7 +7137,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           try {
             store.appendTurn(
               conversationId,
-              lastUser.content,
+              // Provenance only: the image bytes themselves are never stored.
+              imageAttachment
+                ? `${lastUser.content}${lastUser.content ? "\n" : ""}[image attached: ${imageAttachment.fileName} (${imageAttachment.mediaType})]`
+                : lastUser.content,
               result.reply,
               result.provider,
               result.model,
@@ -6315,12 +7157,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             conversationId,
             ...(routingMeta ? { routing: routingMeta } : {}),
             ...(memoryUsed.length > 0 ? { memoryUsed } : {}),
+            ...(imageDestination ? { imageDestination } : {}),
           });
         } else {
           sendJson(res, 200, {
             ...result,
             ...(routingMeta ? { routing: routingMeta } : {}),
             ...(memoryUsed.length > 0 ? { memoryUsed } : {}),
+            ...(imageDestination ? { imageDestination } : {}),
           });
         }
       } catch (err) {

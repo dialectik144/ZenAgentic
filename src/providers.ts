@@ -1,5 +1,6 @@
 import { ProviderError } from "./types.js";
 import type {
+  ChatImageAttachment,
   ChatMessage,
   ChatResult,
   ConnectionStatus,
@@ -13,6 +14,8 @@ export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Res
 
 export interface ChatOptions {
   maxTokens?: number;
+  /** Transient image attached to the last user message for this request only. */
+  image?: ChatImageAttachment | null;
   /** Per-request timeout in milliseconds (default 120000). */
   timeoutMs?: number;
   /** Bounded retry count used by the registry facade `chat()` (default 0). */
@@ -203,9 +206,28 @@ export async function chatWithOpenAICompatible(
   options: ChatOptions = {},
 ): Promise<ChatResult> {
   const url = `${trimSlash(provider.baseUrl)}/chat/completions`;
+  const image = options.image;
+  const payloadMessages: unknown[] = image
+    ? messages.map((m, i) =>
+        i === messages.length - 1 && m.role === "user"
+          ? {
+              role: m.role,
+              content: [
+                ...(m.content ? [{ type: "text", text: m.content }] : []),
+                {
+                  type: "image_url",
+                  image_url: {
+                    url: `data:${image.mediaType};base64,${image.dataBase64}`,
+                  },
+                },
+              ],
+            }
+          : m,
+      )
+    : messages;
   const body: Record<string, unknown> = {
     model: provider.model,
-    messages,
+    messages: payloadMessages,
     stream: false,
   };
   if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
@@ -254,10 +276,23 @@ export async function chatWithAnthropic(
 ): Promise<ChatResult> {
   const url = `${trimSlash(provider.baseUrl)}/v1/messages`;
   const systemParts: string[] = [];
-  const conversation: Array<{ role: "user" | "assistant"; content: string }> = [];
+  const conversation: Array<{ role: "user" | "assistant"; content: string | unknown[] }> = [];
   for (const m of messages) {
     if (m.role === "system") systemParts.push(m.content);
     else conversation.push({ role: m.role, content: m.content });
+  }
+  if (options.image && conversation.length > 0) {
+    const last = conversation[conversation.length - 1]!;
+    if (last.role === "user") {
+      const text = typeof last.content === "string" ? last.content : "";
+      last.content = [
+        {
+          type: "image",
+          source: { type: "base64", media_type: options.image.mediaType, data: options.image.dataBase64 },
+        },
+        ...(text ? [{ type: "text", text }] : []),
+      ];
+    }
   }
   if (conversation.length === 0) {
     throw new ProviderError("At least one user message is required", 400);

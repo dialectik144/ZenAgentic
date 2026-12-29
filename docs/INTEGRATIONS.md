@@ -33,6 +33,7 @@ Built-in providers (`src/config.ts`):
 - Optional pricing: `MODEL_PRICING` JSON in `.env`, USD per 1M tokens; see `src/pricing.ts`. Without pricing, `estimatedCostUsd` is `null` and the UI says pricing is not configured.
 - New backends: add a `ProviderKind` in `src/types.ts`, implement `chat`/`check`, call `registerBackend(...)`, and add a provider definition in `src/config.ts`.
 - Bounded retries: `/api/chat` calls `chat()` with `maxRetries: 1` and `timeoutMs` from orchestration settings (default 120000 ms); retries happen only for network errors or 429/5xx upstream responses, with a short backoff. Usage records store `retries` and latency.
+- **Image input (Chat only):** the composer can attach one image (PNG/JPEG/WebP/GIF, ~6 MB decoded) sent as transient base64 in the single `/api/chat` request (`image: {fileName, mediaType, dataBase64}`). The selected model's registry record must declare `supportsImageInput: true` — unknown (`null`) or false is rejected with a clear error and **no provider call**; `routeTaskType` routing applies the same gate via `needsImageInput`. Privacy/local-only flags block non-local destinations before sending, exactly as for text. OpenAI-compatible payloads use an `image_url` data-URL part; Anthropic uses a base64 `image` source block. The response carries `imageDestination` (file name/media type, provider, model, location class) shown in the reply meta. Stored conversations keep only a provenance marker (`[image attached: name (type)]`) — image bytes are never persisted or forwarded beyond that one request. Audio/video input is planned follow-up work; no capability is inferred from model names.
 
 ### Custom providers and API key resolution
 
@@ -75,6 +76,12 @@ Implemented in `src/routing.ts` (pure, deterministic, no AI call) and exposed vi
 4. Routing rules (`routing_rules`) persist `taskType`, `agentId`, `modelRegistryId`, `strategy`, `requirements` (`needsTools`, `needsStructuredOutput`, `minContextTokens`, `localOnly`, `privacyRestricted`) and `fallbackModelIds`. When multiple enabled rules share a `taskType`, the most recently updated one wins.
 - Per-agent model assignment: agents can store `modelRegistryId` (validated) in addition to `providerId`/`model`; effective model is shown in the Agents UI.
 - Automatic multi-agent dispatch of project tasks is **not implemented yet** (milestone 6); Chat supports `routeTaskType` to use the selector for a single request.
+
+### Recorded-evidence recommendations (advisory)
+
+- `GET /api/routing/evidence?taskType=&projectId=` aggregates **stored** records only: coding-task outcomes (verified pass / check failed / unverified / execution failed, from linked session check results), linked `opencode-coding-agent` usage cost, and global per-model usage latency/cost. Task type comes from the executing agent's role (`planner→planning`, `builder→coding`, `researcher→research`, `reviewer→review`). Aggregation is bounded (latest 2000 executed tasks, 5000 coding usage events) and reads no task content beyond check statuses and numeric usage fields. Reported cost, estimated cost, and unknown-cost counts are reported **separately**; missing latency/cost/outcomes are counted, never invented. Coding-session latency is not recorded (`latency_ms` is null for OpenCode usage) and is reported as unavailable; chat/review usage has no task type/project, so its latency aggregates are global.
+- `GET /api/routing/recommendations?taskType=&projectId=` ranks configured models with at least 3 measured outcomes by pass rate, then verified passes, measured latency, and reported cost. Models below that bar are labelled `insufficient`/`missing`; mixed pass+fail records are flagged (`mixedOutcomes`) rather than hidden. The response is advisory (`requiresReview: true`, `appliesAutomatically: false`): it changes no defaults and makes no paid call. Adopt a recommendation explicitly via a routing rule or agent assignment.
+- Evidence affects selection only when explicitly opted in: `POST /api/routing/select` with `useEvidence: true` (the Settings preview checkbox) prefers models with ≥3 measured outcomes for the task type, then applies the strategy ranking; without it, legacy ranking is unchanged. No capability is inferred from a model name, and no task content is sent anywhere for this analysis. This is record aggregation, not model training.
 
 ## Usage, cost and budget management
 
@@ -170,18 +177,20 @@ Endpoints:
 - `GET /api/integrations`, `POST /api/integrations`
 - `GET/PATCH/DELETE /api/integrations/:id` (`opencode` cannot be deleted, only disabled)
 - `POST/GET /api/integrations/:id/test`
+- `POST /api/integrations/:id/call` — MCP stdio tool execution (`{tool, arguments}`); other kinds return an unsupported error
 
 Test result fields distinguish every state: `installed`, `configured`, `enabled`, `connected`, `authenticated`, `available`, `failed`, `state`, `message`, `checkedAt`.
 
-How each kind is tested (never executes untrusted commands):
+How each kind is tested:
 - **`opencode` / `opencode-service`:** discovers the existing loopback OpenCode service via its registration file or env and calls `/api/info`. Disabling this integration blocks new Coding Agent and orchestration runs with HTTP 400.
-- **`local-executable` / stdio-style `mcp` with `command`:** locates the executable on PATH or by path (`src/platform.ts#findExecutable`) without running it.
+- **`mcp` with `command` (stdio):** real handshake — spawns the configured command directly (no shell), sends MCP `initialize`, then `tools/list` (`src/mcp.ts`, timeout from `config.timeoutMs` bounded 250–15000 ms, default 5000). `connected`/`available` are claimed only after the server answers; discovered tool names replace the stored capabilities. Missing executable → `not-installed`; timeout/protocol failure → `failed` with the reason; stdio has no authentication (`authenticated: false`). The child receives only `PATH` plus the single env var named by `authEnv` (value resolved server-side, never returned).
+- **`local-executable`:** discovery only — locates the executable (`src/platform.ts#findExecutable`) **without running it**: state `discovered`, `connected: false`, `available: false`.
 - **`remote-api` / `plugin` / `custom` with `config.providerId`:** runs the provider connection check (`GET /models` or `/v1/models`; no inference, no token spend).
-- **`mcp` / `service` / `remote-api` / `plugin` / `custom` with `endpoint`:** 3-second HTTP GET (optional Bearer from `authEnv` resolved at runtime) mapped to connected/authenticated/available/failed.
-- Disabled integrations return `state: "disabled"` and make no network/command check. Integration views expose `executionSupported`, `executionAvailable`, `executionStatus` (`available`/`disabled`/`unavailable`) and `executionMessage`; non-OpenCode kinds report execution unavailable (no tool/runtime adapter) and their enable switch only gates discovery/Test checks.
+- **`service` / `remote-api` / `plugin` / `custom` with `endpoint`:** 3-second HTTP GET (optional Bearer from `authEnv` resolved at runtime) mapped to connected/authenticated/available/failed. **`mcp` with an HTTP endpoint** returns `unsupported` — MCP-over-HTTP is not implemented and a plain GET is not a handshake.
+- Disabled integrations return `state: "disabled"` and make no network/command check. Integration views expose `executionSupported`, `executionAvailable`, `executionStatus` (`available`/`disabled`/`unavailable`) and `executionMessage`. Execution is supported for `opencode` and stdio `mcp` (the latter only after a passed handshake); other kinds report execution unavailable and their enable switch only gates discovery/Test checks.
 - Disabling `opencode` persists across restart and blocks status/workspaces/options/model discovery/new coding sessions/task execution with zero OpenCode requests; re-enabling resets stale `disabled` last state to `unchecked`.
 
-Actual runtime execution through non-OpenCode integration kinds (MCP/plugin/local executable) is **not implemented yet**; those entries are discovery/configuration records until adapters are built.
+MCP tool execution (`POST /api/integrations/:id/call`): enforces, in order, kind=`mcp`, enabled (409), installed+configured (409), `permissions.effect === "allow"` (403), tool present in the discovered capability list (400; empty list → 409 "run Test first"), and executable presence — then spawns a fresh stdio session, handshakes, calls the tool, and always kills the child (timeout and tool `isError`/JSON-RPC errors → 502 with the server's message). Agent task execution does not yet dispatch MCP tools; calls are owner-initiated from the Integrations view/API. Plugin runtime execution remains unimplemented.
 
 ## Tools, plugins and MCP
 
@@ -190,7 +199,7 @@ Registry table `tools` (`/api/registry/tools`):
 - `enabled`, `permissions` JSON, `config` JSON, `description`
 - Built-in entries mirror the coding permission policy (`read`, `glob`, `grep`, `edit`, `shell`, `webfetch`, `websearch`, `subagent`, `browser`, `skill`, `question`, `execute`, `generate_image`).
 - Built-in enable/disable and effect changes are applied to new OpenCode coding sessions.
-- **Plugin/MCP runtime execution is not implemented yet.** Entries are persisted configuration only (no tool execution loop for third-party plugins).
+- **MCP runtime execution (stdio) is implemented for integrations** (`POST /api/integrations/:id/call`, permission-gated as above); `tools` entries of kind `mcp` remain configuration records mirroring agent permissions and are not auto-synced from MCP discovery. **Plugin runtime execution is not implemented yet.**
 - No plugin marketplace or external package downloads are performed.
 
 ## Model and runtime registries

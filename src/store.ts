@@ -100,6 +100,10 @@ export interface Task {
   successCondition: string;
   /** Deterministic checks (subset of TASK_SUCCESS_CHECKS) that must pass before verified completion. */
   successChecks: TaskSuccessCheck[];
+  /** Selected personal playbook (library-relative id), or null when none was chosen. */
+  playbookId: string | null;
+  /** Snapshot of the selected playbook's title at selection time. */
+  playbookTitle: string | null;
   status: TaskStatus;
   workspace: string | null;
   handoff: string;
@@ -139,6 +143,26 @@ export interface TaskDetail extends Task {
   dependencies: string[];
 }
 
+export type PlaybookProposalStatus = "pending" | "approved" | "rejected" | "save_failed";
+
+export interface PlaybookProposal {
+  id: string;
+  taskId: string;
+  playbookId: string;
+  playbookTitle: string | null;
+  rule: string;
+  status: PlaybookProposalStatus;
+  evidence: string[];
+  rationale: string;
+  proposedLine: string;
+  diff: string;
+  changelogEntry: string;
+  playbookHash: string;
+  savedHash: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AgentMemoryAccess = "none" | "project" | "all";
 
 export const AGENT_MEMORY_ACCESS = ["none", "project", "all"] as const;
@@ -175,6 +199,8 @@ export function isMemoryVisibility(value: unknown): value is MemoryVisibility {
   return typeof value === "string" && (MEMORY_VISIBILITIES as readonly string[]).includes(value);
 }
 
+export type MemoryStatus = "active" | "proposed";
+
 export interface Memory {
   id: string;
   title: string;
@@ -184,6 +210,8 @@ export interface Memory {
   projectId: string | null;
   projectName: string | null;
   visibility: MemoryVisibility;
+  /** Proposed memories are reviewable drafts only — never retrieved until approved. */
+  status: MemoryStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -232,6 +260,28 @@ export interface UsageByModel {
   unknownCostRequests: number;
   avgLatencyMs: number | null;
   avgThroughputTps: number | null;
+  latencyMeasuredRequests: number;
+  latencyMissingRequests: number;
+}
+
+export interface RoutingOutcomeSummary {
+  providerId: string;
+  modelId: string;
+  taskType: string;
+  runs: number;
+  verifiedPass: number;
+  checkFailed: number;
+  unverified: number;
+  executionFailed: number;
+  measuredOutcomes: number;
+  passRate: number | null;
+  mixedOutcomes: boolean;
+  reportedCostUsd: number | null;
+  estimatedCostUsd: number | null;
+  unknownCostRequests: number;
+  latencyMeasuredRuns: number;
+  latencyMissingRuns: number;
+  avgLatencyMs: number | null;
 }
 
 export interface UsageSummary {
@@ -361,6 +411,8 @@ export interface ModelRecord {
   outputLimit: number | null;
   supportsTools: boolean | null;
   supportsStructuredOutput: boolean | null;
+  /** Declared/verified image-input support. Null = unknown (never inferred from the model name). */
+  supportsImageInput: boolean | null;
   inputPricePer1M: number | null;
   outputPricePer1M: number | null;
   pricingCurrency: string;
@@ -868,6 +920,7 @@ export class ConversationStore {
         source TEXT NOT NULL DEFAULT '',
         project_id TEXT,
         visibility TEXT NOT NULL DEFAULT 'private',
+        status TEXT NOT NULL DEFAULT 'active',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
@@ -926,6 +979,7 @@ export class ConversationStore {
         output_limit INTEGER,
         supports_tools INTEGER,
         supports_structured_output INTEGER,
+        supports_image_input INTEGER,
         input_price_per_1m REAL,
         output_price_per_1m REAL,
         pricing_currency TEXT NOT NULL DEFAULT 'USD',
@@ -1120,6 +1174,25 @@ export class ConversationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_coding_sessions_updated ON coding_sessions (updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS playbook_proposals (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        playbook_id TEXT NOT NULL,
+        playbook_title TEXT,
+        rule TEXT NOT NULL,
+        status TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        rationale TEXT NOT NULL DEFAULT '',
+        proposed_line TEXT NOT NULL,
+        diff TEXT NOT NULL DEFAULT '',
+        changelog_entry TEXT NOT NULL DEFAULT '',
+        playbook_hash TEXT NOT NULL,
+        saved_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pb_proposals_task ON playbook_proposals (task_id, created_at);
+
       CREATE TABLE IF NOT EXISTS coding_permission_notices (
         request_id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -1158,6 +1231,8 @@ export class ConversationStore {
     this.ensureColumn("tasks", "handoff", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "success_condition", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "success_checks", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("tasks", "playbook_id", "TEXT");
+    this.ensureColumn("tasks", "playbook_title", "TEXT");
     this.ensureColumn("tasks", "result", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tasks", "result_data", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("tasks", "error", "TEXT NOT NULL DEFAULT ''");
@@ -1177,6 +1252,7 @@ export class ConversationStore {
     this.ensureColumn("models", "output_limit", "INTEGER");
     this.ensureColumn("models", "supports_tools", "INTEGER");
     this.ensureColumn("models", "supports_structured_output", "INTEGER");
+    this.ensureColumn("models", "supports_image_input", "INTEGER");
     this.ensureColumn("models", "pricing_currency", "TEXT NOT NULL DEFAULT 'USD'");
     this.ensureColumn("models", "pricing_source", "TEXT NOT NULL DEFAULT 'unknown'");
     this.ensureColumn("routing_rules", "strategy", "TEXT NOT NULL DEFAULT 'manual'");
@@ -1192,6 +1268,7 @@ export class ConversationStore {
     this.ensureColumn("usage_events", "retries", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("error_records", "model", "TEXT");
     this.ensureColumn("memories", "visibility", "TEXT NOT NULL DEFAULT 'private'");
+    this.ensureColumn("memories", "status", "TEXT NOT NULL DEFAULT 'active'");
     this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
     this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
     this.ensureColumn("coding_sessions", "review_json", "TEXT NOT NULL DEFAULT 'null'");
@@ -1492,6 +1569,8 @@ export class ConversationStore {
     description: string;
     success_condition: string;
     success_checks: string;
+    playbook_id: string | null;
+    playbook_title: string | null;
     status: TaskStatus;
     workspace: string | null;
     handoff: string;
@@ -1521,6 +1600,8 @@ export class ConversationStore {
       description: row.description,
       successCondition: row.success_condition ?? "",
       successChecks: sanitizeSuccessChecks(parseStringArray(row.success_checks)),
+      playbookId: row.playbook_id ?? null,
+      playbookTitle: row.playbook_title ?? null,
       status: row.status,
       workspace: row.workspace,
       handoff: row.handoff,
@@ -1544,6 +1625,7 @@ export class ConversationStore {
   private static TASK_SELECT = `
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
            t.parent_task_id, t.title, t.description, t.success_condition, t.success_checks,
+           t.playbook_id, t.playbook_title,
            t.status, t.workspace, t.handoff,
            t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
            t.completed_at, t.cancelled, t.budget_limit_usd, t.context_budget,
@@ -1673,11 +1755,140 @@ export class ConversationStore {
     };
   }
 
+  private mapPlaybookProposal(row: {
+    id: string;
+    task_id: string;
+    playbook_id: string;
+    playbook_title: string | null;
+    rule: string;
+    status: string;
+    evidence_json: string;
+    rationale: string;
+    proposed_line: string;
+    diff: string;
+    changelog_entry: string;
+    playbook_hash: string;
+    saved_hash: string | null;
+    created_at: string;
+    updated_at: string;
+  }): PlaybookProposal {
+    let evidence: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.evidence_json);
+      if (Array.isArray(parsed)) evidence = parsed.filter((v): v is string => typeof v === "string");
+    } catch {
+      evidence = [];
+    }
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      playbookId: row.playbook_id,
+      playbookTitle: row.playbook_title,
+      rule: row.rule,
+      status: (["pending", "approved", "rejected", "save_failed"].includes(row.status)
+        ? row.status
+        : "pending") as PlaybookProposalStatus,
+      evidence,
+      rationale: row.rationale,
+      proposedLine: row.proposed_line,
+      diff: row.diff,
+      changelogEntry: row.changelog_entry,
+      playbookHash: row.playbook_hash,
+      savedHash: row.saved_hash,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private static PLAYBOOK_PROPOSAL_SELECT = `
+    SELECT id, task_id, playbook_id, playbook_title, rule, status, evidence_json,
+           rationale, proposed_line, diff, changelog_entry, playbook_hash,
+           saved_hash, created_at, updated_at
+    FROM playbook_proposals
+  `;
+
+  createPlaybookProposal(input: Omit<PlaybookProposal, "id" | "createdAt" | "updatedAt">): PlaybookProposal {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO playbook_proposals
+           (id, task_id, playbook_id, playbook_title, rule, status, evidence_json,
+            rationale, proposed_line, diff, changelog_entry, playbook_hash,
+            saved_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.taskId,
+        input.playbookId,
+        input.playbookTitle,
+        input.rule,
+        input.status,
+        JSON.stringify(input.evidence),
+        input.rationale,
+        input.proposedLine,
+        input.diff,
+        input.changelogEntry,
+        input.playbookHash,
+        input.savedHash,
+        now,
+        now,
+      );
+    return this.getPlaybookProposal(id)!;
+  }
+
+  getPlaybookProposal(id: string): PlaybookProposal | null {
+    const row = this.db
+      .prepare(`${ConversationStore.PLAYBOOK_PROPOSAL_SELECT} WHERE id = ?`)
+      .get(id) as Parameters<ConversationStore["mapPlaybookProposal"]>[0] | undefined;
+    return row ? this.mapPlaybookProposal(row) : null;
+  }
+
+  getLatestPlaybookProposalForTask(taskId: string): PlaybookProposal | null {
+    const row = this.db
+      .prepare(`${ConversationStore.PLAYBOOK_PROPOSAL_SELECT} WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+      .get(taskId) as Parameters<ConversationStore["mapPlaybookProposal"]>[0] | undefined;
+    return row ? this.mapPlaybookProposal(row) : null;
+  }
+
+  updatePlaybookProposal(
+    id: string,
+    changes: {
+      status?: PlaybookProposalStatus;
+      proposedLine?: string;
+      diff?: string;
+      changelogEntry?: string;
+      savedHash?: string | null;
+    },
+  ): PlaybookProposal | null {
+    const existing = this.getPlaybookProposal(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE playbook_proposals SET status = ?, proposed_line = ?, diff = ?,
+           changelog_entry = ?, saved_hash = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        changes.status ?? existing.status,
+        changes.proposedLine ?? existing.proposedLine,
+        changes.diff ?? existing.diff,
+        changes.changelogEntry ?? existing.changelogEntry,
+        changes.savedHash !== undefined ? changes.savedHash : existing.savedHash,
+        now,
+        id,
+      );
+    return this.getPlaybookProposal(id);
+  }
+
   createTask(input: {
     title: string;
     description?: string;
     successCondition?: string;
     successChecks?: TaskSuccessCheck[];
+    playbookId?: string | null;
+    playbookTitle?: string | null;
     projectId?: string | null;
     agentId?: string | null;
     parentTaskId?: string | null;
@@ -1719,11 +1930,11 @@ export class ConversationStore {
         .prepare(
           `INSERT INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
-              success_checks, status,
+              success_checks, playbook_id, playbook_title, status,
               workspace, handoff, result, result_data, error, execution_session_id,
               started_at, completed_at, cancelled, budget_limit_usd, context_budget,
               local_only, privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1734,6 +1945,8 @@ export class ConversationStore {
           input.description ?? "",
           input.successCondition ?? "",
           JSON.stringify(sanitizeSuccessChecks(input.successChecks)),
+          input.playbookId ?? null,
+          input.playbookTitle ?? null,
           status,
           input.workspace ?? null,
           input.handoff ?? "",
@@ -1781,6 +1994,8 @@ export class ConversationStore {
       description?: string;
       successCondition?: string;
       successChecks?: TaskSuccessCheck[];
+      playbookId?: string | null;
+      playbookTitle?: string | null;
       projectId?: string | null;
       agentId?: string | null;
       status?: TaskStatus;
@@ -1828,7 +2043,7 @@ export class ConversationStore {
       this.db
         .prepare(
           `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?,
-             success_condition = ?, success_checks = ?, status = ?,
+             success_condition = ?, success_checks = ?, playbook_id = ?, playbook_title = ?, status = ?,
              workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
              execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
              budget_limit_usd = ?, context_budget = ?, local_only = ?, privacy_restricted = ?,
@@ -1842,6 +2057,8 @@ export class ConversationStore {
           description,
           successCondition,
           JSON.stringify(successChecks),
+          changes.playbookId !== undefined ? changes.playbookId : existing.playbookId,
+          changes.playbookTitle !== undefined ? changes.playbookTitle : existing.playbookTitle,
           status,
           changes.workspace !== undefined ? changes.workspace : existing.workspace,
           changes.handoff ?? existing.handoff,
@@ -2343,6 +2560,7 @@ export class ConversationStore {
     project_id: string | null;
     project_name: string | null;
     visibility: MemoryVisibility;
+    status: string | null;
     created_at: string;
     updated_at: string;
   }): Memory {
@@ -2355,6 +2573,7 @@ export class ConversationStore {
       projectId: row.project_id,
       projectName: row.project_name,
       visibility: row.visibility,
+      status: row.status === "proposed" ? "proposed" : "active",
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -2362,7 +2581,7 @@ export class ConversationStore {
 
   private static MEMORY_SELECT = `
     SELECT m.id, m.title, m.content, m.tags, m.source, m.project_id, p.name AS project_name,
-           m.visibility, m.created_at, m.updated_at
+           m.visibility, m.status, m.created_at, m.updated_at
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
   `;
@@ -2405,6 +2624,9 @@ export class ConversationStore {
     source?: string;
     projectId?: string | null;
     visibility?: MemoryVisibility;
+    status?: MemoryStatus;
+    createdAt?: string;
+    updatedAt?: string;
   }): Memory {
     if (input.projectId) {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(input.projectId)) {
@@ -2417,8 +2639,8 @@ export class ConversationStore {
       input.visibility ?? (input.projectId ? "project" : "private");
     this.db
       .prepare(
-        `INSERT INTO memories (id, title, content, tags, source, project_id, visibility, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO memories (id, title, content, tags, source, project_id, visibility, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2428,8 +2650,9 @@ export class ConversationStore {
         input.source ?? "",
         input.projectId ?? null,
         visibility,
-        now,
-        now,
+        input.status ?? "active",
+        input.createdAt ?? now,
+        input.updatedAt ?? input.createdAt ?? now,
       );
     return this.getMemory(id)!;
   }
@@ -2443,6 +2666,7 @@ export class ConversationStore {
       source?: string;
       projectId?: string | null;
       visibility?: MemoryVisibility;
+      status?: MemoryStatus;
     },
   ): Memory | null {
     const existing = this.getMemory(id);
@@ -2455,7 +2679,7 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, visibility = ?, updated_at = ?
+        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, visibility = ?, status = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2465,6 +2689,7 @@ export class ConversationStore {
         changes.source ?? existing.source,
         changes.projectId !== undefined ? changes.projectId : existing.projectId,
         changes.visibility ?? existing.visibility,
+        changes.status ?? existing.status,
         now,
         id,
       );
@@ -2489,6 +2714,7 @@ export class ConversationStore {
   }): Memory[] {
     const projectId = input.projectId ?? null;
     return this.listMemories().filter((m) => {
+      if (m.status !== "active") return false;
       if (m.visibility === "global") return true;
       if (m.visibility === "project") {
         return projectId !== null && m.projectId === projectId;
@@ -2929,6 +3155,8 @@ export class ConversationStore {
           unknownCostRequests: 0,
           avgLatencyMs: null,
           avgThroughputTps: null,
+          latencyMeasuredRequests: 0,
+          latencyMissingRequests: 0,
           _latencySum: 0,
           _latencyCount: 0,
           _tpsSum: 0,
@@ -2966,6 +3194,8 @@ export class ConversationStore {
         ...rest,
         avgLatencyMs: _latencyCount > 0 ? _latencySum / _latencyCount : null,
         avgThroughputTps: _tpsCount > 0 ? _tpsSum / _tpsCount : null,
+        latencyMeasuredRequests: _latencyCount,
+        latencyMissingRequests: Math.max(0, rest.requests - _latencyCount),
       };
     });
     summary.estimatedCostUsd = estCount > 0 ? estSum : null;
@@ -3235,9 +3465,9 @@ export class ConversationStore {
       `INSERT OR IGNORE INTO models
          (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
           last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
-          supports_structured_output, input_price_per_1m, output_price_per_1m,
+          supports_structured_output, supports_image_input, input_price_per_1m, output_price_per_1m,
           pricing_currency, pricing_source, runtime_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, '{}', '{}', NULL, '{}', ?, NULL, NULL, NULL, NULL, ?, ?, 'USD', ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, 1, '{}', '{}', NULL, '{}', ?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'USD', ?, ?, ?, ?)`,
     );
     for (const p of providers) {
       const id = `${p.id}:${p.model}`;
@@ -3279,6 +3509,7 @@ export class ConversationStore {
     output_limit: number | null;
     supports_tools: number | null;
     supports_structured_output: number | null;
+    supports_image_input: number | null;
     input_price_per_1m: number | null;
     output_price_per_1m: number | null;
     pricing_currency: string;
@@ -3305,6 +3536,10 @@ export class ConversationStore {
         row.supports_structured_output === null
           ? null
           : Number(row.supports_structured_output) === 1,
+      supportsImageInput:
+        row.supports_image_input === null || row.supports_image_input === undefined
+          ? null
+          : Number(row.supports_image_input) === 1,
       inputPricePer1M:
         row.input_price_per_1m === null ? null : Number(row.input_price_per_1m),
       outputPricePer1M:
@@ -3320,7 +3555,7 @@ export class ConversationStore {
   private static MODEL_SELECT = `
     SELECT id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
            last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
-           supports_structured_output, input_price_per_1m, output_price_per_1m,
+           supports_structured_output, supports_image_input, input_price_per_1m, output_price_per_1m,
            pricing_currency, pricing_source, runtime_id, created_at, updated_at
     FROM models
   `;
@@ -3359,6 +3594,7 @@ export class ConversationStore {
     outputLimit?: number | null;
     supportsTools?: boolean | null;
     supportsStructuredOutput?: boolean | null;
+    supportsImageInput?: boolean | null;
     inputPricePer1M?: number | null;
     outputPricePer1M?: number | null;
     pricingCurrency?: string;
@@ -3375,9 +3611,9 @@ export class ConversationStore {
         `INSERT INTO models
            (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
             last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
-            supports_structured_output, input_price_per_1m, output_price_per_1m,
+            supports_structured_output, supports_image_input, input_price_per_1m, output_price_per_1m,
             pricing_currency, pricing_source, runtime_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -3395,6 +3631,11 @@ export class ConversationStore {
         input.supportsStructuredOutput === null || input.supportsStructuredOutput === undefined
           ? null
           : input.supportsStructuredOutput
+            ? 1
+            : 0,
+        input.supportsImageInput === null || input.supportsImageInput === undefined
+          ? null
+          : input.supportsImageInput
             ? 1
             : 0,
         input.inputPricePer1M ?? null,
@@ -3423,6 +3664,7 @@ export class ConversationStore {
       outputLimit?: number | null;
       supportsTools?: boolean | null;
       supportsStructuredOutput?: boolean | null;
+      supportsImageInput?: boolean | null;
       inputPricePer1M?: number | null;
       outputPricePer1M?: number | null;
       pricingCurrency?: string;
@@ -3444,7 +3686,7 @@ export class ConversationStore {
       .prepare(
         `UPDATE models SET provider_id = ?, model_id = ?, label = ?, enabled = ?, capabilities = ?,
            verified_capabilities = ?, settings = ?, tags = ?, context_limit = ?, output_limit = ?,
-           supports_tools = ?, supports_structured_output = ?, input_price_per_1m = ?,
+           supports_tools = ?, supports_structured_output = ?, supports_image_input = ?, input_price_per_1m = ?,
            output_price_per_1m = ?, pricing_currency = ?, pricing_source = ?, runtime_id = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -3461,6 +3703,7 @@ export class ConversationStore {
         changes.outputLimit !== undefined ? changes.outputLimit : existing.outputLimit,
         boolCol(changes.supportsTools, existing.supportsTools),
         boolCol(changes.supportsStructuredOutput, existing.supportsStructuredOutput),
+        boolCol(changes.supportsImageInput, existing.supportsImageInput),
         changes.inputPricePer1M !== undefined ? changes.inputPricePer1M : existing.inputPricePer1M,
         changes.outputPricePer1M !== undefined ? changes.outputPricePer1M : existing.outputPricePer1M,
         changes.pricingCurrency ?? existing.pricingCurrency,
@@ -3528,6 +3771,179 @@ export class ConversationStore {
       totalCostUsd: usage.total_cost === null ? null : Number(usage.total_cost),
       unknownCostRequests: Number(usage.unknown_cost ?? 0),
     };
+  }
+
+  /**
+   * Measured-evidence aggregation over recorded coding-task outcomes,
+   * deterministic check results, and linked usage cost/latency. Task type is
+   * derived from the executing agent's role (planner→planning, builder→
+   * coding, researcher→research, reviewer→review). Bounded to the most
+   * recent 2000 executed tasks / 5000 coding usage events; no task content
+   * is read beyond check statuses and numeric usage fields.
+   */
+  getRoutingOutcomeEvidence(projectId?: string | null): RoutingOutcomeSummary[] {
+    const roleToTaskType: Record<string, string> = {
+      planner: "planning",
+      builder: "coding",
+      researcher: "research",
+      reviewer: "review",
+    };
+    type Row = {
+      session_id: string;
+      provider_id: string;
+      model_id: string;
+      session_status: string;
+      review_json: string;
+      success_checks: string;
+      role: string;
+    };
+    const rows = this.db
+      .prepare(
+        `SELECT s.id AS session_id, s.provider_id, s.model_id, s.status AS session_status,
+                s.review_json, t.success_checks, a.role
+         FROM tasks t
+         JOIN agents a ON a.id = t.agent_id
+         JOIN coding_sessions s ON s.id = t.execution_session_id
+         WHERE t.execution_session_id IS NOT NULL ${projectId ? "AND t.project_id = ?" : ""}
+         ORDER BY t.created_at DESC
+         LIMIT 2000`,
+      )
+      .all(...(projectId ? [projectId] : [])) as Row[];
+
+    const usageBySession = new Map<string, { reported: number | null; estimated: number | null; latencyMs: number | null }>();
+    const usageRows = this.db
+      .prepare(
+        `SELECT task_id, reported_cost_usd, estimated_cost_usd, latency_ms
+         FROM usage_events WHERE source = 'opencode-coding-agent' ORDER BY id DESC LIMIT 5000`,
+      )
+      .all() as Array<{ task_id: string | null; reported_cost_usd: number | null; estimated_cost_usd: number | null; latency_ms: number | null }>;
+    for (const u of usageRows) {
+      if (!u.task_id || usageBySession.has(u.task_id)) continue;
+      usageBySession.set(u.task_id, {
+        reported: u.reported_cost_usd === null ? null : Number(u.reported_cost_usd),
+        estimated: u.estimated_cost_usd === null ? null : Number(u.estimated_cost_usd),
+        latencyMs: u.latency_ms === null ? null : Number(u.latency_ms),
+      });
+    }
+
+    interface Acc {
+      providerId: string;
+      modelId: string;
+      taskType: string;
+      runs: number;
+      verifiedPass: number;
+      checkFailed: number;
+      unverified: number;
+      executionFailed: number;
+      reportedCostUsd: number | null;
+      estimatedCostUsd: number | null;
+      costKnownRuns: number;
+      latencyMeasuredRuns: number;
+      latencySum: number;
+    }
+    const groups = new Map<string, Acc>();
+    for (const row of rows) {
+      const taskType = roleToTaskType[row.role] ?? row.role;
+      const key = `${row.provider_id}\u0000${row.model_id}\u0000${taskType}`;
+      const acc =
+        groups.get(key) ??
+        {
+          providerId: row.provider_id,
+          modelId: row.model_id,
+          taskType,
+          runs: 0,
+          verifiedPass: 0,
+          checkFailed: 0,
+          unverified: 0,
+          executionFailed: 0,
+          reportedCostUsd: null,
+          estimatedCostUsd: null,
+          costKnownRuns: 0,
+          latencyMeasuredRuns: 0,
+          latencySum: 0,
+        };
+      groups.set(key, acc);
+      acc.runs += 1;
+
+      let stated: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.success_checks);
+        if (Array.isArray(parsed)) stated = parsed.filter((v): v is string => typeof v === "string");
+      } catch {
+        stated = [];
+      }
+      let recorded = new Map<string, string>();
+      try {
+        const review: unknown = JSON.parse(row.review_json);
+        if (review && typeof review === "object") {
+          const checks = (review as { checks?: unknown }).checks;
+          if (Array.isArray(checks)) {
+            for (const c of checks) {
+              if (c && typeof c === "object") {
+                const rec = c as { script?: unknown; status?: unknown };
+                if (typeof rec.script === "string" && typeof rec.status === "string") {
+                  recorded.set(rec.script, rec.status);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        recorded = new Map();
+      }
+      if (row.session_status === "failed" || row.session_status === "interrupted") {
+        acc.executionFailed += 1;
+      } else if (stated.length === 0) {
+        acc.unverified += 1;
+      } else if (stated.every((s) => recorded.get(s) === "passed")) {
+        acc.verifiedPass += 1;
+      } else if (stated.some((s) => recorded.get(s) === "failed" || recorded.get(s) === "error")) {
+        acc.checkFailed += 1;
+      } else {
+        acc.unverified += 1;
+      }
+
+      const usage = usageBySession.get(row.session_id);
+      if (usage && (usage.reported !== null || usage.estimated !== null)) {
+        acc.costKnownRuns += 1;
+        if (usage.reported !== null) acc.reportedCostUsd = (acc.reportedCostUsd ?? 0) + usage.reported;
+        if (usage.estimated !== null) acc.estimatedCostUsd = (acc.estimatedCostUsd ?? 0) + usage.estimated;
+      }
+      if (usage && usage.latencyMs !== null) {
+        acc.latencyMeasuredRuns += 1;
+        acc.latencySum += usage.latencyMs;
+      }
+    }
+
+    return [...groups.values()]
+      .map((acc) => {
+        const measuredOutcomes = acc.verifiedPass + acc.checkFailed;
+        return {
+          providerId: acc.providerId,
+          modelId: acc.modelId,
+          taskType: acc.taskType,
+          runs: acc.runs,
+          verifiedPass: acc.verifiedPass,
+          checkFailed: acc.checkFailed,
+          unverified: acc.unverified,
+          executionFailed: acc.executionFailed,
+          measuredOutcomes,
+          passRate: measuredOutcomes > 0 ? acc.verifiedPass / measuredOutcomes : null,
+          mixedOutcomes: acc.verifiedPass > 0 && acc.checkFailed > 0,
+          reportedCostUsd: acc.reportedCostUsd,
+          estimatedCostUsd: acc.estimatedCostUsd,
+          unknownCostRequests: Math.max(0, acc.runs - acc.costKnownRuns),
+          latencyMeasuredRuns: acc.latencyMeasuredRuns,
+          latencyMissingRuns: Math.max(0, acc.runs - acc.latencyMeasuredRuns),
+          avgLatencyMs: acc.latencyMeasuredRuns > 0 ? acc.latencySum / acc.latencyMeasuredRuns : null,
+        };
+      })
+      .sort(
+        (a, b) =>
+          a.taskType.localeCompare(b.taskType) ||
+          a.providerId.localeCompare(b.providerId) ||
+          a.modelId.localeCompare(b.modelId),
+      );
   }
 
   deleteModel(id: string): boolean {
@@ -4503,9 +4919,9 @@ export class ConversationStore {
           `INSERT OR IGNORE INTO models
              (id, provider_id, model_id, label, enabled, capabilities, verified_capabilities,
               last_verified_at, settings, tags, context_limit, output_limit, supports_tools,
-              supports_structured_output, input_price_per_1m, output_price_per_1m,
+              supports_structured_output, supports_image_input, input_price_per_1m, output_price_per_1m,
               pricing_currency, pricing_source, runtime_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of models) {
           const now = new Date().toISOString();
@@ -4527,6 +4943,7 @@ export class ConversationStore {
               importOptNumber(row.outputLimit),
               optBoolSql(row.supportsTools),
               optBoolSql(row.supportsStructuredOutput),
+              optBoolSql(row.supportsImageInput),
               importOptNumber(row.inputPricePer1M),
               importOptNumber(row.outputPricePer1M),
               importTextOr(row.pricingCurrency, "USD"),
@@ -4656,11 +5073,11 @@ export class ConversationStore {
         const taskStmt = this.db.prepare(
           `INSERT OR IGNORE INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, success_condition,
-              success_checks, status, workspace,
+              success_checks, playbook_id, playbook_title, status, workspace,
               handoff, result, result_data, error, execution_session_id, started_at,
               completed_at, cancelled, budget_limit_usd, context_budget, local_only,
               privacy_restricted, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
@@ -4684,6 +5101,8 @@ export class ConversationStore {
               importTextOr(row.description, ""),
               importTextOr(row.successCondition, ""),
               JSON.stringify(sanitizeSuccessChecks(Array.isArray(row.successChecks) ? row.successChecks : [])),
+              importOptText(row.playbookId),
+              importOptText(row.playbookTitle),
               row.status,
               importOptText(row.workspace),
               importTextOr(row.handoff, ""),
@@ -4728,8 +5147,8 @@ export class ConversationStore {
       if (memories) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO memories
-             (id, title, content, tags, source, project_id, visibility, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, title, content, tags, source, project_id, visibility, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of memories) {
           const now = new Date().toISOString();
@@ -4743,6 +5162,7 @@ export class ConversationStore {
               importTextOr(row.source, ""),
               importOptText(row.projectId),
               visibility,
+              row.status === "proposed" || row.status === "active" ? row.status : "active",
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
             ).changes,
