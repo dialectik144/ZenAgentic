@@ -103,6 +103,8 @@ export interface Task {
   cancelled: boolean;
   budgetLimitUsd: number | null;
   contextBudget: number | null;
+  localOnly: boolean;
+  privacyRestricted: boolean;
   depth: number;
   createdAt: string;
   updatedAt: string;
@@ -667,6 +669,8 @@ export class ConversationStore {
         cancelled INTEGER NOT NULL DEFAULT 0,
         budget_limit_usd REAL,
         context_budget INTEGER,
+        local_only INTEGER NOT NULL DEFAULT 0,
+        privacy_restricted INTEGER NOT NULL DEFAULT 0,
         depth INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -935,6 +939,8 @@ export class ConversationStore {
     this.ensureColumn("tasks", "budget_limit_usd", "REAL");
     this.ensureColumn("tasks", "context_budget", "INTEGER");
     this.ensureColumn("tasks", "depth", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "local_only", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "privacy_restricted", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("orchestration_settings", "max_delegation_depth", "INTEGER NOT NULL DEFAULT 2");
     this.ensureColumn("models", "verified_capabilities", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("models", "last_verified_at", "TEXT");
@@ -1262,6 +1268,8 @@ export class ConversationStore {
     cancelled: number;
     budget_limit_usd: number | null;
     context_budget: number | null;
+    local_only: number;
+    privacy_restricted: number;
     depth: number;
     created_at: string;
     updated_at: string;
@@ -1287,6 +1295,8 @@ export class ConversationStore {
       cancelled: Number(row.cancelled) === 1,
       budgetLimitUsd: row.budget_limit_usd === null ? null : Number(row.budget_limit_usd),
       contextBudget: row.context_budget === null ? null : Number(row.context_budget),
+      localOnly: Number(row.local_only ?? 0) === 1,
+      privacyRestricted: Number(row.privacy_restricted ?? 0) === 1,
       depth: Number(row.depth ?? 0),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1297,8 +1307,8 @@ export class ConversationStore {
     SELECT t.id, t.project_id, p.name AS project_name, t.agent_id, a.name AS agent_name,
            t.parent_task_id, t.title, t.description, t.status, t.workspace, t.handoff,
            t.result, t.result_data, t.error, t.execution_session_id, t.started_at,
-           t.completed_at, t.cancelled, t.budget_limit_usd, t.context_budget, t.depth,
-           t.created_at, t.updated_at
+           t.completed_at, t.cancelled, t.budget_limit_usd, t.context_budget,
+           t.local_only, t.privacy_restricted, t.depth, t.created_at, t.updated_at
     FROM tasks t
     LEFT JOIN projects p ON p.id = t.project_id
     LEFT JOIN agents a ON a.id = t.agent_id
@@ -1442,6 +1452,8 @@ export class ConversationStore {
     cancelled?: boolean;
     budgetLimitUsd?: number | null;
     contextBudget?: number | null;
+    localOnly?: boolean;
+    privacyRestricted?: boolean;
     depth?: number;
     dependsOn?: string[];
   }): TaskDetail {
@@ -1468,8 +1480,8 @@ export class ConversationStore {
              (id, project_id, agent_id, parent_task_id, title, description, status,
               workspace, handoff, result, result_data, error, execution_session_id,
               started_at, completed_at, cancelled, budget_limit_usd, context_budget,
-              depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              local_only, privacy_restricted, depth, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1490,6 +1502,8 @@ export class ConversationStore {
           input.cancelled ? 1 : 0,
           input.budgetLimitUsd ?? null,
           input.contextBudget ?? null,
+          input.localOnly ? 1 : 0,
+          input.privacyRestricted ? 1 : 0,
           input.depth ?? 0,
           now,
           now,
@@ -1535,6 +1549,8 @@ export class ConversationStore {
       cancelled?: boolean;
       budgetLimitUsd?: number | null;
       contextBudget?: number | null;
+      localOnly?: boolean;
+      privacyRestricted?: boolean;
     },
   ): TaskDetail | null {
     const existing = this.getTask(id);
@@ -1565,7 +1581,8 @@ export class ConversationStore {
           `UPDATE tasks SET project_id = ?, agent_id = ?, title = ?, description = ?, status = ?,
              workspace = ?, handoff = ?, result = ?, result_data = ?, error = ?,
              execution_session_id = ?, started_at = ?, completed_at = ?, cancelled = ?,
-             budget_limit_usd = ?, context_budget = ?, updated_at = ?
+             budget_limit_usd = ?, context_budget = ?, local_only = ?, privacy_restricted = ?,
+             updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -1587,6 +1604,14 @@ export class ConversationStore {
           changes.cancelled !== undefined ? (changes.cancelled ? 1 : 0) : existing.cancelled ? 1 : 0,
           changes.budgetLimitUsd !== undefined ? changes.budgetLimitUsd : existing.budgetLimitUsd,
           changes.contextBudget !== undefined ? changes.contextBudget : existing.contextBudget,
+          changes.localOnly !== undefined ? (changes.localOnly ? 1 : 0) : existing.localOnly ? 1 : 0,
+          changes.privacyRestricted !== undefined
+            ? changes.privacyRestricted
+              ? 1
+              : 0
+            : existing.privacyRestricted
+              ? 1
+              : 0,
           now,
           id,
         );
@@ -4362,8 +4387,9 @@ export class ConversationStore {
           `INSERT OR IGNORE INTO tasks
              (id, project_id, agent_id, parent_task_id, title, description, status, workspace,
               handoff, result, result_data, error, execution_session_id, started_at,
-              completed_at, cancelled, budget_limit_usd, context_budget, depth, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              completed_at, cancelled, budget_limit_usd, context_budget, local_only,
+              privacy_restricted, depth, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const eventStmt = this.db.prepare(
           `INSERT INTO task_events (task_id, type, message, created_at) VALUES (?, ?, ?, ?)`,
@@ -4397,6 +4423,8 @@ export class ConversationStore {
               importBoolInt(row.cancelled, false),
               importOptNumber(row.budgetLimitUsd),
               importOptNumber(row.contextBudget),
+              importBoolInt(row.localOnly, false),
+              importBoolInt(row.privacyRestricted, false),
               importNumber(row.depth, 0),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),

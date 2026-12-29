@@ -97,6 +97,10 @@ This table is the single authoritative status list for ZenAgentic. Other documen
 | Windows 11 live operation | **Unverified** | Windows CI job added but not run until push; no live Windows run yet |
 | GitHub Actions CI (Ubuntu + Windows, Node 22/26) | **Blocked** | Workflow exists in `.github/workflows/ci.yml`; blocked on explicit approval to push |
 | Test-only fake OpenAI-compatible / OpenCode upstreams | **Simulated** | Used only in `test/*.test.ts`; never exposed as production functionality |
+| Local inference provider support (Ollama built-in, llama.cpp-compatible/OpenAI-compatible endpoints, custom self-hosted/rented GPU endpoints) | **Tested** (adapter contract with fakes) / **Unverified** (real local model on Windows) | `test/providers.test.ts`, `test/model-management.test.ts`, `test/benchmark.test.ts`; no local model server is running in this environment |
+| Explicit local-only / privacy-restricted chat and task flags blocking cloud providers and remote OpenCode models | **Tested** | `test/benchmark.test.ts` (cloud provider blocked before request, local route succeeds, task flag inherited) and `test/multi-agent.test.ts` (local-only task blocked before OpenCode session creation) |
+| Local inference benchmark framework (`npm run benchmark`) | **Tested** (framework with deterministic fake server) / **Blocked** (real local model benchmark on Windows) | `test/benchmark.test.ts`: loadMs, TTFT streaming, fallback non-streaming, latency, tokens/sec, quality scoring, retries/timeouts, concurrency cap, loopback guard, peak memory/CPU when available, energy unavailable, no API key in report. Real measurements require a running local model endpoint/hardware |
+| Windows CI (Ubuntu + Windows, Node 22/24/26) | **Blocked** | Workflow `.github/workflows/ci.yml` ready; latest commits not pushed yet, so not executed. Physical Windows 11 runtime remains **Unverified** |
 | Calendar integrations, real memory-relationship graph, Hostinger VPS/rented GPU orchestration | **Planned** | Milestones 5 and 8; not implemented |
 
 ## 2. Runtime and module map
@@ -112,6 +116,9 @@ ZenAgentic server (src/server.ts, node:http, default 127.0.0.1:3000)
    ├── routing.ts     Deterministic eligibility/strategy routing engine (no AI call)
    ├── budget.ts      In-flight budget reservations + spending-limit checks
    ├── orchestrator.ts Agent-chain tool-policy intersection, scoped memory selection, delegated prompt builder
+   ├── benchmark.ts   Local inference benchmark runner (load/warm-up, TTFT, latency, tokens/sec, memory/CPU, fixed-task quality)
+   ├── benchmark-cli.ts `npm run benchmark` CLI
+   ├── version.ts     Application version constant
    ├── store.ts       SQLite persistence (node:sqlite): workspace, conversations, coding sessions, registries, usage
    ├── opencode.ts    OpenCode v2 HTTP client, service discovery, permissions, env detection
    └── types.ts       Shared types (ChatMessage, ProviderConfig, ProviderStatus, ...)
@@ -243,7 +250,7 @@ There are two separate concepts that must never be conflated:
 The server provides bounded, deterministic parent→child execution via `POST /api/tasks/:id/execute` (plus explicit delegation via `POST /api/tasks/:id/delegate` or `POST /api/tasks` with `parentTaskId`):
 
 - **Task fields added:** `parentTaskId`, `workspace` (validated/canonicalised), `handoff`, `result`, `resultData` JSON, `error`, `executionSessionId` (OpenCode session), `startedAt`, `completedAt`, `cancelled`, `budgetLimitUsd`, `contextBudget`, `depth`; dependencies are stored in `task_dependencies` (cycle-checked).
-- **Delegation inheritance:** child inherits parent project/workspace when omitted; child `budgetLimitUsd` and `contextBudget` cannot exceed the parent's (omitted = inherit); global `maxDelegationDepth` (default 2) prevents recursive spawning; tool policy is the most restrictive intersection across the root→task agent chain; memory access/project scope/context budget are similarly narrowed along the chain.
+- **Delegation inheritance:** child inherits parent project/workspace when omitted; child `budgetLimitUsd` and `contextBudget` cannot exceed the parent's (omitted = inherit); `localOnly`/`privacyRestricted` flags are inherited and cannot be cleared by children; global `maxDelegationDepth` (default 2) prevents recursive spawning; tool policy is the most restrictive intersection across the root→task agent chain; memory access/project scope/context budget are similarly narrowed along the chain. `executeTaskNode` blocks remote/cloud OpenCode models for local-only/privacy-restricted tasks before creating a session.
 - **Execution flow per task:** resolve agent → compute effective tool policy → resolve runtime (OpenCode supported) → select model (must match configured OpenCode provider/model, or deterministic free/default fallback when unspecified) → select scoped memory and build delegated prompt (parent result + handoff + authorised memory, all marked untrusted data) → create OpenCode session with the computed permission ruleset → wait while polling (approvals handled through the existing permission UI; cancellation and timeouts interrupt the session) → persist result/resultData and task history.
 - **Graph rules:** a task runs only when its parent is `COMPLETED` and all `dependsOn` tasks are `COMPLETED`; a failed parent or dependency marks descendants `FAILED` with `blocked_by_parent_failure` / `blocked_by_dependency_failure` events; cancellation (`POST /api/tasks/:id/cancel`) interrupts active OpenCode sessions and marks the task + descendants `FAILED` with `cancelled: true`. `POST /api/tasks/:id/retry` resets a failed task tree back to `PENDING` (completed tasks are rejected with 400; active tasks with 409).
 - **Concurrency:** tasks inside one tree run sequentially; separate task trees are limited by `maxParallelSessions` (HTTP 429). Agents may configure `maxConcurrency` for future schedulers.

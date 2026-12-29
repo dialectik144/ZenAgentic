@@ -9,6 +9,7 @@ Permanent instructions for coding agents working on ZenAgentic.
 - [README.md](README.md) — product overview, current capabilities, quick start.
 - [docs/SETUP.md](docs/SETUP.md) — Android/Termux, Windows, backup, restore, migration.
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) — providers, OpenCode integration, plugins/MCP, future deployments.
+- [docs/LOCAL_INFERENCE.md](docs/LOCAL_INFERENCE.md) — Windows readiness, local inference planning and the benchmark framework.
 
 ## Permanent engineering rules
 

@@ -931,6 +931,43 @@ test("API: integration registry states, controlled multi-agent workflow, permiss
     assert.ok(usage.byModel.some((m: any) => m.provider === "opencode" && m.model === "free-model"));
     assert.ok(usage.reportedCostUsd > 0);
 
+    // ---------------- Local-only task guard ----------------
+    const bodiesBeforeLocalOnly = fake.createBodies.length;
+    const localOnlyTask = await req(`${base}/api/tasks`, "POST", {
+      title: "LOCAL ONLY: must not use remote OpenCode model",
+      projectId: project.id,
+      agentId: lead.data.id,
+      workspace: repoDir,
+      localOnly: true,
+    });
+    assert.equal(localOnlyTask.status, 201);
+    assert.equal(localOnlyTask.data.localOnly, true);
+    assert.equal((await req(`${base}/api/tasks/${localOnlyTask.data.id}/execute`, "POST")).status, 202);
+    let localOnlyFinal: any = null;
+    for (let i = 0; i < 60; i++) {
+      const d = (await req(`${base}/api/tasks/${localOnlyTask.data.id}`, "GET")).data;
+      if (d.status === "FAILED" || d.status === "COMPLETED") {
+        localOnlyFinal = d;
+        break;
+      }
+      await sleep(100);
+    }
+    assert.ok(localOnlyFinal);
+    assert.equal(localOnlyFinal.status, "FAILED");
+    assert.match(
+      localOnlyFinal.error,
+      /Blocked: local-only task cannot use remote\/cloud model "opencode\/free-model"/,
+    );
+    assert.equal(
+      fake.createBodies.length,
+      bodiesBeforeLocalOnly,
+      "no OpenCode session may be created for a blocked local-only task",
+    );
+    assert.equal(
+      localOnlyFinal.history.some((h: any) => h.type === "execution_failed"),
+      true,
+    );
+
     // ---------------- Failure propagation + dependencies ----------------
     const failRoot = await req(`${base}/api/tasks`, "POST", {
       title: "PLAN: error propagation root",

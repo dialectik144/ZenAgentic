@@ -14,6 +14,7 @@ It aims to support open-weight, abliterated, frontier, local, cloud and self-hos
 - [AGENTS.md](AGENTS.md) — permanent instructions for coding agents working in this repository.
 - [docs/SETUP.md](docs/SETUP.md) — Android/Termux, Windows 11, configuration, backup, restore and migration.
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) — providers, OpenCode integration, tools/plugins/MCP and future deployments.
+- [docs/LOCAL_INFERENCE.md](docs/LOCAL_INFERENCE.md) — Windows readiness, hardware-aware local inference planning and the benchmark framework.
 
 ## Current capabilities
 
@@ -49,6 +50,7 @@ A lightweight SVG view (no external graph library) renders real stored relations
 - **Model registry** — per-model enabled flag, provider, model id, display label, runtime/deployment, declared vs. verified capabilities, context/output limits, tool-calling and structured-output support, input/output USD pricing + currency + source, overlapping tags (`open-weight`, `abliterated`, `frontier`, `local`, `cloud`), and observed latency, throughput, requests, failures and cost. Unknown values stay explicitly unknown.
 - **Intelligent deterministic routing** (`src/routing.ts`, `POST /api/routing/select`, Settings preview): manual selection, per-agent model assignment, task-specific policies, capability/context eligibility, low-cost-first, latency-sensitive, local-only/privacy-restricted, explicit escalation recommendations, and configurable fallbacks. Gates run before cost/latency optimisation; every model gets an explicit selected/excluded/recommended reason. No extra AI call is used to pick a model.
 - **Budgets and usage** — recorded request/task identifiers, tokens, estimated vs. reported cost, latency, throughput, retries and failures; aggregate and per-task spending limits with in-flight reservations, reconciliation against actual usage and safe handling of unknown pricing.
+- **Local inference & benchmarking** — Ollama, llama.cpp-compatible, generic OpenAI-compatible endpoints and future remote GPU endpoints; explicit `localOnly`/`privacyRestricted` chat and task flags that block cloud providers and remote OpenCode models before execution; a deterministic benchmark CLI measuring load/warm-up, TTFT, tokens/sec, per-task latency/completion time, peak memory (where the OS exposes it), CPU and fixed-task output quality, with unavailable measurements recorded as `null` rather than assumed. See [docs/LOCAL_INFERENCE.md](docs/LOCAL_INFERENCE.md).
 - Runtime dependencies: **none** — Node.js built-ins only (`node:http`, `fetch`, `node:sqlite`, `node:test`). Dev deps: `typescript`, `@types/node`.
 
 ### Coding Agent through OpenCode
@@ -108,9 +110,10 @@ Full instructions, configuration variables, backup/restore and migration procedu
 
 ```sh
 npm run typecheck   # tsc --noEmit
-npm test              # build + node --test dist/test (53 tests)
+npm test              # build + node --test dist/test (58 tests)
 npm run build       # compile TypeScript to dist/
 npm run start       # node dist/src/server.js
+npm run benchmark -- --help   # local inference benchmark CLI (requires a running local endpoint)
 ```
 
 CI: `.github/workflows/ci.yml` runs typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26 once the repository is pushed (push requires approval).
@@ -132,8 +135,11 @@ ZenAgentic/
 │   ├── security.ts    # Host/Origin/bearer-token request guard
 │   ├── platform.ts    # Cross-platform detection + OpenCode state dirs
 │   ├── opencode.ts    # OpenCode v2 client, discovery, permissions
+│   ├── benchmark.ts   # Local inference benchmark runner (latency/TTFT/tokens/memory/quality)
+│   ├── benchmark-cli.ts # `npm run benchmark` CLI
 │   ├── store.ts       # SQLite persistence, registries, export/restore
-│   └── server.ts      # HTTP server, static files, JSON API
+│   ├── server.ts      # HTTP server, static files, JSON API
+├── benchmarks/eval-tasks.json
 ├── test/              # node:test suites
 ├── .github/workflows/ci.yml
 └── .env.example, package.json, tsconfig.json

@@ -69,10 +69,10 @@ import type {
 } from "./store.js";
 import { isChatMessage, ProviderError } from "./types.js";
 import type { ChatMessage, ChatResult, ProviderConfig, ProviderStatus } from "./types.js";
+import { APP_VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 1_000_000;
 const MAX_RESTORE_BYTES = 50_000_000;
-const APP_VERSION = "0.1.0";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -1630,6 +1630,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (parentTaskId && !parent) {
       throw new ProviderError(`Unknown parent task: ${parentTaskId}`, 400);
     }
+    // Privacy/local restrictions are inherited and can only be narrowed (never removed).
+    const localOnly =
+      (getBooleanField(body, "localOnly") ?? false) || Boolean(parent?.localOnly);
+    const privacyRestricted =
+      (getBooleanField(body, "privacyRestricted") ?? false) ||
+      Boolean(parent?.privacyRestricted);
     const orchestration = store.getOrchestrationSettings();
     const depth = parent ? parent.depth + 1 : 0;
     if (depth > orchestration.maxDelegationDepth) {
@@ -1737,6 +1743,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         handoff,
         budgetLimitUsd,
         contextBudget,
+        localOnly,
+        privacyRestricted,
         depth,
         dependsOn,
       });
@@ -1966,6 +1974,17 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         null;
     }
     if (!model) return { ok: false, error: "No OpenCode model available for this workspace" };
+
+    if (task.localOnly || task.privacyRestricted) {
+      const modelProfile = store.findModel(model.providerID, model.id);
+      const providerRecord = store.getProviderConfig(modelProfile?.providerId ?? model.providerID);
+      if (!providerRecord || providerRecord.category !== "local") {
+        return {
+          ok: false,
+          error: `Blocked: ${task.privacyRestricted ? "privacy-restricted" : "local-only"} task cannot use remote/cloud model "${model.providerID}/${model.id}". Configure a local provider/model or clear the task restriction.`,
+        };
+      }
+    }
 
     const memorySelection = selectMemoriesForAgent({ store, agent, task, agentChain });
     const rootTask = ancestors[0] ?? task;
@@ -4620,6 +4639,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
       let registryModel: ModelRecord | null = null;
       let routingMeta: Record<string, unknown> | null = null;
+      const localOnly = getBooleanField(body, "localOnly") ?? false;
+      const privacyRestricted = getBooleanField(body, "privacyRestricted") ?? false;
       if (
         body.routeTaskType !== undefined &&
         body.routeTaskType !== null &&
@@ -4636,6 +4657,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         ) {
           Object.assign(routeParams, body.routeRequirements as Record<string, unknown>);
         }
+        if (localOnly) routeParams.localOnly = true;
+        if (privacyRestricted) routeParams.privacyRestricted = true;
         const routeResult = await runRouteSelection(routeParams);
         if (!routeResult.selected) {
           const escalation = routeResult.escalation
@@ -4679,6 +4702,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (!resolved) {
         sendJson(res, 400, { error: `Unknown provider: ${providerId}` });
         return;
+      }
+      if ((localOnly || privacyRestricted) && resolved.category !== "local") {
+        throw new ProviderError(
+          `Blocked: ${privacyRestricted ? "privacy-restricted" : "local-only"} task cannot use remote/cloud provider "${resolved.id}" (${resolved.category}).`,
+          400,
+        );
       }
       if (!resolved.enabled) {
         throw new ProviderError(`Provider "${resolved.id}" is disabled in the provider registry.`, 400);

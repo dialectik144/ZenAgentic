@@ -45,13 +45,13 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Acceptance criteria**
 - [x] `npm run typecheck` exits 0.
-- [x] `npm test` exits 0 with no skipped tests (53 tests).
+- [x] `npm test` exits 0 with no skipped tests (58 tests).
 - [x] `npm run build` exits 0.
 - [x] `package.json` `engines.node` matches the actual `node:sqlite` requirement (`>=22.13.0`), and `package-lock.json` agrees.
 - [x] `npm test` uses a shell-glob-free command that works in Windows cmd/PowerShell and POSIX shells.
-- [x] GitHub Actions workflow runs typecheck, tests and build on Ubuntu and Windows with Node 22 and 26 (added; remote execution not yet observed because nothing has been pushed).
+- [x] GitHub Actions workflow runs typecheck, tests and build on Ubuntu and Windows with Node 22, 24 and 26 (added; remote execution not yet observed because the latest commits are not pushed).
 - [x] JSON export excludes API keys and OpenCode passwords; restore works into a fresh/disposable database and never replaces the database file while running.
-- [x] SQLite schema versioning/migration guard exists (`meta.schema_version = 2`); newer incompatible databases/exports are refused; older/legacy exports remain importable.
+- [x] SQLite schema versioning/migration guard exists (`meta.schema_version = 3`); newer incompatible databases/exports are refused; older/legacy exports remain importable.
 - [x] SQLite WAL-consistent backup verified (`VACUUM INTO` includes committed WAL data) and backups exclude credentials/auth files.
 - [x] Restore is transactional: invalid export data returns HTTP 400 and leaves existing rows untouched.
 - [x] Platform-specific detection and state-directory discovery are isolated in `src/platform.ts`; HTTP request security is isolated in `src/security.ts`; application code does not spawn child processes.
@@ -175,18 +175,22 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 - [x] Automated integration tests demonstrate a multi-agent workflow end-to-end, including failure propagation, cancellation and interrupted-task reconciliation.
 - [ ] Parallel execution of multiple tasks inside one tree (currently deterministic sequential within a tree; multiple trees limited by `maxParallelSessions`).
 
-## 7. Windows migration and measured local inference — PLANNED
+## 7. Windows migration and measured local inference — PARTIAL (preparation complete, hardware/benchmark pending)
 **Depends on:** milestones 1–6.
 
 **Implemented foundations**
-- Cross-platform Node path usage, SQLite single-file storage, Windows OpenCode service path probing, GitHub Actions Windows matrix.
+- Cross-platform Node path usage, SQLite single-file storage, Windows OpenCode service path probing/state directories, GitHub Actions Ubuntu/Windows matrix on Node 22/24/26.
+- Reproducible Android/Termux → Windows 11 migration documentation (`docs/SETUP.md`), including repository/Git history transfer, dependency restore, JSON/SQLite export-restore, credential reconfiguration, OpenCode integration and startup/health validation.
+- Local inference integration via the modular provider layer: built-in Ollama provider, generic OpenAI-compatible/llama.cpp-compatible endpoints, custom providers for self-hosted/rented GPU endpoints, local-only/privacy-restricted chat and task flags that block remote providers/models before execution.
+- Lightweight benchmark framework (`src/benchmark.ts`, `src/benchmark-cli.ts`, `benchmarks/eval-tasks.json`, `npm run benchmark`) measuring load/warm-up time, TTFT (streaming), latency/task completion time, tokens/sec, peak memory/CPU when the OS provides them, fixed-task output quality, and recording hardware/OS/runtime/model/quantisation/test settings; unavailable measurements are explicit `null` entries.
+- Hardware-aware planning and candidate model classes in `docs/LOCAL_INFERENCE.md`.
 
 **Remaining acceptance criteria**
 - [ ] `npm ci && npm run typecheck && npm test && npm run build` pass on Windows 11 (Dell Latitude 5421, Node >=22.13).
 - [ ] `npm start` serves UI on `http://127.0.0.1:3000` on Windows; OpenCode discovery works or `OPENCODE_SERVICE_FILE` is documented.
 - [ ] Backup/export/restore verified across Termux → Windows using disposable data.
-- [ ] Measured local inference (quantised model via Ollama/llama.cpp/LM Studio) records memory usage and latency; no large model downloads in this repository.
-- [ ] Documentation reflects any Windows-specific setup.
+- [ ] Measured local inference (quantised model via Ollama/llama.cpp/LM Studio) records load time, TTFT, tokens/sec, peak memory, latency and fixed-task quality on the Windows laptop; no large model downloads in this repository. (Benchmark framework is tested with deterministic fixtures; no real model benchmark run yet.)
+- [x] Documentation reflects the Windows setup, migration procedure, hardware trade-offs and benchmark process.
 
 ## 8. Optional private remote orchestration and GPU inference — PLANNED
 **Depends on:** milestones 3–7.

@@ -1,0 +1,29 @@
+[
+  {
+    "id": "arithmetic",
+    "prompt": "What is 17 * 23? Reply with only the number.",
+    "expect": { "equals": "391" },
+    "maxTokens": 16
+  },
+  {
+    "id": "reasoning-word",
+    "prompt": "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Reply with only yes or no.",
+    "expect": { "equals": "yes" },
+    "maxTokens": 8
+  },
+  {
+    "id": "coding-add",
+    "prompt": "Write a JavaScript function named add(a, b) that returns a + b. Reply with code only.",
+    "expect": {
+      "regex": "function\\s+add\\s*\\(\\s*a\\s*,\\s*b\\s*\\)|const\\s+add\\s*=\\s*\\(\\s*a\\s*,\\s*b\\s*\\)\\s*=>",
+      "contains": ["+"]
+    },
+    "maxTokens": 96
+  },
+  {
+    "id": "instruction-following",
+    "prompt": "Reply with exactly the single word: ZENAGENTIC",
+    "expect": { "equals": "ZENAGENTIC" },
+    "maxTokens": 8
+  }
+]

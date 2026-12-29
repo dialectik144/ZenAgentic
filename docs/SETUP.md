@@ -240,7 +240,8 @@ Credentials are intentionally **not** migrated by export/restore. Create `.env` 
 - Optional workspace restriction: `WORKSPACE_ROOTS` using the target's absolute paths (e.g. `C:\projects`; comma or semicolon separated).
 - Never commit `.env`, `service.json` or tokens.
 
-### 6. OpenCode integration on the target
+### 6. OpenCode integration and local inference on the target
+- Model/provider/runtime/tool/verification configuration (non-secret) is restored from the JSON export in step 4; matching model ids and `apiKeyEnv` references are what let restored agents resolve models. See [LOCAL_INFERENCE.md](LOCAL_INFERENCE.md) for the Windows hardware plan, local inference endpoints (Ollama/llama.cpp/OpenAI-compatible), local-only enforcement and the benchmark framework.
 - ZenAgentic does not install, start or restart OpenCode. Install/authenticate OpenCode separately on the target and check `opencode service status`.
 - ZenAgentic probes `%LOCALAPPDATA%\opencode\state`, `%LOCALAPPDATA%\opencode`, `%APPDATA%\opencode`, `%USERPROFILE%\.local\state\opencode` (plus `$XDG_STATE_HOME/opencode` and `~/.local/state/opencode` on Unix) for `service.json` / `service-*.json`.
 - Verify with `GET /api/coding/status` (must show `available: true` and the OpenCode version) and `GET /api/coding/workspaces`.
