@@ -509,10 +509,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
     }
     let rawModels = modelsResp.data ?? [];
-    if (rawModels.length === 0) {
-      // OpenCode builds its per-location model snapshot asynchronously; the
-      // first request for a brand-new directory can be empty. Retry briefly.
-      await new Promise((resolve) => setTimeout(resolve, 500));
+    // OpenCode builds its per-location model snapshot asynchronously; the
+    // first requests for a brand-new directory can be empty. Retry briefly.
+    for (let attempt = 0; rawModels.length === 0 && attempt < 6; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
       const retry = await client.listModels(directory).catch(() => ({ data: [] }));
       rawModels = retry.data ?? [];
     }

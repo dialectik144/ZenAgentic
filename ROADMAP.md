@@ -14,6 +14,16 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 6. **Ordering gates:** complete model management (milestone 3) before dependent verification (milestone 4) and multi-agent work (milestone 6); establish single-agent reliability before concurrent execution.
 7. **No Prompt Studio** or prompting-template subsystem.
 
+## Requirement reconciliation (status after foundation milestone)
+
+| Requirement | Verified today | Missing (not implemented) | Target milestone |
+| --- | --- | --- | --- |
+| Scoped memory | SQLite memory notes with tags, source, project link and `visibility` (`private`/`project`/`global`); `GET /api/memories/context` filters by project and local/remote target; memory included in export/restore | Per-request context budgets, ranked selective retrieval, selection audit UI, explicit provenance display beyond source field | 5 |
+| Selective context retrieval | Visibility/project filtering prevents private or cross-project leakage; no ranking or budget parameter yet | Ranking by relevance, explicit item/token budget, truncation audit, tests for budgeted retrieval | 5 |
+| Interrupted-task recovery | Coding sessions store status/timeout/run start; live status is derived from OpenCode active map + idle outcome; tasks have persistent history | Startup reconciliation of stored session/task state against backend activity, UI recovery actions for interrupted/orphaned runs, explicit link between project tasks and coding sessions | 6 |
+| Concurrent budget enforcement | Recorded estimated spend checked before Chat, Test Prompt, coding create and follow-up (HTTP 402); `MODEL_PRICING` optional | In-flight pending-spend reservations across concurrent requests, reconciliation on completion, defined policy for unknown pricing while a limit is active | 3 (budget core), 6 (concurrency) |
+| Untrusted external content | Permissions enforced server-side/OpenCode; approvals are one-time only; HTML output escaped | Explicit untrusted-evidence wrapping in verification, plugin/MCP and future tool-loop prompts; tests for prompt-injection resistance | 4, 5, 6 |
+
 ## 1. Foundation, portability and repository intelligence — COMPLETE (local verification; CI run awaits approved push)
 **Depends on:** nothing.
 

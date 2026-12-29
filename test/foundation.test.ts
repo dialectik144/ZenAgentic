@@ -279,3 +279,81 @@ test("foundation: package metadata, cross-platform test script and OpenCode disc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("API: coding options retries briefly while a new OpenCode location loads models", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zenagentic-retry-"));
+  const workspace = join(dir, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  let modelCalls = 0;
+  const fake = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const send = (payload: unknown) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(payload));
+    };
+    if (url.pathname === "/api/info") return send({ version: "2.7.0", pid: process.pid });
+    if (url.pathname === "/api/model") {
+      modelCalls += 1;
+      return send({
+        location: { directory: workspace },
+        data:
+          modelCalls === 1
+            ? []
+            : [
+                {
+                  id: "free-model",
+                  modelID: "free-model",
+                  providerID: "opencode",
+                  name: "Free Model",
+                  type: "chat",
+                  enabled: true,
+                  cost: [{ input: 0, output: 0 }],
+                },
+              ],
+      });
+    }
+    if (url.pathname === "/api/agent") {
+      return send({
+        location: { directory: workspace },
+        data: [{ id: "build", name: "Build", mode: "primary", hidden: false, description: "" }],
+      });
+    }
+    if (url.pathname === "/api/model/default") {
+      return send({ location: { directory: workspace }, data: null });
+    }
+    if (url.pathname === "/api/provider") {
+      return send({ location: { directory: workspace }, data: [{ id: "opencode", name: "OpenCode" }] });
+    }
+    response.writeHead(404);
+    response.end("{}");
+  });
+  const fakePort = await listen(fake);
+  const serviceFile = join(dir, "service.json");
+  writeFileSync(serviceFile, JSON.stringify({ url: `http://127.0.0.1:${fakePort}`, password: "retry-pass" }));
+  const oldFile = process.env.OPENCODE_SERVICE_FILE;
+  process.env.OPENCODE_SERVICE_FILE = serviceFile;
+  const config = loadConfig({ DATA_DIR: join(dir, "data"), WORKSPACE_ROOTS: workspace });
+  const store = new ConversationStore(":memory:");
+  const app = createApp(config, { store });
+  const port = await listen(app);
+  try {
+    const started = Date.now();
+    const res = await req(
+      `http://127.0.0.1:${port}/api/coding/options?directory=${encodeURIComponent(workspace)}`,
+      "GET",
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.data.models.length, 1);
+    assert.equal(res.data.models[0].id, "free-model");
+    assert.equal(modelCalls >= 2, true);
+    assert.equal(Date.now() - started >= 250, true);
+    assert.equal(res.text.includes("retry-pass"), false);
+  } finally {
+    await close(app);
+    store.close();
+    await close(fake);
+    if (oldFile === undefined) delete process.env.OPENCODE_SERVICE_FILE;
+    else process.env.OPENCODE_SERVICE_FILE = oldFile;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
