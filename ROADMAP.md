@@ -2,7 +2,19 @@
 
 Ordered milestones, dependencies and measurable acceptance criteria. Status is updated at each milestone; planned work is never presented as operational.
 
-## 1. Foundation, portability and repository intelligence — IN PROGRESS (this milestone)
+**Document roles:** this file defines intended milestones, dependencies and acceptance criteria. [CONTINUATION.md](CONTINUATION.md) records verified implementation state, actual test results and the next actionable task. [ARCHITECTURE.md](ARCHITECTURE.md) defines boundaries, registries, data model and invariants. [AGENTS.md](AGENTS.md) is the short entry point for coding agents.
+
+## Permanent requirements (apply to every milestone)
+
+1. **Complete Mission Control product vision** must be preserved across: Dashboard, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory relationships, Tools/plugins, Inbox, Calendar integrations (and optional verification). Every interface must reflect genuine capabilities and real application state; planned items are labelled planned.
+2. **Memory and context management is a dedicated subsystem:** scoped persistent memory, provenance, selective retrieval, context budgets, user inspection and editing, project isolation and safe recovery. Never send the entire memory store to every model.
+3. **Persistent task lifecycle + runtime reconciliation + interrupted-task recovery:** define persistent task states separately from actual process activity. Never confuse stored task state with a running process.
+4. **Budget enforcement across concurrent requests:** include estimated pending spending in flight, reconcile with reported usage on completion, and define explicit behaviour when pricing is unknown.
+5. **Untrusted content boundary:** external documents, tool responses and plugin content are untrusted data; they cannot override permissions or user instructions.
+6. **Ordering gates:** complete model management (milestone 3) before dependent verification (milestone 4) and multi-agent work (milestone 6); establish single-agent reliability before concurrent execution.
+7. **No Prompt Studio** or prompting-template subsystem.
+
+## 1. Foundation, portability and repository intelligence — COMPLETE (local verification; CI run awaits approved push)
 **Depends on:** nothing.
 
 **Scope**
@@ -53,6 +65,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 
 ## 3. Universal model management, provider integration and cost-aware routing — PARTIAL
 **Depends on:** milestones 1–2.
+**Hard gate:** milestones 4 (verification) and 6 (multi-agent) must not begin until this model-management milestone is complete.
 
 **Implemented foundations**
 - Separate persistent registries: providers/endpoints, models (enabled flag, capabilities, settings, tags, pricing, runtime), runtimes/deployment locations, routing rules, orchestration settings.
@@ -68,6 +81,9 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Cost-aware selection chooses among enabled models using recorded usage, pricing, and latency.
 - [ ] OpenAI-compatible, Anthropic and any additional adapter share contract tests for chat, usage and connection checks.
 - [ ] Real cloud provider connection verified with user-supplied credentials (not yet available in this environment).
+- [ ] Budgets enforced across concurrent requests: pending in-flight estimates are reserved/accounted for, reported usage reconciles after completion, and unknown pricing is handled explicitly (never silently treated as $0 while a limit is active).
+- [ ] Usage gauges (requests, tokens, latency, estimated cost, model breakdown) reflect real recorded and in-flight state.
+- [ ] Model/provider runtime availability, authentication, inference readiness and running state remain separate in API and UI.
 
 ## 4. Optional writer–checker verification — PLANNED (policy foundation exists)
 **Depends on:** milestone 3.
@@ -84,6 +100,7 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Private/project memory is filtered by `selectMemoryContext` before any remote reviewer prompt.
 - [ ] Verification result is persisted and shown with evidence and cost.
 - [ ] Automated tests cover enabled/disabled, local vs remote consent, privacy filtering, timeout and failure.
+- [ ] External documents, tool outputs and plugin content are treated as untrusted evidence and can never override permissions or user instructions.
 
 ## 5. Scoped memory, plugin management and unified Mission Control — PARTIAL
 **Depends on:** milestones 3–4.
@@ -93,16 +110,23 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - Tools/plugins/MCP registry with per-entry enabled/permissions/config; built-in toggles affect new coding sessions.
 - Mission Control UI with Dashboard, Chat, Coding Agent, Projects, Agents, Memory, Inbox, Settings; real inbox events; export/backup/restore.
 
-**Remaining acceptance criteria**
-- [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config.
-- [ ] Memory injection into agent prompts uses `selectMemoryContext` and records which memories were shared.
-- [ ] Visual relationship view only for real stored relationships (models ↔ agents ↔ tools ↔ projects ↔ memory).
-- [ ] Calendar/integration entries only from real configured integrations.
+**Remaining acceptance criteria — memory/context subsystem**
+- [ ] Provenance recorded and displayed for every memory (source/type/time; preserved through export/restore).
+- [ ] Selective retrieval ranks relevant memories per task (keywords/tags/project); it never sends the entire memory store to a model.
+- [ ] Context budgets are explicit per request (item/token limits) and applied by `selectMemoryContext` (budget parameter), with truncation decisions visible.
+- [ ] User can inspect, edit and delete memories and audit which memories were selected for a request.
+- [ ] Project isolation and remote-privacy rules are enforced in retrieval and covered by automated tests.
+- [ ] Memory data is included in backup/export/restore and remains recoverable; derived indexes are rebuildable.
+- [ ] Plugin/MCP runtime execution wired to agent tool loop with per-plugin permissions and config (tool/plugin content treated as untrusted).
+- [ ] Visual relationship view only for real stored relationships (models ↔ agents ↔ tools ↔ projects ↔ memory); no fabricated graph data.
+- [ ] Calendar/integration entries only from real configured integrations (no simulated calendar data).
+- [ ] Mission Control surfaces cover Dashboard, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory relationships, Tools, Inbox and calendar integrations; each shows genuine state or an explicit empty/planned state.
 - [ ] Full browser CRUD for runtimes, routing rules and verification policies; providers editing.
 - [ ] No Prompt Studio or prompting-template subsystem.
 
 ## 6. Controlled multi-agent execution — PLANNED
 **Depends on:** milestones 3–5.
+**Hard gate:** single-agent Coding Agent reliability (milestone 2) and model management (milestone 3) must be complete before concurrent execution.
 
 **Implemented foundations**
 - `maxParallelSessions` (default 1) enforced for coding sessions (HTTP 429).
@@ -115,8 +139,11 @@ Ordered milestones, dependencies and measurable acceptance criteria. Status is u
 - [ ] Parallel execution respects `maxParallelSessions`, per-session timeout, cancellation and isolated workspaces, with no cross-session file leaks.
 - [ ] Agent execution is permission-gated and audited; no browser-run arbitrary terminal without approval.
 - [ ] Automatic verification runs only when its policy is enabled.
-- [ ] Usage, cost and errors are recorded per agent/session; spending limit blocks new runs.
-- [ ] Automated integration tests demonstrate a multi-agent workflow end-to-end.
+- [ ] Usage, cost and errors are recorded per agent/session; spending limit blocks new runs, including pending concurrent spending and unknown-pricing handling.
+- [ ] Persistent task lifecycle states are defined and enforced separately from actual process/runtime state; stored task state is never displayed as live process activity.
+- [ ] Runtime reconciliation: after restart/backend disconnect, stored execution records are reconciled against actual backend activity; interrupted/orphaned tasks are surfaced for recovery (retry/resume, mark failed, or return to pending) and never silently completed.
+- [ ] Untrusted content (external documents, tool responses, plugin content) cannot override permissions or user instructions.
+- [ ] Automated integration tests demonstrate a multi-agent workflow end-to-end, including interrupted-task recovery.
 
 ## 7. Windows migration and measured local inference — PLANNED
 **Depends on:** milestones 1–6.

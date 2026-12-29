@@ -2,7 +2,7 @@
 
 Permanent instructions for coding agents working on ZenAgentic.
 
-**Start by reading [CONTINUATION.md](CONTINUATION.md)** for the verified current state, branch/commit, test results, limitations and next task. Then read only the sections you need:
+**Start by reading [CONTINUATION.md](CONTINUATION.md)** for the verified current state, branch/commit, test results, limitations and next task. [ROADMAP.md](ROADMAP.md) defines intended milestones and acceptance criteria; CONTINUATION.md records what is verified as implemented. Then read only the sections you need:
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system boundaries, registries, data model, invariants, accepted decisions.
 - [ROADMAP.md](ROADMAP.md) — ordered milestones, dependencies and acceptance criteria.

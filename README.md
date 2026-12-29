@@ -4,6 +4,8 @@ ZenAgentic is a lightweight, local-first **universal AI operating environment an
 
 It aims to support open-weight, abliterated, frontier, local, cloud and self-hosted GPU models as overlapping attributes, with independently configurable providers, models, runtimes, agents, tools/plugins and verification policies. **OpenCode is an important coding execution backend, not the entire product or a permanent dependency for every AI workflow.**
 
+**Product direction (complete Mission Control vision):** Dashboard and system status, Projects, Chat, Agents, Model management, Usage gauges, Local/Cloud controls, Task activity, Memory and relationships, Tools/plugins, Inbox, Calendar integrations (as real integrations mature), and optional independent Verification. Every surface must show genuine capabilities and real application state; planned surfaces are labelled planned and never populated with fabricated data. See [ARCHITECTURE.md](ARCHITECTURE.md) §1a and [ROADMAP.md](ROADMAP.md) for what is implemented versus planned.
+
 ## Documentation map
 
 - [CONTINUATION.md](CONTINUATION.md) — verified current state, tests, limitations and exact next task.
@@ -126,6 +128,7 @@ ZenAgentic/
 - No browser CRUD for runtimes/routing rules or provider editing (edit `.env` and restart).
 - No backup restore UI for the raw SQLite file (JSON restore is in the UI; SQLite restore is documented and offline).
 - No authentication on ZenAgentic; bind to `127.0.0.1` outside trusted networks.
+- Calendar integrations, real memory-relationship visualization, context budgets and runtime task reconciliation are planned, not implemented.
 - Visual browser testing is not automated (no headless browser installed).
 
 See [CONTINUATION.md](CONTINUATION.md) and [ROADMAP.md](ROADMAP.md) for details and next steps.

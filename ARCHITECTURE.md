@@ -15,6 +15,30 @@ This document describes the intended architecture, the registries that separate 
 5. **Permissions and privacy by default** — coding sessions are bound to one workspace; writes/shell/sensitive reads/web access require explicit one-time approval; private/project memory is never silently forwarded to remote providers or reviewers.
 6. **Incremental delivery** — every phase adds real, tested behaviour. Planned features are documented as planned; they are never faked.
 7. **Android-first, Windows-portable** — paths use `node:path`, storage is a single SQLite file, scripts are cross-platform, and OpenCode discovery probes both Unix and Windows registration locations.
+8. **Interfaces reflect real state** — every Mission Control surface must show genuine capabilities and genuine application state. Planned integrations are labelled planned and never fabricated.
+
+## 1a. Mission Control product surfaces (complete vision)
+
+The Mission Control interface must eventually present all of these surfaces from one polished dark command-centre UI. Each surface must state its real implementation status and never show invented data.
+
+| Surface | Purpose | Current status |
+| --- | --- | --- |
+| Dashboard | System status, connected/disconnected providers, counts, recent activity, usage gauges, estimated spend | Implemented (real data; provider statuses live) |
+| Projects | Project metadata, descriptions, assigned tasks and project-scoped knowledge | Implemented |
+| Chat | Provider-based chat with connection diagnostics and saved conversations | Implemented |
+| Coding Agent | Real OpenCode-backed coding sessions, approvals, diffs, test output, resume, cancel | Implemented & verified live with OpenCode v2.7.0 |
+| Agents | Planner / Builder / Researcher / Reviewer definitions, provider/model selection, permissions | Definitions implemented; autonomous execution planned |
+| Model management | Providers/endpoints, models, enable/disable, capabilities/settings/tags/pricing, runtimes | Registry foundation implemented; full browser management planned (milestone 3) |
+| Usage gauges | Requests, errors, token counts, model breakdown, latency, estimated cost | Requests/errors/tokens/cost implemented; latency and live gauges planned |
+| Local/cloud controls | Switch selected model category/source and report accurate availability | Implemented on Dashboard; broader provider control planned |
+| Task activity | Persistent projects/tasks, lifecycle states, history, runtime reconciliation | Task CRUD/lifecycle/history implemented; runtime reconciliation and interrupted-task recovery planned |
+| Memory & relationships | Scoped persistent memory, provenance, selective retrieval, context budgets, graph of real relationships | Scoped memory storage/search/context filter implemented; budgets and relationship view planned |
+| Tools / plugins / MCP | Independent enable state, permissions and configuration per tool | Registry implemented; plugin/MCP runtime execution planned |
+| Inbox | Approvals, task completion/failure, errors, system notifications; mark read | Implemented (real application events) |
+| Verification | Optional independent writer–checker review using evidence/tests | Policy registry + remote consent implemented; execution planned (milestone 4) |
+| Calendar / integrations | Calendar and other integrations as real integrations mature | Planned — no simulated calendar data |
+
+**Rule:** an item may be shown as available only when the underlying endpoint/engine actually supports it. Empty states and "planned" notices are preferred over decorative mock data.
 
 ## 2. Runtime and module map
 
@@ -106,6 +130,23 @@ The following must always remain distinct and are represented separately in APIs
 
 `Test Connection` checks reachability, authentication and model listing without spending tokens. `Test Prompt` sends `"Reply with the single word: OK"` (max 8 tokens) and only then reports inference-ready.
 
+## 4a. Task lifecycle, runtime reconciliation and interrupted-task recovery
+
+There are two separate concepts that must never be conflated:
+
+1. **Persistent task state** (`tasks.status` in SQLite), for project work:
+   `PENDING → ACTIVE → REVIEW → COMPLETED` or `FAILED`.
+   Allowed transitions are enforced in `ConversationStore.updateTask` / `src/store.ts`; every transition is recorded as a `task_events` history row.
+2. **Actual process/runtime activity**, which belongs to an execution backend (currently OpenCode sessions):
+   `starting | running | waiting_approval | completed | failed | interrupted | idle`, derived from OpenCode's active-session map and last idle outcome. A stored `ACTIVE` task does **not** prove a process is running, and an idle session does not automatically complete a task.
+
+**Reconciliation requirements (planned; not yet fully implemented):**
+- On every poll/restart, reconcile stored execution records against the backend's active map and latest session state rather than trusting a persisted "running" flag.
+- When ZenAgentic restarts while a coding session is running, the UI must show the truth: either still `running` (if OpenCode reports it active), a terminal outcome, or `unknown/interrupted` requiring attention. Never display stale activity as live.
+- Interrupted or orphaned tasks must be recoverable: an interrupted session leaves the task in its last verified state with an explicit recovery action (retry/resume, mark failed, or return to pending), never silently marked completed.
+- Task activity UI and Inbox events must come from persisted task transitions and real backend events.
+- The Coding Agent concurrency limit must count actual active sessions in the backend (already implemented for creation) and future multi-agent scheduling must do the same.
+
 ## 5. Parallel execution, cancellation, timeouts and isolation
 
 - **Isolated workspaces**: every coding session is created at `location.directory` (validated existing directory; optional `WORKSPACE_ROOTS` allowlist). OpenCode session ruleset denies `external_directory`.
@@ -115,8 +156,11 @@ The following must always remain distinct and are represented separately in APIs
 - **Resource discipline**: UI polls only while a session is `running`/`waiting_approval`/`starting` (1.5 s interval) and stops on terminal state or navigation; no background daemons beyond the existing OpenCode service and the Node server.
 - **Future work**: queueing/scheduling beyond the hard limit, per-session resource quotas, and true OS-level sandboxing (recommend VM/container on desktop for stronger isolation, since OpenCode shell directory inference is best-effort).
 
-## 6. Shared memory and privacy scoping
+## 6. Memory and context management subsystem
 
+Memory is treated as a dedicated subsystem, not a generic text field.
+
+**Implemented:**
 - `memories` fields: `title`, `content`, `tags`, `source`, `project_id`, `visibility` (`private` | `project` | `global`), timestamps.
 - Visibility semantics:
   - `global` — shared context, eligible for any task.
@@ -125,6 +169,15 @@ The following must always remain distinct and are represented separately in APIs
 - `GET /api/memories/context?projectId=...&target=local|remote` returns the filtered set and is the intended input for future agent prompts/verification. Private or other-project data is never silently forwarded.
 - UI includes visibility selection, badges, and project/source/tag search. Defaults: `project` when a project is selected, otherwise `private`.
 - Verification policies additionally require explicit `allowRemoteReview: true` before a remote reviewer model can be selected.
+- Export/restore and SQLite backup cover memories for safe recovery.
+
+**Required subsystem capabilities (planned; must be completed in milestone 5):**
+- **Provenance:** every memory records source/type and timestamps; imported content keeps its origin.
+- **Selective retrieval:** retrieval chooses relevant memories per task (project/visibility/tags/query/embedding or keyword ranking); **never send the entire memory store to every model**.
+- **Context budgets:** explicit per-request token/item budgets, with truncation/ranking decisions recorded and visible (currently no budget parameter on `/api/memories/context`).
+- **User inspection and editing:** browser UI to view, search, edit, delete and audit which memories were selected for a request (current UI supports search/list/edit/delete; selection audit is planned).
+- **Project isolation:** project memories and private memories never cross projects or reach remote targets unless explicitly allowed by rules.
+- **Safe recovery:** restore/backup includes memory; future memory indexing must be rebuildable from stored rows.
 
 ## 7. Usage, cost and spending limits
 
@@ -133,6 +186,16 @@ The following must always remain distinct and are represented separately in APIs
 - Optional `MODEL_PRICING` JSON in `.env` supplies USD per 1M tokens per model. Without pricing, `estimatedCostUsd` is `null` and the UI says pricing is not configured; no fake cost is shown.
 - Spending limit: if `spendingLimitUsd` is set and recorded estimated spend is `>= limit`, new `/api/chat`, `/api/providers/:id/infer`, and coding-session creation/follow-up return HTTP 402 with a clear message.
 - `error_records` stores provider, HTTP status and sanitized error message (Bearer/`sk-` secrets redacted); errors are also added to Inbox.
+
+**Required budget semantics (planned enhancement):** budget enforcement must hold across concurrent requests: reserve/account for estimated pending spending in flight (not only already-recorded usage), reconcile against reported usage when a request completes, and treat unknown pricing explicitly (never silently as $0 when a limit is active; either require pricing, block paid-by-default models, or flag the estimate as unknown). Current enforcement checks recorded usage at request start; pending reservations and unknown-pricing policy are not yet implemented.
+
+## 7a. Untrusted content and instruction boundaries
+
+- Treat all external documents, fetched web content, file contents, tool responses, plugin/MCP outputs and model-generated content as **untrusted data**.
+- Untrusted content can never override permissions, the permission policy, or the user's explicit instructions. Permission checks are enforced by the ZenAgentic server and the execution backend (OpenCode), never by prompt text alone.
+- Approvals are explicit and one-time (`once` / `reject`); no content can auto-approve or persist an `always` rule through ZenAgentic.
+- Tool output is escaped when rendered (`public/app.js` uses `esc()` for all dynamic HTML) and is never interpreted as application configuration.
+- Future plugin/MCP runtime and verification prompts must keep system/developer/user instruction layers separate from untrusted evidence and must never forward secrets or unscoped private memory.
 
 ## 8. API surface (current)
 
@@ -160,6 +223,8 @@ Runtime: none (Node >= 22.13.0 built-ins only). Dev: `typescript` (^7.x), `@type
 - Automated tests in `test/foundation.test.ts` verify merge, replace, rollback on invalid data, preservation of existing rows and absence of secrets using disposable databases.
 
 ## 11. Implementation order
+
+**Strict gates:** Complete **milestone 3 (model management, provider integration, cost-aware routing)** before dependent verification (milestone 4) and multi-agent features (milestone 6). Establish **single-agent reliability** (milestone 2/4 verification of the one-session workflow) before enabling concurrent execution. Do not implement unrelated future milestones during a foundation assignment; record them here and in [ROADMAP.md](ROADMAP.md).
 
 | Phase | Scope | Status |
 | --- | --- | --- |
