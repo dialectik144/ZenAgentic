@@ -117,6 +117,15 @@ Status labels for each requirement come from the authoritative matrix in [ARCHIT
 
 **Implemented (manual coding-session review)**: deterministic `test`/`typecheck`/`lint` checks first + diff snapshot, explicit-only independent reviewer resolved from an enabled policy (no reviewer = plain message), evidence-required JSON findings, rejection of failed-check contradiction, persisted review state/usage (`test/review.test.ts`, schema v5).
 
+**Phase 1 — verification & execution integrity (2026-12-30, implemented):** trustworthy completion and evidence handling across task creation, execution parking, PATCH completion, task review, and work-stage summaries (`test/verification-integrity.test.ts`, `test/work-stages.test.ts`):
+- [x] Stored-contract completion rule: same-request contract downgrade (checks/success condition/agent) + COMPLETED rejected and audit-logged; two-step user corrections preserved.
+- [x] Evidence freshness re-established at final acceptance (live diff vs recorded snapshot); stale/unavailable blocks completion.
+- [x] Task reviewer verdicts bound to contract+policy (`taskContractFingerprint`); contract drift or unbound/legacy verdicts do not satisfy an assigned reviewer; gate and summary share one outcome interpretation.
+- [x] Delayed reviewer responses superseded by newer checks/reviews/artifact changes are discarded (409), never overwriting newer evidence.
+- [x] Create-as-COMPLETED blocked with stated checks, proposed clarification, or an enabled assigned reviewer policy.
+- [x] No memory proposal from an unverified REVIEW park; proposals only on completion transitions, with verification state in provenance/summary.
+- [ ] Next in this phase family: failure classification + progress/loop detection with bounded retry policy (Phase 2), then context/memory integrity (Phase 3).
+
 **Remaining acceptance criteria**
 - [ ] General `POST /api/verify` runs a separate reviewer model against arbitrary task statement/code/evidence/test results (manual coding-session review exists; automatic trigger paths do not).
 - [ ] Reviewer model must differ from the producing model; no frontier model is required by default.

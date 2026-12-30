@@ -27,6 +27,50 @@ async function close(server: ReturnType<typeof createServer>): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
+// Fake OpenCode for completion-freshness: recorded check snapshots in these
+// fixtures pair with this diff, mirroring evidence recorded from a real
+// OpenCode session at checks time.
+async function startFakeOpenCode(initialDiff: unknown) {
+  let diff = initialDiff;
+  const server = createServer((request, response) => {
+    const path = new URL(request.url ?? "/", "http://localhost").pathname;
+    if (path === "/api/info" || /^\/api\/session\/[^/]+\/diff$/.test(path)) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(path === "/api/info" ? { version: "fake" } : { data: diff }));
+      return;
+    }
+    response.writeHead(404).end("{}");
+  });
+  const port = await listen(server);
+  return {
+    url: `http://127.0.0.1:${port}`,
+    setDiff: (d: unknown) => {
+      diff = d;
+    },
+    server,
+    close: () => close(server),
+  };
+}
+
+function useFakeOpenCode(url: string) {
+  const saved = {
+    url: process.env.OPENCODE_SERVER_URL,
+    password: process.env.OPENCODE_PASSWORD,
+    file: process.env.OPENCODE_SERVICE_FILE,
+  };
+  process.env.OPENCODE_SERVER_URL = url;
+  process.env.OPENCODE_PASSWORD = "fixture-password";
+  delete process.env.OPENCODE_SERVICE_FILE;
+  return () => {
+    if (saved.url === undefined) delete process.env.OPENCODE_SERVER_URL;
+    else process.env.OPENCODE_SERVER_URL = saved.url;
+    if (saved.password === undefined) delete process.env.OPENCODE_PASSWORD;
+    else process.env.OPENCODE_PASSWORD = saved.password;
+    if (saved.file === undefined) delete process.env.OPENCODE_SERVICE_FILE;
+    else process.env.OPENCODE_SERVICE_FILE = saved.file;
+  };
+}
+
 async function req(base: string, method: string, path: string, body?: unknown) {
   const res = await fetch(`${base}${path}`, {
     method,
@@ -59,6 +103,8 @@ function checkResult(script: "test" | "typecheck" | "lint", status: "passed" | "
 }
 
 test("closed-loop (fixture API): stated checks gate verified completion; blocked attempts are audit-logged", async () => {
+  const fakeOpenCode = await startFakeOpenCode([]);
+  const restoreOpenCodeEnv = useFakeOpenCode(fakeOpenCode.url);
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-closedloop-"));
   const config = loadConfig({ DATA_DIR: join(dir, "data") });
   const store = new ConversationStore(":memory:");
@@ -157,12 +203,16 @@ test("closed-loop (fixture API): stated checks gate verified completion; blocked
     assert.equal(listed.execution?.status, "completed");
   } finally {
     await close(appServer);
+    await fakeOpenCode.close();
+    restoreOpenCodeEnv();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test("closed-loop (fixture API): a session that altered test files cannot satisfy the verified-completion gate", async () => {
+  const fakeOpenCode = await startFakeOpenCode([]);
+  const restoreOpenCodeEnv = useFakeOpenCode(fakeOpenCode.url);
   const dir = mkdtempSync(join(tmpdir(), "zenagentic-closedloop-testgate-"));
   const config = loadConfig({ DATA_DIR: join(dir, "data") });
   const store = new ConversationStore(":memory:");
@@ -220,6 +270,7 @@ test("closed-loop (fixture API): a session that altered test files cannot satisf
     assert.ok(afterBlock.data.history.some((h: any) => h.type === "completion_blocked"));
 
     // A session that only changed source files still verifies normally.
+    fakeOpenCode.setDiff([{ file: "src/math.js", status: "modified", additions: 1, deletions: 1, patch: "" }]);
     store.updateCodingSession(session.id, {
       review: reviewWith([
         { file: "src/math.js", status: "modified", additions: 1, deletions: 1, patch: "" },
@@ -230,6 +281,8 @@ test("closed-loop (fixture API): a session that altered test files cannot satisf
     assert.equal(completed.data.verification, "verified");
   } finally {
     await close(appServer);
+    await fakeOpenCode.close();
+    restoreOpenCodeEnv();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }

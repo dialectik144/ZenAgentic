@@ -2956,6 +2956,86 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  /** Fingerprint binding a task reviewer verdict to the exact contract + policy it evaluated. */
+  function taskContractFingerprint(
+    contract: { goal: string; successCondition: string; successChecks: readonly string[] },
+    policyId: string,
+  ): string {
+    return createHash("sha256")
+      .update(JSON.stringify([contract.goal, contract.successCondition, [...contract.successChecks], policyId]), "utf8")
+      .digest("hex");
+  }
+
+  function taskReviewFingerprint(task: Task, policyId: string): string {
+    return taskContractFingerprint(
+      {
+        goal: task.title + (task.description ? ` — ${task.description}` : ""),
+        successCondition: task.successCondition,
+        successChecks: task.successChecks,
+      },
+      policyId,
+    );
+  }
+
+  /**
+   * Single interpretation of a stored model-review verdict for an assigned
+   * (required) reviewer policy, shared by the completion gate and the
+   * work-stages summary so the two can never disagree. A verdict counts
+   * only when it is complete, zero-issue, from the assigned policy, and
+   * bound (by fingerprint) to the current task contract.
+   */
+  function reviewerGateOutcome(
+    mr: NonNullable<CodingReviewState["modelReview"]> | null,
+    assignedEnabledPolicy: { id: string; name: string } | null,
+    expectedFingerprint: string | null,
+  ): { state: "passed" | "failed" | "inconclusive" | "not_run" | "unavailable"; passed: boolean; detail: string } {
+    if (!mr) {
+      return assignedEnabledPolicy
+        ? { state: "not_run", passed: false, detail: "no independent model review has run yet" }
+        : { state: "unavailable", passed: false, detail: "no independent reviewer is assigned" };
+    }
+    if (mr.status !== "complete") {
+      return {
+        state: "inconclusive",
+        passed: false,
+        detail: `the independent model review is ${mr.status}${mr.error ? ` (${mr.error})` : ""}`,
+      };
+    }
+    if (assignedEnabledPolicy && mr.policyId !== assignedEnabledPolicy.id) {
+      return {
+        state: "failed",
+        passed: false,
+        detail: `the stored review used a different policy ("${mr.policyName}") than the assigned "${assignedEnabledPolicy.name}"`,
+      };
+    }
+    if (assignedEnabledPolicy && expectedFingerprint) {
+      if (!mr.taskContractFingerprint) {
+        return {
+          state: "failed",
+          passed: false,
+          detail:
+            "the stored review was not bound to this task contract (it ran outside the task or predates evidence binding) — re-request the reviewer from the task History",
+        };
+      }
+      if (mr.taskContractFingerprint !== expectedFingerprint) {
+        return {
+          state: "failed",
+          passed: false,
+          detail:
+            "the task contract changed since the stored review ran, so its verdict no longer applies — re-request the reviewer from the task History against the current contract",
+        };
+      }
+    }
+    if (mr.issues.length > 0) {
+      return {
+        state: "failed",
+        passed: false,
+        detail: `the reviewer reported ${mr.issues.length} issue(s)`,
+      };
+    }
+    return { state: "passed", passed: true, detail: "" };
+  }
+
   /**
    * Observable work stages for a task, derived on read from records that
    * already exist (linked coding session, deterministic checks, reviewer
@@ -3016,31 +3096,28 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       agent?.verificationPolicyId ? store.getVerificationPolicy(agent.verificationPolicyId) : null;
     const assignedEnabledPolicy = assignedPolicy?.enabled ? assignedPolicy : null;
     const mr = session?.review?.modelReview ?? null;
-    type ReviewerState = "passed" | "failed" | "inconclusive" | "not_run" | "unavailable";
-    let reviewerState: ReviewerState;
+    const reviewerOutcome = reviewerGateOutcome(
+      mr,
+      assignedEnabledPolicy,
+      assignedEnabledPolicy ? taskReviewFingerprint(task, assignedEnabledPolicy.id) : null,
+    );
+    const reviewerState = reviewerOutcome.state;
     let reviewerSummary: string;
-    if (mr) {
-      if (mr.status === "complete" && mr.issues.length === 0 && (!assignedEnabledPolicy || mr.policyId === assignedEnabledPolicy.id)) {
-        reviewerState = "passed";
-        reviewerSummary = `Independent reviewer passed via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}) with zero issues.`;
-      } else if (mr.status === "complete" && assignedEnabledPolicy && mr.policyId !== assignedEnabledPolicy.id) {
-        reviewerState = "failed";
-        reviewerSummary = `Stored review used a different policy ("${mr.policyName}") than the assigned "${assignedEnabledPolicy.name}" — it does not count for this agent.`;
-      } else if (mr.status === "complete") {
-        reviewerState = "failed";
-        reviewerSummary = `Independent reviewer reported ${mr.issues.length} issue(s) via policy "${mr.policyName}".`;
-      } else {
-        reviewerState = "inconclusive";
-        reviewerSummary = `Independent review was inconclusive (${mr.status}${mr.error ? `: ${mr.error}` : ""}) via policy "${mr.policyName}" — it proves nothing either way.`;
-      }
-      if (!assignedEnabledPolicy && reviewerState === "passed") {
+    if (mr && reviewerState === "passed") {
+      reviewerSummary = `Independent reviewer passed via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}) with zero issues.`;
+      if (!assignedEnabledPolicy) {
         reviewerSummary += " This agent has no assigned reviewer policy, so the review was voluntary and is not required to complete.";
       }
+    } else if (mr && reviewerState === "inconclusive") {
+      reviewerSummary = `Independent review was inconclusive (${mr.status}${mr.error ? `: ${mr.error}` : ""}) via policy "${mr.policyName}" — it proves nothing either way.`;
+    } else if (mr && reviewerState === "failed") {
+      reviewerSummary =
+        mr.status === "complete" && mr.issues.length === 0
+          ? `Stored review does not count for this task: ${reviewerOutcome.detail}.`
+          : `Independent reviewer reported ${mr.issues.length} issue(s) via policy "${mr.policyName}".`;
     } else if (assignedEnabledPolicy) {
-      reviewerState = "not_run";
       reviewerSummary = `An independent reviewer is assigned (policy "${assignedEnabledPolicy.name}") but has not run yet; completion stays blocked until it passes with zero issues.`;
     } else {
-      reviewerState = "unavailable";
       reviewerSummary = agent
         ? "No reviewer policy is assigned to this agent — independent model review is unavailable (optional; deterministic checks still apply when stated)."
         : "No agent is assigned, so no independent reviewer is available.";
@@ -3122,7 +3199,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           createdAt: memoryProposal.createdAt,
           summary:
             memoryProposal.status === "proposed"
-              ? `Proposed memory "${memoryProposal.title}" derived from this task's recorded outcome (source ${memoryProposal.source}, ${memoryProposal.createdAt}). It is saved only as an inactive proposal until you approve it in Memory — it is not used for retrieval and your original notes/history are unchanged.`
+              ? `Proposed memory "${memoryProposal.title}" derived from this task's recorded outcome (source ${memoryProposal.source}, ${memoryProposal.createdAt}; task verification: ${verification.state}). It is saved only as an inactive proposal until you approve it in Memory — it is not used for retrieval and your original notes/history are unchanged.`
               : `Memory "${memoryProposal.title}" from this task was approved by you (source ${memoryProposal.source}, ${memoryProposal.createdAt}) and is now active saved knowledge.`,
         }
       : { state: "none" as const, title: null, source: null, createdAt: null, summary: null };
@@ -3253,11 +3330,36 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       }
       status = body.status;
     }
+    const clarification = assessTaskClarification({
+      title,
+      description,
+      successCondition,
+      successChecks,
+      hasParent: Boolean(parent),
+    });
     if (status === "COMPLETED" && successChecks.length > 0) {
       throw new ProviderError(
         `Cannot create a task as COMPLETED with stated success checks (${successChecks.join(", ")}): success is unverified until those checks have run and passed on a linked coding session.`,
         400,
       );
+    }
+    if (status === "COMPLETED") {
+      if (clarification.status === "proposed") {
+        throw new ProviderError(
+          "Cannot create a task as COMPLETED while its contract is only proposed: clarify and approve the contract first.",
+          400,
+        );
+      }
+      const createAgent = agentId ? store.getAgent(agentId) : null;
+      const createPolicy = createAgent?.verificationPolicyId
+        ? store.getVerificationPolicy(createAgent.verificationPolicyId)
+        : null;
+      if (createAgent && createPolicy?.enabled) {
+        throw new ProviderError(
+          `Cannot create a task as COMPLETED when its agent has an enabled verification policy ("${createPolicy.name}"): no reviewer evidence can exist before a run.`,
+          400,
+        );
+      }
     }
     const handoff = getString(body, "handoff", { max: 20000 }) ?? "";
     const requestedBudget = getNumberField(body, "budgetLimitUsd", {
@@ -3319,13 +3421,6 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
       }
     }
-    const clarification = assessTaskClarification({
-      title,
-      description,
-      successCondition,
-      successChecks,
-      hasParent: Boolean(parent),
-    });
     try {
       const created = store.createTask({
         title,
@@ -3497,7 +3592,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           ? "This task's agent has a verification policy: run deterministic checks and request the independent reviewer in History before completing."
           : `Stated success checks (${current.successChecks.join(", ")}) must run and pass in Coding Agent before this task can be marked completed.`,
       );
-      proposeMemoryFromTask(store.getTask(taskId) ?? current);
+      // No memory proposal from a parked, unverified result: an unverified
+      // outcome must not enter future context as a lesson. A proposal is
+      // created on the actual completion transition (PATCH gate re-checks
+      // evidence there), where its provenance can state the verified state.
       return true;
     }
     const result = store.updateTask(taskId, { ...fields, status: "COMPLETED" });
@@ -6788,10 +6886,44 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         // Verified-completion gate: a task with stated success checks may only
         // be marked COMPLETED when every stated check has a recorded pass on
         // its linked coding session. Blocked attempts are audit-logged.
+        // The contract being completed against is the one already stored:
+        // changing checks/success condition/agent AND completing in the same
+        // request is rejected, so evidence gathered under the old contract
+        // can never silently satisfy a downgraded one. Legitimate corrections
+        // still work in two steps (change recorded in History, then complete
+        // under the new contract with evidence for it).
         if (changes.status === "COMPLETED") {
           const current = store.getTask(id);
           if (current) {
+            const blockCompletion = (message: string): never => {
+              try {
+                store.addTaskEvent(id, "completion_blocked", message);
+              } catch {
+                /* audit logging must not mask the rejection */
+              }
+              throw new ProviderError(message, 400);
+            };
+            const changedContractFields: string[] = [];
+            if (
+              patchSuccessChecks !== undefined &&
+              (patchSuccessChecks.length !== current.successChecks.length ||
+                patchSuccessChecks.some((c, i) => c !== current.successChecks[i]))
+            ) {
+              changedContractFields.push("successChecks");
+            }
+            if (changes.successCondition !== undefined && changes.successCondition !== current.successCondition) {
+              changedContractFields.push("successCondition");
+            }
+            if (changes.agentId !== undefined && changes.agentId !== current.agentId) {
+              changedContractFields.push("agentId");
+            }
+            if (changedContractFields.length > 0) {
+              blockCompletion(
+                `Cannot mark completed in the same request that changes the task contract (${changedContractFields.join(", ")}): apply the contract change first (it is recorded in History as a user correction), then complete once evidence satisfies the current contract.`,
+              );
+            }
             const effectiveChecks = patchSuccessChecks ?? current.successChecks;
+            let checksVerified = false;
             if (effectiveChecks.length > 0) {
               const summary = summarizeTaskVerification({
                 successChecks: effectiveChecks,
@@ -6808,46 +6940,61 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
                     : summary.checksStatus === "none"
                       ? "no deterministic checks were available in the workspace"
                       : "the stated checks have not run on a linked coding session yet";
-                const message = `Cannot mark completed: success is unverified — ${detail}. Run the stated checks in Coding Agent first.`;
-                try {
-                  store.addTaskEvent(id, "completion_blocked", message);
-                } catch {
-                  /* audit logging must not mask the rejection */
-                }
-                throw new ProviderError(message, 400);
+                blockCompletion(
+                  `Cannot mark completed: success is unverified — ${detail}. Run the stated checks in Coding Agent first.`,
+                );
               }
+              checksVerified = true;
             }
             // Independent-reviewer gate (opt-in via the agent's assigned
-            // verification policy): a reviewer pass with zero issues is
-            // required; missing/invalid/failed reviews keep the task
+            // verification policy): a reviewer pass with zero issues, from
+            // that exact policy and bound to the current contract, is
+            // required; missing/invalid/failed/unbound reviews keep the task
             // unverified. Agents without an assigned enabled policy are
             // unaffected (reviewer use stays optional there).
             const gateAgent = current.agentId ? store.getAgent(current.agentId) : null;
             const gatePolicy = gateAgent?.verificationPolicyId
               ? store.getVerificationPolicy(gateAgent.verificationPolicyId)
               : null;
-            if (gateAgent && gatePolicy?.enabled) {
+            const reviewerRequired = Boolean(gateAgent && gatePolicy?.enabled);
+            let reviewerPassed = false;
+            if (reviewerRequired && gatePolicy) {
               const session = current.executionSessionId
                 ? store.getCodingSession(current.executionSessionId)
                 : null;
               const mr = session?.review?.modelReview ?? null;
-              const reviewerPassed =
-                mr?.status === "complete" && mr.policyId === gatePolicy.id && mr.issues.length === 0;
+              const outcome = reviewerGateOutcome(mr, gatePolicy, taskReviewFingerprint(current, gatePolicy.id));
+              reviewerPassed = outcome.passed;
               if (!reviewerPassed) {
-                const detail = !mr
-                  ? "no independent model review has run yet"
-                  : mr.status !== "complete"
-                    ? `the independent model review is ${mr.status}${mr.error ? ` (${mr.error})` : ""}`
-                    : mr.policyId !== gatePolicy.id
-                      ? `the stored review used a different policy ("${mr.policyName}") than the assigned "${gatePolicy.name}"`
-                      : `the reviewer reported ${mr.issues.length} issue(s)`;
-                const message = `Cannot mark completed: independent review has not passed — ${detail}. Request the reviewer from the task History (deterministic checks remain authoritative).`;
+                blockCompletion(
+                  `Cannot mark completed: independent review has not passed — ${outcome.detail}. Request the reviewer from the task History (deterministic checks remain authoritative).`,
+                );
+              }
+            }
+            // Freshness at final acceptance: evidence relied upon above was
+            // recorded against a diff snapshot. Re-establish that the live
+            // artifact still matches that snapshot now; a stale or
+            // unavailable diff can never satisfy current requirements.
+            if ((checksVerified || reviewerPassed) && current.executionSessionId) {
+              const session = store.getCodingSession(current.executionSessionId);
+              if (session?.review?.checksRanAt) {
+                let liveDiff: Awaited<ReturnType<typeof currentReviewDiff>> | null = null;
+                let freshnessError = "";
                 try {
-                  store.addTaskEvent(id, "completion_blocked", message);
-                } catch {
-                  /* audit logging must not mask the rejection */
+                  const client = await requireAppOpenCodeClient();
+                  liveDiff = await currentReviewDiff(client, current.executionSessionId);
+                } catch (err) {
+                  freshnessError = err instanceof Error ? err.message : String(err);
                 }
-                throw new ProviderError(message, 400);
+                if (!liveDiff) {
+                  blockCompletion(
+                    `Cannot mark completed: evidence freshness is unavailable — the live diff could not be re-checked (${freshnessError.slice(0, 200)}). Re-run the stated checks in Coding Agent first.`,
+                  );
+                } else if (!diffSnapshotsMatch(liveDiff, session.review.changedFiles)) {
+                  blockCompletion(
+                    "Cannot mark completed: evidence is stale — the changed files differ from the snapshot the recorded checks/review ran on. Re-run the stated checks (and reviewer, if assigned) in Coding Agent first.",
+                  );
+                }
               }
             }
           }
@@ -8538,6 +8685,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (!selection.configured) {
         throw new ProviderError(selection.message, 400);
       }
+      // Bind the verdict to the exact task contract + policy evaluated, so
+      // completion later can tell a contract drift since the review.
+      const boundFingerprint = opts.taskContract
+        ? taskContractFingerprint(opts.taskContract, selection.policyId)
+        : undefined;
+      const fingerprintField = boundFingerprint ? { taskContractFingerprint: boundFingerprint } : {};
       const client = await requireAppOpenCodeClient();
       const currentDiff = await currentReviewDiff(client, id);
       if (!diffSnapshotsMatch(currentDiff, review.changedFiles)) {
@@ -8628,6 +8781,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             usage: result.usage,
             estimatedCostUsd: estimateCostFromPrice(result.usage, price),
             latencyMs,
+            ...fingerprintField,
           };
         } else if (
           reviewContradictsChecks(parsed.summary, parsed.issues, review.checksStatus)
@@ -8649,6 +8803,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             usage: result.usage,
             estimatedCostUsd: estimateCostFromPrice(result.usage, price),
             latencyMs,
+            ...fingerprintField,
           };
         } else {
           modelReview = {
@@ -8667,6 +8822,46 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             usage: result.usage,
             estimatedCostUsd: estimateCostFromPrice(result.usage, price),
             latencyMs,
+            ...fingerprintField,
+          };
+        }
+        // Concurrency guard: evidence may have been superseded while the
+        // reviewer call was in flight (checks re-run, a newer review, or
+        // the artifact changed). Never overwrite newer evidence with a
+        // verdict computed against the old snapshot — discard it instead.
+        const snapshotSuperseded = (): string | null => {
+          const current = store.getCodingSession(id);
+          if (!current?.review) return "the coding session evidence disappeared while the review was in progress";
+          if (current.review.checksRanAt !== review.checksRanAt) {
+            return "deterministic checks were re-run while the review was in progress";
+          }
+          const currentMr = current.review.modelReview;
+          if (currentMr && currentMr.requestedAt > requestedAt) {
+            return "a newer review superseded this one while it was in progress";
+          }
+          return null;
+        };
+        let staleReason = snapshotSuperseded();
+        if (!staleReason) {
+          try {
+            const liveDiff = await currentReviewDiff(client, id);
+            if (!diffSnapshotsMatch(liveDiff, review.changedFiles)) {
+              staleReason = "the changed files differ from the snapshot this review evaluated";
+            }
+          } catch {
+            staleReason = "the live diff could not be re-checked after the review";
+          }
+        }
+        if (staleReason) {
+          const currentStored = store.getCodingSession(id) ?? stored;
+          return {
+            status: 409,
+            body: {
+              error: `Review discarded: ${staleReason}. Its verdict was not saved or applied; re-run deterministic checks and request a new review.`,
+              review: currentStored.review,
+              session: publicSessionWithReview(currentStored),
+              reviewer: publicReviewerView(selection),
+            },
           };
         }
         const nextReview: CodingReviewState = {
@@ -8705,13 +8900,26 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           rawReport: "",
           error: clean,
           latencyMs: Date.now() - startedAt,
+          ...fingerprintField,
         };
-        const nextReview: CodingReviewState = {
-          ...review,
-          modelReview,
-          updatedAt: failedAt,
-        };
-        const updated = store.updateCodingSession(id, { review: nextReview }) ?? stored;
+        // Same supersede guard as the success path: a delayed failure must
+        // not overwrite evidence recorded after this review started.
+        const currentForFailure = store.getCodingSession(id);
+        const supersededFailure =
+          !currentForFailure?.review ||
+          currentForFailure.review.checksRanAt !== review.checksRanAt ||
+          (currentForFailure.review.modelReview !== null &&
+            currentForFailure.review.modelReview.requestedAt > requestedAt);
+        const nextReview: CodingReviewState = supersededFailure
+          ? (currentForFailure?.review ?? review)
+          : {
+              ...review,
+              modelReview,
+              updatedAt: failedAt,
+            };
+        const updated = supersededFailure
+          ? (currentForFailure ?? stored)
+          : (store.updateCodingSession(id, { review: nextReview }) ?? stored);
         return {
           status: 502,
           body: {
@@ -8772,14 +8980,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           successChecks: task.successChecks,
         },
       });
-      const body = result.body as { review?: CodingReviewState };
+      const body = result.body as { review?: CodingReviewState; error?: string };
       const mr = body.review?.modelReview;
       store.addTaskEvent(
         task.id,
         "model_review",
-        mr
-          ? `Independent model review ${mr.status} via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}): ${mr.issues.length} issue(s). ${mr.summary || mr.error || ""}`.slice(0, 500)
-          : "Independent model review requested.",
+        result.status === 409
+          ? `Independent model review discarded (stale evidence): ${body.error ?? "evidence changed during review"}`.slice(0, 500)
+          : mr
+            ? `Independent model review ${mr.status} via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}): ${mr.issues.length} issue(s). ${mr.summary || mr.error || ""}`.slice(0, 500)
+            : "Independent model review requested.",
       );
       sendJson(res, result.status, { ...(result.body as Record<string, unknown>), taskId: task.id });
       return;

@@ -61,6 +61,8 @@ export interface ModelReviewResult {
   };
   estimatedCostUsd?: number | null;
   latencyMs?: number | null;
+  /** Binding to the task contract + policy this verdict evaluated (task reviews only; absent for direct coding-session reviews and legacy records). */
+  taskContractFingerprint?: string;
 }
 
 export interface CodingReviewState {
