@@ -5,9 +5,15 @@ Last updated: 2026-12-30
 ## Verified current state
 
 - **Branch:** `master`
-- **HEAD:** `008e057` (Phase 4b caching) at the start of the latest pass; the Phase 5 commit below supersedes it. A full agent-system audit was written to `audit/AGENT_SYSTEM_AUDIT_2026-12-30.md` and remains **uncommitted on disk, parked for later review per user instruction** — do not commit it with unrelated work without checking.
+- **HEAD:** `1301567` (Phase 5 evaluation+rollback) at the start of the latest pass; the final audit commit below supersedes it. The full agent-system audit at `audit/AGENT_SYSTEM_AUDIT_2026-12-30.md` was finalised and committed this pass at the user's request (it replaces the earlier parked draft; historical audits remain untouched).
 - **GitHub/CI state:** GitHub Actions run **`52613313315` on `f4e40ab`: SUCCESS, 6/6**, **`52614637028` on `eedb879`: SUCCESS, 6/6**, and **`52650809038` on `4248e26`: SUCCESS, 6/6** (Ubuntu + Windows × Node 22/24/26). Green CI verifies the automated suite on hosted runners only — it does **not** verify physical Windows 11 execution, live browser/accessibility rendering, live Windows OpenCode discovery, or real Windows `.cmd`/`.bat` MCP launch, none of which is claimed.
 - **Running process:** ZenAgentic was restarted at the user's request for browser testing at `http://127.0.0.1:3000/` (same port/data dir; OpenCode untouched) and currently serves the `4248e26` build; restart onto the verification-integrity build to exercise the new gate. `PLAYBOOK_DIR` is not configured in it (`configured:false`).
+
+## Final agent-system audit (2026-12-30, post-implementation)
+
+- **Scope:** audited the full 23-section direction at `1301567` after Phases 1–5: per-area status matrix (§5–§17), all 26 evaluation scenarios re-mapped, plus audit of risks introduced by the new phases themselves (stall false-positives on long tool calls, bounded cache staleness, chat-omission labelling, fingerprint strictness for direct-session reviews, rollback first-occurrence edge, classifier brittleness). Full report: `audit/AGENT_SYSTEM_AUDIT_2026-12-30.md` (the previously parked draft is superseded by this final version; committed now at user request).
+- **Headline:** verification integrity, tree budgets, typed failures/stall guard, bounded+labelled context/memory, coding latency, TTL caches, and evaluation/rollback learning loop are fixture-proven; honestly remaining — reviewer≠producer model separation, contract old-value preservation, project budget scope, difficulty-adjusted routing, derived metrics (cost per verified success etc.), adopted-lesson outcome tracking, `POST /api/verify`/auto-triggers (planned). No score awarded; false-completion/false-acceptance rates remain unreported (no ground truth).
+- **Checks:** `npm test` rerun this pass **183/183 pass**; CI run `52704289167` green on `1301567` (6/6). No code changed by this audit (docs only); live provider/Windows/browser paths remain unverified as recorded in the audit.
 
 ## Phase 5: playbook proposal evaluation + rollback (2026-12-30)
 
