@@ -18,6 +18,16 @@ export class BudgetTracker {
     return total;
   }
 
+  /** In-flight reservations summed over a task tree (task + ancestors/siblings given as ids). */
+  pendingForTasks(taskIds: Iterable<string>): number {
+    const ids = new Set(taskIds);
+    let total = 0;
+    for (const item of this.pending.values()) {
+      if (item.taskId !== null && ids.has(item.taskId)) total += item.amountUsd;
+    }
+    return total;
+  }
+
   pendingCount(): number {
     return this.pending.size;
   }
@@ -63,6 +73,13 @@ export interface BudgetCheckInput {
   tracker: BudgetTracker;
   usage: { totalCostUsd: number | null; unknownCostRequests: number };
   taskUsage?: { totalCostUsd: number | null; unknownCostRequests: number } | null;
+  /**
+   * Task-tree ids (task + ancestors) whose in-flight reservations count
+   * against this task's limit. When given, `taskUsage` must already be the
+   * tree-aggregated recorded usage for the same ids, so a parent allowance
+   * cannot be multiplied across siblings.
+   */
+  taskIds?: string[] | null;
   settings: { spendingLimitUsd: number | null; perTaskSpendingLimitUsd: number | null };
   /** Pre-flight estimate in USD, or null when pricing is unknown. */
   reservedUsd: number | null;
@@ -82,7 +99,8 @@ export function checkBudgetOrThrow(input: BudgetCheckInput): {
 } {
   const { tracker, usage, settings } = input;
   const aggregateActive = settings.spendingLimitUsd !== null;
-  const taskActive = settings.perTaskSpendingLimitUsd !== null && Boolean(input.taskId);
+  const taskActive =
+    settings.perTaskSpendingLimitUsd !== null && (Boolean(input.taskId) || (input.taskIds?.length ?? 0) > 0);
   const anyLimit = aggregateActive || taskActive;
   const reservedUsd = input.reservedUsd ?? 0;
 
@@ -121,7 +139,10 @@ export function checkBudgetOrThrow(input: BudgetCheckInput): {
 
   if (taskActive && input.taskId) {
     const recordedTask = input.taskUsage?.totalCostUsd ?? 0;
-    const pendingTask = tracker.pendingForTask(input.taskId);
+    const pendingTask =
+      input.taskIds && input.taskIds.length > 0
+        ? tracker.pendingForTasks(input.taskIds)
+        : tracker.pendingForTask(input.taskId);
     const limitTask = settings.perTaskSpendingLimitUsd as number;
     if (recordedTask + pendingTask + reservedUsd > limitTask + 1e-12) {
       throw new ProviderError(

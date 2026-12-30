@@ -1,4 +1,5 @@
 import { ProviderError } from "./types.js";
+import { isRetryableFailure } from "./failure.js";
 import type {
   ChatImageAttachment,
   ChatMessage,
@@ -446,11 +447,7 @@ export async function chat(
       if (attempt > 0) result.retries = attempt;
       return result;
     } catch (err) {
-      const retryable =
-        attempt < maxRetries &&
-        (err instanceof ProviderError
-          ? /^(429|5\d\d):/.test(err.message)
-          : true);
+      const retryable = attempt < maxRetries && isRetryableFailure(err);
       if (!retryable) throw err;
       attempt += 1;
       await new Promise((resolve) => setTimeout(resolve, 200 * attempt));

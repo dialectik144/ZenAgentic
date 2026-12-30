@@ -28,6 +28,7 @@ import {
 import { estimateCostFromPrice, estimateReservationUsd, resolveModelPrice } from "./pricing.js";
 import type { ResolvedPrice } from "./pricing.js";
 import { BudgetTracker, checkBudgetOrThrow } from "./budget.js";
+import { classifyFailure, stallWindowMs, type FailureClass } from "./failure.js";
 import { selectRoute } from "./routing.js";
 import type { RouteModelInput, RouteRequirements } from "./routing.js";
 import {
@@ -3247,6 +3248,35 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     return { generation, verification: verificationStages, improvement };
   }
 
+  /**
+   * Recorded usage aggregated over a task's whole tree (root ancestor +
+   * all descendants, siblings included), so a parent budget allowance is
+   * shared by the tree instead of being re-granted to every child. Ids
+   * with no such task degrade to the single id (conversation/session
+   * attribution keys keep their old behaviour).
+   */
+  function taskTreeBudgetUsage(taskId: string): {
+    taskIds: string[];
+    taskUsage: { totalCostUsd: number; unknownCostRequests: number };
+  } {
+    const task = store.getTask(taskId);
+    // The budget group is the whole tree under the root ancestor (parent +
+    // all descendants incl. siblings), not just this task's ancestor chain:
+    // siblings share the allowance, so each must see the others' spend.
+    const root = task ? (store.getTaskAncestors(taskId)[0] ?? task) : null;
+    const ids = task && root
+      ? [...new Set([root.id, ...store.getTaskDescendants(root.id).map((t) => t.id)])]
+      : [taskId];
+    let totalCostUsd = 0;
+    let unknownCostRequests = 0;
+    for (const id of ids) {
+      const usage = store.usageForTask(id);
+      totalCostUsd += usage.totalCostUsd ?? 0;
+      unknownCostRequests += usage.unknownCostRequests;
+    }
+    return { taskIds: ids, taskUsage: { totalCostUsd, unknownCostRequests } };
+  }
+
   function enrichTask<T extends { successChecks: readonly string[]; executionSessionId: string | null }>(
     task: T,
     sessionById?: Map<string, ReturnType<ConversationStore["listCodingSessions"]>[number]>,
@@ -3712,7 +3742,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
 
   async function executeTaskNode(
     task: Task,
-  ): Promise<{ ok: boolean; error?: string; result?: string; resultData?: Record<string, unknown> }> {
+  ): Promise<{ ok: boolean; error?: string; result?: string; resultData?: Record<string, unknown>; failureClass?: FailureClass }> {
     const agent = task.agentId ? store.getAgent(task.agentId) : null;
     if (!agent) return { ok: false, error: "No valid agent assigned to task" };
     if (!task.workspace) {
@@ -3940,11 +3970,13 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       perTaskSpendingLimitUsd: budgetCaps.length > 0 ? Math.min(...budgetCaps) : null,
     };
     const pendingKey = `task-pending-${randomUUID()}`;
+    const treeUsage = taskTreeBudgetUsage(task.id);
     try {
       checkBudgetOrThrow({
         tracker: budgetTracker,
         usage: store.usageSummary(),
-        taskUsage: store.usageForTask(task.id),
+        taskUsage: treeUsage.taskUsage,
+        taskIds: treeUsage.taskIds,
         settings: effectiveSettings,
         reservedUsd: reservation,
         taskId: task.id,
@@ -3952,7 +3984,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         modelLabel: `${model.providerID}/${model.id}`,
       });
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, error: err instanceof Error ? err.message : String(err), failureClass: "budget" };
     }
 
     let sessionId = "";
@@ -4015,6 +4047,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     }
 
     const pollStarted = Date.now();
+    let lastProgressKey = "";
+    let lastProgressAt = Date.now();
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, 800));
       const latestTask = store.getTask(task.id);
@@ -4028,7 +4062,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           }
         }
         budgetTracker.release(`coding-${sessionId}`);
-        return { ok: false, error: latestTask?.error || "Task cancelled" };
+        return { ok: false, error: latestTask?.error || "Task cancelled", failureClass: "interrupted" };
       }
 
       let sessionResp, activeResp2, msgResp, permResp, diffResp;
@@ -4083,7 +4117,44 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           errorDetail,
           `Timed out after ${storedNow.timeoutMs} ms and was interrupted.`,
         );
-        return { ok: false, error: `Task timed out after ${storedNow.timeoutMs} ms` };
+        return { ok: false, error: `Task timed out after ${storedNow.timeoutMs} ms`, failureClass: "timeout" };
+      }
+      // Stall guard: observable progress = status/message/token movement.
+      // `waiting_approval` is legitimate human waiting and never stalls;
+      // a running session with no observable change for a quarter of its
+      // timeout (clamped 3s–120s) is interrupted with a stall diagnosis
+      // instead of burning the whole timeout.
+      const progressKey = JSON.stringify([
+        status,
+        rawMessages.length,
+        (sessionInfo as Record<string, unknown>).tokens ?? (sessionInfo as Record<string, unknown>).totalTokens ?? (sessionInfo as Record<string, unknown>).cost ?? "",
+      ]);
+      if (status === "waiting_approval" || progressKey !== lastProgressKey) {
+        lastProgressKey = progressKey;
+        lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt >= stallWindowMs(storedNow.timeoutMs)) {
+        const windowMs = stallWindowMs(storedNow.timeoutMs);
+        await client.interrupt(sessionId).catch(() => {});
+        for (const perm of rawPermissions) {
+          const permId = String(perm.id ?? "");
+          if (permId) {
+            await client.replyPermission(sessionId, permId, "reject", "Stalled").catch(() => {});
+          }
+        }
+        syncCodingSession(
+          storedNow,
+          "interrupted",
+          sessionInfo,
+          rawPermissions,
+          errorDetail,
+          `Stalled: no observable progress for ${windowMs} ms and was interrupted.`,
+        );
+        budgetTracker.release(`coding-${sessionId}`);
+        return {
+          ok: false,
+          error: `Task stalled: no observable progress for ${windowMs} ms (session ${sessionId})`,
+          failureClass: "stall",
+        };
       }
       syncCodingSession(storedNow, status, sessionInfo, rawPermissions, errorDetail);
       if (status === "running" || status === "waiting_approval" || status === "starting") {
@@ -4239,6 +4310,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             }: ${String(outcome.result ?? "").replace(/\s+/g, " ").slice(0, 300)}`,
           );
         } else if (!latest?.cancelled) {
+          const failureClass = outcome.failureClass ?? classifyFailure(outcome.error ?? "");
           try {
             store.updateTask(ready.id, {
               status: "FAILED",
@@ -4248,7 +4320,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             store.addTaskEvent(
               ready.id,
               "execution_failed",
-              outcome.error ?? "Task failed",
+              `[failure class: ${failureClass}] ${outcome.error ?? "Task failed"}`,
             );
           } catch {
             /* already terminal */
@@ -4265,7 +4337,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             error: message,
             completedAt: new Date().toISOString(),
           });
-          store.addTaskEvent(ready.id, "execution_failed", message);
+          store.addTaskEvent(ready.id, "execution_failed", `[failure class: ${classifyFailure(err)}] ${message}`);
         } catch {
           /* already terminal */
         }
@@ -6250,10 +6322,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         Math.min(Math.max(settings.defaultTimeoutMs, 1000), 600000);
       const estimatedCostUsd = getNumberField(body, "estimatedCostUsd", { min: 0, max: 100000, allowNull: true });
       const taskId = randomUUID();
+      const remoteTree = projectTaskId ? taskTreeBudgetUsage(projectTaskId) : null;
       checkBudgetOrThrow({
         tracker: budgetTracker,
         usage: store.usageSummary(),
-        taskUsage: projectTaskId ? store.usageForTask(projectTaskId) : null,
+        taskUsage: remoteTree?.taskUsage ?? null,
+        taskIds: remoteTree?.taskIds ?? null,
         settings,
         reservedUsd: estimatedCostUsd ?? null,
         taskId: projectTaskId,
@@ -7994,10 +8068,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           ? body.taskId.trim()
           : (conversationId ?? null);
       const settings = store.getOrchestrationSettings();
+      const chatTree = taskId ? taskTreeBudgetUsage(taskId) : null;
       checkBudgetOrThrow({
         tracker: budgetTracker,
         usage: store.usageSummary(),
-        taskUsage: taskId ? store.usageForTask(taskId) : null,
+        taskUsage: chatTree?.taskUsage ?? null,
+        taskIds: chatTree?.taskIds ?? null,
         settings,
         reservedUsd: reservation,
         taskId,
@@ -8508,13 +8584,16 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         text.length,
         modelRecord?.outputLimit ?? 2048,
       );
+      const linkedTask = store.listTasks().find((t) => t.executionSessionId === id) ?? null;
+      const followUpTree = linkedTask ? taskTreeBudgetUsage(linkedTask.id) : taskTreeBudgetUsage(id);
       checkBudgetOrThrow({
         tracker: budgetTracker,
         usage: store.usageSummary(),
-        taskUsage: store.usageForTask(id),
+        taskUsage: followUpTree.taskUsage,
+        taskIds: followUpTree.taskIds,
         settings: orchestration,
         reservedUsd: reservation,
-        taskId: id,
+        taskId: linkedTask?.id ?? id,
         requestKey: `coding-${id}`,
         modelLabel: `${stored.providerId}/${stored.modelId}`,
       });
@@ -8671,6 +8750,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       opts: {
         preferredPolicyId?: string | null;
         taskContract?: { goal: string; successCondition: string; successChecks: readonly string[] };
+        /** Project task this review belongs to (tree budget + usage attribution); absent for direct coding-session reviews. */
+        budgetTaskId?: string | null;
       } = {},
     ): Promise<{ status: number; body: unknown }> {
       const id = stored.id;
@@ -8732,13 +8813,15 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       );
       const requestId = randomUUID();
       const settings = store.getOrchestrationSettings();
+      const reviewTree = taskTreeBudgetUsage(opts.budgetTaskId ?? stored.id);
       checkBudgetOrThrow({
         tracker: budgetTracker,
         usage: store.usageSummary(),
-        taskUsage: store.usageForTask(stored.id),
+        taskUsage: reviewTree.taskUsage,
+        taskIds: reviewTree.taskIds,
         settings,
         reservedUsd: reservation,
-        taskId: stored.id,
+        taskId: opts.budgetTaskId ?? stored.id,
         requestKey: requestId,
         modelLabel: `${provider.id}/${provider.model}`,
       });
@@ -8754,7 +8837,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         recordUsageFor(store, config, result, {
           source: "review",
           requestId,
-          taskId: stored.id,
+          taskId: opts.budgetTaskId ?? stored.id,
           price,
           modelRecord: selection.model,
           configuredModelId: selection.model.modelId,
@@ -8974,6 +9057,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const agent = task.agentId ? store.getAgent(task.agentId) : null;
       const result = await performSessionModelReview(stored, {
         preferredPolicyId: agent?.verificationPolicyId ?? null,
+        budgetTaskId: task.id,
         taskContract: {
           goal: task.title + (task.description ? ` — ${task.description}` : ""),
           successCondition: task.successCondition,
