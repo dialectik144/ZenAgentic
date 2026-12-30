@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ProviderError } from "./types.js";
 import { isRetryableFailure } from "./failure.js";
 import type {
@@ -468,14 +469,43 @@ function unconfiguredStatus(provider: ProviderConfig): ProviderStatus {
   };
 }
 
+/**
+ * Short-lived connection-check cache (15s TTL). Preflights (chat model
+ * availability, reviewer readiness, routing) otherwise re-list `/models`
+ * on every request. The key hashes the full provider identity incl. the
+ * API key, so any config change misses. Explicit user test actions pass
+ * `{ fresh: true }` and always re-check live. Inference is never cached.
+ */
+export const PROVIDER_CONNECTION_CACHE_TTL_MS = 15_000;
+const connectionCache = new Map<string, { at: number; status: ProviderStatus }>();
+
+export function clearProviderConnectionCache(): void {
+  connectionCache.clear();
+}
+
+function connectionCacheKey(provider: ProviderConfig): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([provider.id, provider.kind, provider.baseUrl, provider.model, provider.apiKey ?? ""]),
+      "utf8",
+    )
+    .digest("hex");
+}
+
 /** Connection test: reachability + authentication + configured model availability. No tokens spent. */
 export async function testProviderConnection(
   provider: ProviderConfig,
   fetchImpl: FetchLike = fetch,
+  opts: { fresh?: boolean } = {},
 ): Promise<ProviderStatus> {
   if (!provider.available) return unconfiguredStatus(provider);
+  const key = connectionCacheKey(provider);
+  const hit = connectionCache.get(key);
+  if (!opts.fresh && hit && Date.now() - hit.at < PROVIDER_CONNECTION_CACHE_TTL_MS) {
+    return { ...hit.status };
+  }
   const result = await getBackend(provider.kind).check(provider, fetchImpl);
-  return {
+  const status: ProviderStatus = {
     id: provider.id,
     status: result.status,
     connected: result.connected,
@@ -488,6 +518,9 @@ export async function testProviderConnection(
       ? { availableModels: result.availableModels }
       : {}),
   };
+  if (connectionCache.size > 128) connectionCache.clear();
+  connectionCache.set(key, { at: Date.now(), status });
+  return status;
 }
 
 /** Inference test: sends a minimal prompt and verifies a real model response. */
@@ -518,7 +551,7 @@ export async function testProviderInference(
   } catch (err) {
     // On failure, run the lighter connection check to report the most accurate state.
     const fallback = provider.available
-      ? await testProviderConnection(provider, fetchImpl)
+      ? await testProviderConnection(provider, fetchImpl, { fresh: true })
       : unconfiguredStatus(provider);
     const reason = err instanceof Error ? err.message : String(err);
     const status =

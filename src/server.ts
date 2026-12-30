@@ -2166,7 +2166,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       };
     }
     if (record.kind === "opencode" || record.authType === "opencode-service") {
-      const service = await discoverOpenCodeService();
+      const service = await discoverOpenCodeService(process.env, { fresh: true });
       if (!service) {
         return {
           ...base,
@@ -2212,7 +2212,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           message: `Referenced provider not found: ${providerId}`,
         };
       }
-      const status = await testProviderConnection(toProviderConfig(provider), fetchImpl);
+      const status = await testProviderConnection(toProviderConfig(provider), fetchImpl, { fresh: true });
       const available = status.authenticated && status.modelAvailable !== false;
       const failed = status.status === "error" || status.status === "disconnected";
       return {
@@ -4682,6 +4682,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const status = await testProviderConnection(
           toProviderConfig(actionProvider),
           fetchImpl,
+          { fresh: true },
         );
         const registryModels = store.listModels().filter((m) => m.providerId === provider.id);
         const discovered = (status.availableModels ?? []).map((modelId) => {
@@ -4717,6 +4718,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         const status = await testProviderConnection(
           toProviderConfig(actionProvider),
           fetchImpl,
+          { fresh: true },
         );
         sendJson(res, 200, {
           label: provider.label,
@@ -4736,6 +4738,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const status = await testProviderConnection(
         toProviderConfig(actionProvider),
         fetchImpl,
+        { fresh: true },
       );
       sendJson(res, 200, { ...status, ...modelFields });
       return;
@@ -5180,6 +5183,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const status = await testProviderConnection(
         toProviderConfig({ ...provider, model: model.modelId }),
         fetchImpl,
+        { fresh: true },
       );
       sendJson(res, 200, { model: enrichModel(model), status });
       return;
@@ -8267,7 +8271,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         });
         return;
       }
-      const service = await discoverOpenCodeService();
+      const service = await discoverOpenCodeService(process.env, { fresh: true });
       if (service) {
         sendJson(res, 200, {
           available: true,
@@ -8293,7 +8297,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     if (path === "/api/coding/workspaces" && method === "GET") {
       const environment = detectEnvironment();
       const integrationDisabled = openCodeIntegrationDisabled();
-      const service = integrationDisabled ? null : await discoverOpenCodeService();
+      const service = integrationDisabled ? null : await discoverOpenCodeService(process.env, { fresh: true });
       const isAllowed = (dir: string): boolean =>
         config.workspaceRoots.length === 0 ||
         config.workspaceRoots.some((root) => {

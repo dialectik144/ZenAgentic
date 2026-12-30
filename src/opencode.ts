@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { detectEnvironment, openCodeStateDirs } from "./platform.js";
@@ -474,9 +475,55 @@ async function serviceAnswers(service: OpenCodeService, timeoutMs = 2500): Promi
  * variables first, then the standard OpenCode registration files (Linux,
  * Termux, macOS, Windows). Never starts or restarts OpenCode.
  */
+/**
+ * Positive-result discovery cache (10s TTL). Discovery probes candidates
+ * over the network (`serviceAnswers` calls `/api/info`), so uncached
+ * discovery repeats a loopback round-trip on every execution preflight.
+ * Only successes are cached (a service that just started is found
+ * immediately), keyed by a hash of every env input that can change the
+ * candidate set — different env, different key, no cross-talk. Callers
+ * that must report live truth (integration Test, status surfaces) pass
+ * `{ fresh: true }`. A stale positive can outlive a dead service by at
+ * most the TTL; actual API calls then fail with their own clear errors.
+ */
+export const OPENCODE_DISCOVERY_TTL_MS = 10_000;
+let discoveryCache: { key: string; at: number; service: OpenCodeService } | null = null;
+
+export function clearOpenCodeDiscoveryCache(): void {
+  discoveryCache = null;
+}
+
+function discoveryCacheKey(env: NodeJS.ProcessEnv): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        env.OPENCODE_SERVER_URL ?? "",
+        env.OPENCODE_PASSWORD ?? env.OPENCODE_SERVER_PASSWORD ?? "",
+        env.OPENCODE_SERVICE_FILE ?? "",
+        env.XDG_STATE_HOME ?? "",
+        env.HOME ?? "",
+        env.LOCALAPPDATA ?? "",
+        env.APPDATA ?? "",
+        env.USERPROFILE ?? "",
+      ]),
+      "utf8",
+    )
+    .digest("hex");
+}
+
 export async function discoverOpenCodeService(
   env: NodeJS.ProcessEnv = process.env,
+  opts: { fresh?: boolean } = {},
 ): Promise<OpenCodeService | null> {
+  const cacheKey = discoveryCacheKey(env);
+  if (
+    !opts.fresh &&
+    discoveryCache !== null &&
+    discoveryCache.key === cacheKey &&
+    Date.now() - discoveryCache.at < OPENCODE_DISCOVERY_TTL_MS
+  ) {
+    return { ...discoveryCache.service };
+  }
   const candidates: OpenCodeService[] = [];
   if (env.OPENCODE_SERVER_URL) {
     candidates.push({
@@ -502,7 +549,10 @@ export async function discoverOpenCodeService(
     } catch {
       continue;
     }
-    if (await serviceAnswers(candidate)) return candidate;
+    if (await serviceAnswers(candidate)) {
+      discoveryCache = { key: cacheKey, at: Date.now(), service: { ...candidate } };
+      return candidate;
+    }
   }
   return null;
 }
