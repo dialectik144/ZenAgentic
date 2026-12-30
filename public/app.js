@@ -1717,13 +1717,19 @@ function chatMessagesHtml() {
       </div>`;
   }
   return state.chat.messages
-    .map(
-      (m) => `
+    .map((m) => {
+      // Chat replies are generation only: no deterministic check or
+      // independent reviewer runs on them, so say so instead of letting
+      // the reply read as verified.
+      const verificationNote =
+        m.role === "assistant" && m.meta !== "thinking" ? " · verification: not run (not independently verified)" : "";
+      const displayMeta = m.meta ? `${m.meta}${verificationNote}` : verificationNote.replace(/^ · /, "");
+      return `
       <div class="msg ${esc(m.role)}">
-        ${m.meta ? `<span class="meta">${esc(m.meta)}</span>` : ""}
+        ${displayMeta ? `<span class="meta">${esc(displayMeta)}</span>` : ""}
         <span>${esc(m.content)}</span>
-      </div>`,
-    )
+      </div>`;
+    })
     .join("");
 }
 
@@ -2619,6 +2625,14 @@ function renderProjects() {
                              </div>`
                           : ""
                       }
+                      ${detail.workStages ? (() => {
+                        const s = detail.workStages;
+                        const stateLabel = { passed: "Passed", failed: "Failed", not_run: "Not run yet", unavailable: "Unavailable" }[s.verification.state] || s.verification.state;
+                        return `
+                      <div class="item-meta small muted"><span><strong>Generation:</strong> ${esc(s.generation.summary)}</span></div>
+                      <div class="item-meta small muted"><span><strong>Verification — ${esc(stateLabel)}:</strong> ${esc(s.verification.summary)} Verification is separate from the agent's own claim${s.verification.checks.checksRanAt ? ` (checks ran ${esc(formatDate(s.verification.checks.checksRanAt))})` : ""}.</span></div>
+                      <div class="item-meta small muted"><span><strong>Improvement:</strong> ${esc(s.improvement.summary)}</span></div>`;
+                      })() : ""}
                       ${
                         detail.status === "ACTIVE"
                           ? `<div class="item-meta small muted"><span>Cancel stops the running work. Back to pending only changes the task state.</span></div>`

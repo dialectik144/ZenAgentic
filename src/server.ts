@@ -2956,6 +2956,220 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     };
   }
 
+  /**
+   * Observable work stages for a task, derived on read from records that
+   * already exist (linked coding session, deterministic checks, reviewer
+   * verdict, memory/playbook proposals). No new storage and no new
+   * judgement: generation is what the agent produced, verification is the
+   * recorded checks/reviewer outcome (never the generator's own claim),
+   * and improvement is only proposed/saved knowledge that a human approved.
+   * A run can never silently rewrite instructions, permissions, memory
+   * policy, or its own criteria through these stages.
+   */
+  function buildTaskWorkStages(
+    task: Task,
+    verification: ReturnType<typeof summarizeTaskVerification>,
+  ) {
+    const session = task.executionSessionId ? store.getCodingSession(task.executionSessionId) : null;
+    const execution = verification.execution;
+    const changedFiles = execution?.changedFiles ?? [];
+    let generationState: "not_run" | "running" | "completed" | "failed";
+    let generationSummary: string;
+    if (task.clarificationStatus === "proposed") {
+      generationState = "not_run";
+      generationSummary = "Blocked before generation: the proposed contract needs your clarification approval before anything runs.";
+    } else if (!execution && !task.result) {
+      generationState = "not_run";
+      generationSummary =
+        task.status === "FAILED"
+          ? "No generation recorded: the run failed before a coding session produced a proposal or result."
+          : "Nothing proposed yet: the agent has not run for this task.";
+    } else if (execution && ["running", "starting", "waiting_approval"].includes(execution.status)) {
+      generationState = "running";
+      generationSummary = `Agent is generating in coding session ${execution.sessionId} (${execution.status}) via ${execution.providerId}/${execution.modelId}.`;
+    } else if (execution && (execution.status === "failed" || execution.status === "interrupted")) {
+      generationState = "failed";
+      generationSummary = `Generation ended ${execution.status} in coding session ${execution.sessionId} (${execution.providerId}/${execution.modelId}); any partial result is unverified until checks say otherwise.`;
+    } else {
+      generationState = "completed";
+      generationSummary = execution
+        ? `Agent produced a result via ${execution.providerId}/${execution.modelId} in coding session ${execution.sessionId} (${execution.status}).`
+        : "Agent produced a recorded result (see History).";
+      if (changedFiles.length > 0) {
+        generationSummary += ` It proposed changes to ${changedFiles.length} file(s): ${changedFiles.join(", ")} — inspect the diff in Coding Agent; a proposal is not proof it is correct.`;
+      }
+    }
+    const generation = {
+      state: generationState,
+      summary: generationSummary,
+      sessionId: execution?.sessionId ?? null,
+      sessionStatus: execution?.status ?? null,
+      providerId: execution?.providerId ?? null,
+      modelId: execution?.modelId ?? null,
+      changedFiles,
+      hasResult: Boolean(task.result),
+      clarificationStatus: task.clarificationStatus,
+    };
+
+    const agent = task.agentId ? store.getAgent(task.agentId) : null;
+    const assignedPolicy =
+      agent?.verificationPolicyId ? store.getVerificationPolicy(agent.verificationPolicyId) : null;
+    const assignedEnabledPolicy = assignedPolicy?.enabled ? assignedPolicy : null;
+    const mr = session?.review?.modelReview ?? null;
+    type ReviewerState = "passed" | "failed" | "inconclusive" | "not_run" | "unavailable";
+    let reviewerState: ReviewerState;
+    let reviewerSummary: string;
+    if (mr) {
+      if (mr.status === "complete" && mr.issues.length === 0 && (!assignedEnabledPolicy || mr.policyId === assignedEnabledPolicy.id)) {
+        reviewerState = "passed";
+        reviewerSummary = `Independent reviewer passed via policy "${mr.policyName}" (${mr.providerId}/${mr.modelId}) with zero issues.`;
+      } else if (mr.status === "complete" && assignedEnabledPolicy && mr.policyId !== assignedEnabledPolicy.id) {
+        reviewerState = "failed";
+        reviewerSummary = `Stored review used a different policy ("${mr.policyName}") than the assigned "${assignedEnabledPolicy.name}" — it does not count for this agent.`;
+      } else if (mr.status === "complete") {
+        reviewerState = "failed";
+        reviewerSummary = `Independent reviewer reported ${mr.issues.length} issue(s) via policy "${mr.policyName}".`;
+      } else {
+        reviewerState = "inconclusive";
+        reviewerSummary = `Independent review was inconclusive (${mr.status}${mr.error ? `: ${mr.error}` : ""}) via policy "${mr.policyName}" — it proves nothing either way.`;
+      }
+      if (!assignedEnabledPolicy && reviewerState === "passed") {
+        reviewerSummary += " This agent has no assigned reviewer policy, so the review was voluntary and is not required to complete.";
+      }
+    } else if (assignedEnabledPolicy) {
+      reviewerState = "not_run";
+      reviewerSummary = `An independent reviewer is assigned (policy "${assignedEnabledPolicy.name}") but has not run yet; completion stays blocked until it passes with zero issues.`;
+    } else {
+      reviewerState = "unavailable";
+      reviewerSummary = agent
+        ? "No reviewer policy is assigned to this agent — independent model review is unavailable (optional; deterministic checks still apply when stated)."
+        : "No agent is assigned, so no independent reviewer is available.";
+    }
+
+    let checksState: "passed" | "failed" | "not_run" | "unavailable" | "not_stated";
+    let checksSummary: string;
+    const stated = [...task.successChecks];
+    if (stated.length === 0) {
+      checksState = "not_stated";
+      checksSummary = "No deterministic checks were stated for this task";
+    } else if (verification.state === "verified") {
+      checksState = "passed";
+      checksSummary = `Deterministic checks passed (${stated.join(", ")})`;
+    } else if (verification.state === "failed") {
+      checksState = "failed";
+      checksSummary = `Deterministic checks failed (${verification.checks.map((c) => `${c.script}=${c.status}`).join(", ")})`;
+    } else if (verification.checksStatus === "none") {
+      checksState = "unavailable";
+      checksSummary = "Deterministic checks unavailable — none were available to run in this workspace";
+    } else {
+      checksState = "not_run";
+      checksSummary = `Deterministic checks not run/passed yet (${stated.join(", ")})`;
+    }
+    if (verification.alteredTestFiles.length > 0) {
+      checksSummary += `; recorded pass cannot be trusted because the session altered test file(s): ${verification.alteredTestFiles.join(", ")}`;
+    }
+
+    const requiredReviewerFailed =
+      Boolean(assignedEnabledPolicy) && (reviewerState === "failed" || reviewerState === "inconclusive");
+    let verificationState: "passed" | "failed" | "not_run" | "unavailable";
+    if (checksState === "failed" || requiredReviewerFailed) {
+      verificationState = "failed";
+    } else if (
+      (checksState === "passed" || checksState === "not_stated") &&
+      (!assignedEnabledPolicy || reviewerState === "passed") &&
+      (checksState === "passed" || reviewerState === "passed")
+    ) {
+      verificationState = "passed";
+    } else if (checksState === "not_run" || (assignedEnabledPolicy && reviewerState === "not_run")) {
+      verificationState = "not_run";
+    } else {
+      verificationState = "unavailable";
+    }
+    const verificationStages = {
+      state: verificationState,
+      summary: `${checksSummary}; ${reviewerSummary.charAt(0).toLowerCase()}${reviewerSummary.slice(1)}`,
+      checks: {
+        state: checksState,
+        stated,
+        results: verification.checks.map((c) => ({ script: c.script, status: c.status, exitCode: c.exitCode })),
+        checksRanAt: verification.checksRanAt,
+        alteredTestFiles: verification.alteredTestFiles,
+      },
+      reviewer: {
+        state: reviewerState,
+        summary: reviewerSummary,
+        assignedPolicyId: assignedEnabledPolicy?.id ?? null,
+        assignedPolicyName: assignedEnabledPolicy?.name ?? null,
+        ...(mr
+          ? {
+              policyId: mr.policyId,
+              policyName: mr.policyName,
+              providerId: mr.providerId,
+              modelId: mr.modelId,
+              status: mr.status,
+              issueCount: mr.issues.length,
+            }
+          : {}),
+      },
+    };
+
+    const memoryProposal = store.listMemories().find((m) => m.source === `task:${task.id}`) ?? null;
+    const memory = memoryProposal
+      ? {
+          state: memoryProposal.status === "proposed" ? ("proposed" as const) : ("saved" as const),
+          title: memoryProposal.title,
+          source: memoryProposal.source,
+          createdAt: memoryProposal.createdAt,
+          summary:
+            memoryProposal.status === "proposed"
+              ? `Proposed memory "${memoryProposal.title}" derived from this task's recorded outcome (source ${memoryProposal.source}, ${memoryProposal.createdAt}). It is saved only as an inactive proposal until you approve it in Memory — it is not used for retrieval and your original notes/history are unchanged.`
+              : `Memory "${memoryProposal.title}" from this task was approved by you (source ${memoryProposal.source}, ${memoryProposal.createdAt}) and is now active saved knowledge.`,
+        }
+      : { state: "none" as const, title: null, source: null, createdAt: null, summary: null };
+    const playbookProposal = store.getLatestPlaybookProposalForTask(task.id);
+    const playbook = playbookProposal
+      ? {
+          state:
+            playbookProposal.status === "pending"
+              ? ("proposed" as const)
+              : playbookProposal.status === "approved"
+                ? ("saved" as const)
+                : playbookProposal.status === "rejected"
+                  ? ("rejected" as const)
+                  : ("failed" as const),
+          rule: playbookProposal.rule,
+          evidence: playbookProposal.evidence,
+          createdAt: playbookProposal.createdAt,
+          summary:
+            playbookProposal.status === "pending"
+              ? `Playbook improvement proposed (${playbookProposal.rule}) from this task's evidence: ${playbookProposal.evidence.join("; ").slice(0, 300)}. The playbook file is unchanged until you approve it.`
+              : playbookProposal.status === "approved"
+                ? `Playbook update (${playbookProposal.rule}) was saved only after your approval and the save was verified.`
+                : playbookProposal.status === "rejected"
+                  ? `Playbook proposal (${playbookProposal.rule}) was rejected — nothing was saved.`
+                  : `Playbook save (${playbookProposal.rule}) failed verification — treat it as not saved.`,
+        }
+      : { state: "none" as const, rule: null, evidence: [] as string[], createdAt: null, summary: null };
+    const improvementParts = [memory.summary, playbook.summary].filter(Boolean) as string[];
+    const improvement = {
+      state:
+        memory.state === "proposed" || playbook.state === "proposed"
+          ? ("proposed" as const)
+          : memory.state === "saved" || playbook.state === "saved"
+            ? ("saved" as const)
+            : ("none" as const),
+      summary:
+        improvementParts.length > 0
+          ? improvementParts.join(" ")
+          : "Nothing saved as a lasting change from this task: no knowledge or playbook update was proposed from it.",
+      memory,
+      playbook,
+      note: "Generation cannot silently rewrite instructions, identity, permissions, memory policy, or its own evaluation criteria during a run: knowledge and playbook changes stay proposals until you approve them, and a failed or unverified result is never presented as a verified improvement.",
+    };
+
+    return { generation, verification: verificationStages, improvement };
+  }
+
   function enrichTask<T extends { successChecks: readonly string[]; executionSessionId: string | null }>(
     task: T,
     sessionById?: Map<string, ReturnType<ConversationStore["listCodingSessions"]>[number]>,
@@ -2967,7 +3181,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       verification: verification.state,
       verificationDetail: verification,
       execution: verification.execution,
-      ...(includeReceipt ? { contextReceipt: buildTaskContextReceipt(task as unknown as Task) } : {}),
+      ...(includeReceipt
+        ? {
+            contextReceipt: buildTaskContextReceipt(task as unknown as Task),
+            workStages: buildTaskWorkStages(task as unknown as Task, verification),
+          }
+        : {}),
     };
   }
 
