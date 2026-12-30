@@ -368,6 +368,33 @@ export function applyProposalToContent(
   return `${lines.join("\n")}\n`;
 }
 
+/**
+ * Inverse of applyProposalToContent for rollback: remove the exact
+ * proposed line and changelog entry previously inserted. Returns null
+ * when the proposed line is absent (nothing safe to roll back).
+ */
+export function removeProposalFromContent(
+  content: string,
+  input: { line: string; changelogEntry: string },
+): { content: string; removedLine: boolean; removedChangelog: boolean } | null {
+  const lines = content.split("\n");
+  const lineIdx = lines.indexOf(input.line);
+  if (lineIdx < 0) return null;
+  lines.splice(lineIdx, 1);
+  const changelogIdx = lines.indexOf(input.changelogEntry);
+  let removedChangelog = false;
+  if (changelogIdx >= 0) {
+    lines.splice(changelogIdx, 1);
+    removedChangelog = true;
+  }
+  const joined = lines.join("\n");
+  return {
+    content: joined.endsWith("\n") ? joined : `${joined}\n`,
+    removedLine: true,
+    removedChangelog,
+  };
+}
+
 export function buildUnifiedDiff(oldContent: string, newContent: string, fileId: string): string {
   const a = oldContent.split("\n");
   const b = newContent.split("\n");

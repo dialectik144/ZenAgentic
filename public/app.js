@@ -2792,10 +2792,11 @@ function renderProjects() {
                         const proposal = state.taskProposals[t.id]?.proposal;
                         if (!proposal) return "";
                         if (proposal.status !== "pending") {
-                          return `<div class="item-meta small muted"><span>Playbook proposal (${esc(proposal.rule)}): ${esc(proposal.status)}</span></div>`;
+                          return `<div class="item-meta small muted"><span>Playbook proposal (${esc(proposal.rule)}): ${esc(proposal.status)}</span>${proposal.status === "approved" ? ` <button type="button" class="btn sm" data-proposal-rollback="${esc(proposal.id)}" data-proposal-task="${esc(t.id)}">Roll back saved change</button>` : ""}</div>`;
                         }
                         return `
                       <div class="item-meta"><strong>Playbook improvement proposal</strong> <span class="muted">(${esc(proposal.rule)}) — not saved unless you approve</span></div>
+                      ${proposal.evaluation ? `<div class="item-meta small muted"><span>Evaluation (${esc(proposal.evaluation.verdict)}): ${esc(proposal.evaluation.summary)}</span></div>` : ""}
                       <div class="item-meta small muted"><span>Evidence: ${esc((proposal.evidence || []).join("; "))}</span></div>
                       <div class="item-meta small muted"><span>${esc(proposal.rationale)}</span></div>
                       <details open><summary>Proposed diff</summary><pre>${esc(proposal.diff)}</pre></details>
@@ -3339,6 +3340,19 @@ function bindProjectsEvents() {
       try {
         await api(`/api/playbooks/proposals/${encodeURIComponent(id)}/reject`, { method: "POST" });
         toast("Proposal rejected — playbook unchanged", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await refreshTaskProposal(taskId);
+    });
+  });
+  document.querySelectorAll("[data-proposal-rollback]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-proposal-rollback");
+      const taskId = btn.getAttribute("data-proposal-task");
+      try {
+        await api(`/api/playbooks/proposals/${encodeURIComponent(id)}/rollback`, { method: "POST" });
+        toast("Playbook change rolled back and verified", "ok");
       } catch (err) {
         toast(err.message, "error");
       }

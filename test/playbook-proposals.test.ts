@@ -330,11 +330,102 @@ test("playbook proposals: user correction is evidence; persistence survives rest
   }
 });
 
+test("playbook proposals Phase 5: held-out evaluation stamps recurrence; approved save rolls back hash-guarded to the original file", async () => {
+  const { dir, playbookDir, gapPath } = makeFixtures();
+  const { store, appServer, base } = await setup(dir, playbookDir);
+  try {
+    // Origin task: stated test check recorded failed -> check-guidance proposal.
+    const origin = await req(base, "POST", "/api/tasks", { title: "Origin gap task", successChecks: ["test"], playbookId: "gap.md" });
+    assert.equal(origin.status, 201, origin.text);
+    const originId = origin.data.id as string;
+    seedSession(store, originId, "ses-eval-origin", {
+      checks: [checkResult("test", "failed")],
+      checksStatus: "failed",
+      checksRanAt: new Date().toISOString(),
+      changedFiles: [],
+    });
+
+    // Independent case: another task, same failure mode (test check failed).
+    const other = await req(base, "POST", "/api/tasks", { title: "Other failing task", successChecks: ["test"] });
+    assert.equal(other.status, 201, other.text);
+    seedSession(store, other.data.id as string, "ses-eval-other", {
+      checks: [checkResult("test", "failed")],
+      checksStatus: "failed",
+      checksRanAt: new Date().toISOString(),
+      changedFiles: [],
+    });
+
+    const got = await req(base, "GET", `/api/tasks/${originId}/playbook-proposal`);
+    assert.equal(got.status, 200, got.text);
+    const proposal = got.data.proposal;
+    assert.ok(proposal);
+    assert.equal(proposal.rule, "check-guidance");
+    assert.ok(proposal.evaluation, "new proposals carry a held-out evaluation");
+    assert.equal(proposal.evaluation.verdict, "supported");
+    assert.equal(proposal.evaluation.supportingTasks, 1);
+    assert.ok(proposal.evaluation.tasksScanned >= 1);
+    assert.match(proposal.evaluation.method, /held-out/);
+    assert.equal(proposal.evaluation.originTaskId, originId);
+
+    // Approve, then an external edit must block rollback (hash guard).
+    const approved = await req(base, "POST", `/api/playbooks/proposals/${proposal.id}/approve`);
+    assert.equal(approved.status, 200, approved.text);
+    const savedContent = readFileSync(gapPath, "utf8");
+    assert.ok(savedContent.includes(proposal.proposedLine));
+    appendFileSync(gapPath, "- external edit after approval\n");
+    const blockedRollback = await req(base, "POST", `/api/playbooks/proposals/${proposal.id}/rollback`);
+    assert.equal(blockedRollback.status, 409, blockedRollback.text);
+    assert.match(blockedRollback.data.error, /changed since/);
+    assert.ok(readFileSync(gapPath, "utf8").includes("- external edit after approval"));
+
+    // Restore the approved content; rollback now removes exactly the
+    // proposed line + changelog entry and verifies the restoration.
+    writeFileSync(gapPath, savedContent);
+    const rolled = await req(base, "POST", `/api/playbooks/proposals/${proposal.id}/rollback`);
+    assert.equal(rolled.status, 200, rolled.text);
+    assert.equal(rolled.data.proposal.status, "rolled_back");
+    assert.equal(rolled.data.verified, true);
+    assert.equal(readFileSync(gapPath, "utf8"), GAP_PLAYBOOK);
+
+    // A second rollback is refused (no longer approved).
+    const again = await req(base, "POST", `/api/playbooks/proposals/${proposal.id}/rollback`);
+    assert.equal(again.status, 409, again.text);
+
+    // Work stages report the rolled-back state honestly.
+    const detail = await req(base, "GET", `/api/tasks/${originId}`);
+    assert.equal(detail.data.workStages.improvement.playbook.state, "rolled_back");
+    assert.match(detail.data.workStages.improvement.playbook.summary, /rolled back/);
+
+    // Single-case evaluation: a typecheck failure with no recurrence elsewhere.
+    const solo = await req(base, "POST", "/api/tasks", { title: "Solo typecheck task", successChecks: ["typecheck"], playbookId: "gap.md" });
+    assert.equal(solo.status, 201, solo.text);
+    seedSession(store, solo.data.id as string, "ses-eval-solo", {
+      checks: [checkResult("typecheck", "failed")],
+      checksStatus: "failed",
+      checksRanAt: new Date().toISOString(),
+      changedFiles: [],
+    });
+    const soloProposal = (await req(base, "GET", `/api/tasks/${solo.data.id}/playbook-proposal`)).data.proposal;
+    assert.ok(soloProposal);
+    assert.equal(soloProposal.rule, "check-guidance");
+    assert.equal(soloProposal.evaluation.verdict, "single-case");
+    assert.equal(soloProposal.evaluation.supportingTasks, 0);
+    assert.ok(soloProposal.evaluation.tasksScanned >= 1);
+  } finally {
+    await close(appServer);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("playbook proposals UI (source checks): diff, approve/reject/revise wiring is present", () => {
   const appJs = readFileSync("public/app.js", "utf8");
   assert.match(appJs, /playbook-proposal/);
   assert.match(appJs, /data-proposal-approve/);
   assert.match(appJs, /data-proposal-reject/);
   assert.match(appJs, /data-proposal-revise/);
+  assert.match(appJs, /data-proposal-rollback/);
+  assert.match(appJs, /Roll back saved change/);
+  assert.match(appJs, /proposal\.evaluation/);
   assert.match(appJs, /api\/playbooks\/proposals\//);
 });

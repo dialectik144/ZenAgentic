@@ -203,7 +203,27 @@ export interface TaskDetail extends Task {
   dependencies: string[];
 }
 
-export type PlaybookProposalStatus = "pending" | "approved" | "rejected" | "save_failed";
+export type PlaybookProposalStatus = "pending" | "approved" | "rejected" | "save_failed" | "rolled_back";
+
+/**
+ * Deterministic held-out evaluation stamped on a playbook proposal at
+ * creation: does the same evidenced failure mode recur in *other* tasks
+ * (independent cases), or is this a single-case lesson? Advisory only —
+ * approval remains the user's explicit act. `null` on legacy proposals
+ * means evaluation predates this field and is unknown, not passed.
+ */
+export interface ProposalEvaluation {
+  evaluatedAt: string;
+  method: string;
+  originTaskId: string;
+  /** Other tasks exhibiting the same failure mode. */
+  supportingTasks: number;
+  /** Other tasks scanned (with recorded evidence) that did not exhibit it. */
+  nonRecurringTasks: number;
+  tasksScanned: number;
+  verdict: "supported" | "single-case" | "no-independent-cases";
+  summary: string;
+}
 
 export interface PlaybookProposal {
   id: string;
@@ -219,6 +239,8 @@ export interface PlaybookProposal {
   changelogEntry: string;
   playbookHash: string;
   savedHash: string | null;
+  /** Held-out evaluation at creation; null for legacy proposals (unknown, not passed). */
+  evaluation: ProposalEvaluation | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1276,6 +1298,7 @@ export class ConversationStore {
         changelog_entry TEXT NOT NULL DEFAULT '',
         playbook_hash TEXT NOT NULL,
         saved_hash TEXT,
+        evaluation_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -1338,6 +1361,7 @@ export class ConversationStore {
     this.ensureColumn("tasks", "local_only", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("tasks", "privacy_restricted", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("orchestration_settings", "max_delegation_depth", "INTEGER NOT NULL DEFAULT 2");
+    this.ensureColumn("playbook_proposals", "evaluation_json", "TEXT");
     this.ensureColumn("models", "verified_capabilities", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("models", "last_verified_at", "TEXT");
     this.ensureColumn("models", "context_limit", "INTEGER");
@@ -1872,6 +1896,7 @@ export class ConversationStore {
     changelog_entry: string;
     playbook_hash: string;
     saved_hash: string | null;
+    evaluation_json: string | null;
     created_at: string;
     updated_at: string;
   }): PlaybookProposal {
@@ -1882,13 +1907,30 @@ export class ConversationStore {
     } catch {
       evidence = [];
     }
+    let evaluation: ProposalEvaluation | null = null;
+    if (row.evaluation_json) {
+      try {
+        const parsed = JSON.parse(row.evaluation_json) as Partial<ProposalEvaluation>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.supportingTasks === "number" &&
+          typeof parsed.tasksScanned === "number" &&
+          typeof parsed.verdict === "string"
+        ) {
+          evaluation = parsed as ProposalEvaluation;
+        }
+      } catch {
+        evaluation = null;
+      }
+    }
     return {
       id: row.id,
       taskId: row.task_id,
       playbookId: row.playbook_id,
       playbookTitle: row.playbook_title,
       rule: row.rule,
-      status: (["pending", "approved", "rejected", "save_failed"].includes(row.status)
+      status: (["pending", "approved", "rejected", "save_failed", "rolled_back"].includes(row.status)
         ? row.status
         : "pending") as PlaybookProposalStatus,
       evidence,
@@ -1898,6 +1940,7 @@ export class ConversationStore {
       changelogEntry: row.changelog_entry,
       playbookHash: row.playbook_hash,
       savedHash: row.saved_hash,
+      evaluation,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1906,11 +1949,15 @@ export class ConversationStore {
   private static PLAYBOOK_PROPOSAL_SELECT = `
     SELECT id, task_id, playbook_id, playbook_title, rule, status, evidence_json,
            rationale, proposed_line, diff, changelog_entry, playbook_hash,
-           saved_hash, created_at, updated_at
+           saved_hash, evaluation_json, created_at, updated_at
     FROM playbook_proposals
   `;
 
-  createPlaybookProposal(input: Omit<PlaybookProposal, "id" | "createdAt" | "updatedAt">): PlaybookProposal {
+  createPlaybookProposal(
+    input: Omit<PlaybookProposal, "id" | "createdAt" | "updatedAt" | "evaluation"> & {
+      evaluation?: ProposalEvaluation | null;
+    },
+  ): PlaybookProposal {
     const id = randomUUID();
     const now = new Date().toISOString();
     this.db
@@ -1918,8 +1965,8 @@ export class ConversationStore {
         `INSERT INTO playbook_proposals
            (id, task_id, playbook_id, playbook_title, rule, status, evidence_json,
             rationale, proposed_line, diff, changelog_entry, playbook_hash,
-            saved_hash, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            saved_hash, evaluation_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1935,6 +1982,7 @@ export class ConversationStore {
         input.changelogEntry,
         input.playbookHash,
         input.savedHash,
+        input.evaluation ? JSON.stringify(input.evaluation) : null,
         now,
         now,
       );
@@ -1963,6 +2011,7 @@ export class ConversationStore {
       diff?: string;
       changelogEntry?: string;
       savedHash?: string | null;
+      evaluation?: ProposalEvaluation | null;
     },
   ): PlaybookProposal | null {
     const existing = this.getPlaybookProposal(id);
@@ -1971,7 +2020,7 @@ export class ConversationStore {
     this.db
       .prepare(
         `UPDATE playbook_proposals SET status = ?, proposed_line = ?, diff = ?,
-           changelog_entry = ?, saved_hash = ?, updated_at = ? WHERE id = ?`,
+           changelog_entry = ?, saved_hash = ?, evaluation_json = ?, updated_at = ? WHERE id = ?`,
       )
       .run(
         changes.status ?? existing.status,
@@ -1979,6 +2028,13 @@ export class ConversationStore {
         changes.diff ?? existing.diff,
         changes.changelogEntry ?? existing.changelogEntry,
         changes.savedHash !== undefined ? changes.savedHash : existing.savedHash,
+        changes.evaluation !== undefined
+          ? changes.evaluation
+            ? JSON.stringify(changes.evaluation)
+            : null
+          : existing.evaluation
+            ? JSON.stringify(existing.evaluation)
+            : null,
         now,
         id,
       );

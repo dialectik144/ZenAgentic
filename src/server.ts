@@ -54,6 +54,7 @@ import {
   analyzePlaybookGap,
   applyProposalToContent,
   buildUnifiedDiff,
+  removeProposalFromContent,
   discoverPlaybooks,
   formatPlaybookContext,
   loadPlaybookContext,
@@ -97,6 +98,7 @@ import type {
   IntegrationKind,
   LocationClass,
   ModelRecord,
+  ProposalEvaluation,
   ProviderConfigRecord,
   RemoteTaskKind,
   RoutingStrategy,
@@ -2613,6 +2615,57 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
    * guidance for the evidenced failure mode. Nothing is ever saved to the
    * playbook file here.
    */
+  /**
+   * Held-out evaluation for a candidate playbook lesson: deterministically
+   * scan other executed tasks (bounded) for the same failure mode. This is
+   * recurrence evidence, not a quality proof — the proposed line is a
+   * preventive instruction whose adoption stays the user's explicit act.
+   */
+  function evaluatePlaybookProposal(
+    originTaskId: string,
+    rule: string,
+    failedScript: string | null,
+  ): ProposalEvaluation {
+    const others = store
+      .listTasks()
+      .filter((t) => t.id !== originTaskId && t.executionSessionId)
+      .slice(0, 100);
+    let supporting = 0;
+    for (const other of others) {
+      const summary = summarizeTaskVerification(other);
+      let recurring = false;
+      if (rule === "altered-test") {
+        recurring = summary.alteredTestFiles.length > 0;
+      } else if (rule === "check-guidance") {
+        recurring = failedScript
+          ? summary.checks.some((c) => c.script === failedScript && c.status === "failed")
+          : false;
+      } else if (rule === "user-correction") {
+        recurring = (store.getTask(other.id)?.history ?? []).some((h) => h.type === "user_corrected");
+      }
+      if (recurring) supporting += 1;
+    }
+    const scanned = others.length;
+    const verdict: ProposalEvaluation["verdict"] =
+      supporting > 0 ? "supported" : scanned > 0 ? "single-case" : "no-independent-cases";
+    const summaryText =
+      verdict === "supported"
+        ? `Held-out scan: the same failure mode recurs in ${supporting} other executed task(s) (scanned ${scanned}). Evaluation is advisory recurrence evidence, not proof the line helps — approval remains yours.`
+        : verdict === "single-case"
+          ? `Held-out scan: no recurrence in ${scanned} other executed task(s) — this is a single-case lesson so far. It may still be valid; approval remains yours.`
+          : `Held-out scan: no other executed tasks to scan yet — recurrence is unknown. Approval remains yours.`;
+    return {
+      evaluatedAt: new Date().toISOString(),
+      method: "deterministic held-out task scan (bounded 100 other executed tasks)",
+      originTaskId,
+      supportingTasks: supporting,
+      nonRecurringTasks: scanned - supporting,
+      tasksScanned: scanned,
+      verdict,
+      summary: summaryText,
+    };
+  }
+
   function getOrCreateTaskPlaybookProposal(taskId: string) {
     const task = store.getTask(taskId);
     if (!task) return null;
@@ -2658,6 +2711,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return { proposal: existing, reason: "" };
     }
     const fields = buildProposalFields(taskId, candidate, file.content, task.playbookId);
+    const evaluation = evaluatePlaybookProposal(
+      taskId,
+      candidate.rule,
+      summary.checks.find((c) => c.status === "failed")?.script ?? null,
+    );
     const proposal = store.createPlaybookProposal({
       taskId,
       playbookId: task.playbookId,
@@ -2671,6 +2729,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       changelogEntry: fields.changelogEntry,
       playbookHash: currentHash,
       savedHash: null,
+      evaluation,
     });
     return { proposal, reason: "" };
   }
@@ -3228,18 +3287,22 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
                 ? ("saved" as const)
                 : playbookProposal.status === "rejected"
                   ? ("rejected" as const)
-                  : ("failed" as const),
+                  : playbookProposal.status === "rolled_back"
+                    ? ("rolled_back" as const)
+                    : ("failed" as const),
           rule: playbookProposal.rule,
           evidence: playbookProposal.evidence,
           createdAt: playbookProposal.createdAt,
           summary:
             playbookProposal.status === "pending"
-              ? `Playbook improvement proposed (${playbookProposal.rule}) from this task's evidence: ${playbookProposal.evidence.join("; ").slice(0, 300)}. The playbook file is unchanged until you approve it.`
+              ? `Playbook improvement proposed (${playbookProposal.rule}) from this task's evidence: ${playbookProposal.evidence.join("; ").slice(0, 300)}. The playbook file is unchanged until you approve it.${playbookProposal.evaluation ? ` Evaluation (${playbookProposal.evaluation.verdict}): ${playbookProposal.evaluation.summary}` : ""}`
               : playbookProposal.status === "approved"
                 ? `Playbook update (${playbookProposal.rule}) was saved only after your approval and the save was verified.`
                 : playbookProposal.status === "rejected"
                   ? `Playbook proposal (${playbookProposal.rule}) was rejected — nothing was saved.`
-                  : `Playbook save (${playbookProposal.rule}) failed verification — treat it as not saved.`,
+                  : playbookProposal.status === "rolled_back"
+                    ? `Playbook update (${playbookProposal.rule}) was saved after your approval, then rolled back at your request — the proposed line and changelog entry were removed and the removal verified.`
+                    : `Playbook save (${playbookProposal.rule}) failed verification — treat it as not saved.`,
         }
       : { state: "none" as const, rule: null, evidence: [] as string[], createdAt: null, summary: null };
     const improvementParts = [memory.summary, playbook.summary].filter(Boolean) as string[];
@@ -6576,7 +6639,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       return;
     }
 
-    const playbookProposalActionMatch = /^\/api\/playbooks\/proposals\/([^/]+)\/(approve|reject)$/.exec(path);
+    const playbookProposalActionMatch = /^\/api\/playbooks\/proposals\/([^/]+)\/(approve|reject|rollback)$/.exec(path);
     if (playbookProposalActionMatch && method === "POST") {
       const id = decodeParam(playbookProposalActionMatch[1]!);
       if (id === null) throw new ProviderError("Invalid proposal id", 400);
@@ -6588,6 +6651,41 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       if (playbookProposalActionMatch[2] === "reject") {
         const updated = store.updatePlaybookProposal(id, { status: "rejected" });
         sendJson(res, 200, { proposal: updated });
+        return;
+      }
+      if (playbookProposalActionMatch[2] === "rollback") {
+        // Undo a previously approved save — only while the file is exactly
+        // as the approval left it (hash guard, same as approve), so any
+        // external edits since are preserved rather than clobbered.
+        if (proposal.status !== "approved") {
+          throw new ProviderError(`Proposal is ${proposal.status}; only an approved proposal can be rolled back.`, 409);
+        }
+        const file = readPlaybookFile(proposal.playbookId);
+        if (!file) {
+          throw new ProviderError("Selected playbook file is missing from the library; nothing was changed.", 409);
+        }
+        if (!proposal.savedHash || playbookContentHash(file.content) !== proposal.savedHash) {
+          throw new ProviderError(
+            "Playbook changed since this proposal was approved; nothing was changed. Review the current file before rolling back manually.",
+            409,
+          );
+        }
+        const removed = removeProposalFromContent(file.content, {
+          line: proposal.proposedLine,
+          changelogEntry: proposal.changelogEntry,
+        });
+        if (!removed) {
+          throw new ProviderError("Proposed line is no longer present in the playbook; nothing was changed.", 409);
+        }
+        const tmpPath = `${file.path}.tmp-${randomUUID()}`;
+        writeFileSync(tmpPath, removed.content, "utf8");
+        renameSync(tmpPath, file.path);
+        const saved = readFileSync(file.path, "utf8");
+        if (saved.includes(proposal.proposedLine) || saved === file.content) {
+          throw new ProviderError("Rollback failed verification; the playbook was not confirmed restored.", 500);
+        }
+        const updated = store.updatePlaybookProposal(id, { status: "rolled_back" });
+        sendJson(res, 200, { proposal: updated, verified: true, rolledBackHash: playbookContentHash(saved) });
         return;
       }
       // Approve: apply only after re-verifying the file is unchanged since
