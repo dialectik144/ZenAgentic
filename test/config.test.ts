@@ -70,3 +70,35 @@ test("loadConfig validates PORT and exposes no secrets publicly", () => {
   assert.equal(deepseek.apiKeyEnv, "DEEPSEEK_API_KEY");
   assert.equal("apiKey" in deepseek, false);
 });
+
+test("parseDotEnv strips optional leading export prefix", () => {
+  const parsed = parseDotEnv(
+    [
+      "export OPENAI_API_KEY=sk-example-123",
+      '  export  ANTHROPIC_API_KEY="sk-ant-456"  ',
+      "PLAIN=ok",
+    ].join("\n"),
+  );
+  assert.deepEqual(parsed, {
+    OPENAI_API_KEY: "sk-example-123",
+    ANTHROPIC_API_KEY: "sk-ant-456",
+    PLAIN: "ok",
+  });
+});
+
+test("claude provider accepts ANTHROPIC_API_KEY fallback and reports active env var", () => {
+  const withAnthropic = buildProviderConfigs({ ANTHROPIC_API_KEY: "sk-ant-test" });
+  const claudeFromAlias = withAnthropic.find((p) => p.id === "claude")!;
+  assert.equal(claudeFromAlias.available, true);
+  assert.equal(claudeFromAlias.apiKey, "sk-ant-test");
+  assert.equal(claudeFromAlias.apiKeyEnv, "ANTHROPIC_API_KEY");
+
+  const withBoth = buildProviderConfigs({
+    CLAUDE_API_KEY: "sk-claude-primary",
+    ANTHROPIC_API_KEY: "sk-ant-fallback",
+  });
+  const claudePrimary = withBoth.find((p) => p.id === "claude")!;
+  assert.equal(claudePrimary.apiKey, "sk-claude-primary");
+  assert.equal(claudePrimary.apiKeyEnv, "CLAUDE_API_KEY");
+});
+

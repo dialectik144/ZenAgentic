@@ -995,7 +995,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const configured = config.providers.find((p) => p.id === record.id);
       const envKeyName = record.apiKeyEnv ?? configured?.apiKeyEnv;
       const envKey = envKeyName
-        ? (config.env[envKeyName] ?? process.env[envKeyName] ?? "")
+        ? (config.env[envKeyName] || process.env[envKeyName] || "")
         : "";
       const apiKey = configured?.apiKey || envKey || (record.requiresApiKey ? "" : "not-needed");
       const available = record.requiresApiKey

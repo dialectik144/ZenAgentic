@@ -274,7 +274,8 @@ export async function chatWithAnthropic(
   fetchImpl: FetchLike = fetch,
   options: ChatOptions = {},
 ): Promise<ChatResult> {
-  const url = `${trimSlash(provider.baseUrl)}/v1/messages`;
+  const base = trimSlash(provider.baseUrl).replace(/\/v1$/i, "");
+  const url = `${base}/v1/messages`;
   const systemParts: string[] = [];
   const conversation: Array<{ role: "user" | "assistant"; content: string | unknown[] }> = [];
   for (const m of messages) {
@@ -372,7 +373,7 @@ export async function checkAnthropic(
   provider: ProviderConfig,
   fetchImpl: FetchLike = fetch,
 ): Promise<CheckResult> {
-  const base = trimSlash(provider.baseUrl);
+  const base = trimSlash(provider.baseUrl).replace(/\/v1$/i, "");
   let res: Response;
   try {
     res = await fetchImpl(`${base}/v1/models`, {

@@ -86,6 +86,33 @@ test("anthropic request shape, system extraction and response parsing", async ()
   assert.deepEqual(result, { provider: "test", model: "claude-test", reply: "part1 part2" });
 });
 
+test("anthropic endpoints strip trailing /v1 from baseUrl to avoid /v1/v1", async () => {
+  const seenUrls: string[] = [];
+  const fetchImpl = async (input: string | URL) => {
+    seenUrls.push(String(input));
+    if (String(input).endsWith("/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "claude-x" }] }), { status: 200 });
+    }
+    return new Response(
+      JSON.stringify({ model: "claude-x", content: [{ type: "text", text: "ok" }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const provider: ProviderConfig = {
+    ...base,
+    kind: "anthropic",
+    baseUrl: "https://api.anthropic.com/v1/",
+    model: "claude-x",
+  };
+  const check = await checkAnthropic(provider, fetchImpl);
+  assert.equal(check.status, "authenticated");
+  await chatWithAnthropic(provider, [{ role: "user", content: "hi" }], fetchImpl);
+  assert.deepEqual(seenUrls, [
+    "https://api.anthropic.com/v1/models",
+    "https://api.anthropic.com/v1/messages",
+  ]);
+});
+
 test("upstream errors are surfaced with status and message", async () => {
   const fetchImpl = async () =>
     new Response(JSON.stringify({ error: { message: "bad key" } }), {

@@ -57,6 +57,12 @@ const TRANSITION_ACTIONS = {
 };
 
 const AGENT_ROLES = ["planner", "builder", "researcher", "reviewer"];
+const AGENT_ROLE_HINTS = {
+  planner: "Helps break down goals, propose approaches, and shape project tasks. Does not execute tasks autonomously.",
+  builder: "Writes and edits code or artifacts when assigned to an executable project task.",
+  researcher: "Gathers information, summarizes context, and checks references within its allowed memory scope.",
+  reviewer: "Checks task output and can be selected for explicit task-level review when a verification policy is enabled.",
+};
 const TASK_STATUSES = ["PENDING", "ACTIVE", "REVIEW", "COMPLETED", "FAILED"];
 const INBOX_LABELS = {
   task_completed: "Task completed",
@@ -94,10 +100,13 @@ const state = {
   routingPreview: null,
   routingRecommendation: null,
   settingsAdvancedOpen: false,
+  agentsAdvancedOpen: false,
   overviewDetailsOpen: false,
+  integrationFilter: "all",
+  integrationSearch: "",
   relationships: null,
   calendarIntegrations: [],
-  devices: { workers: [], remoteTasks: [], counts: {}, newWorkerToken: null, taskDetails: {}, providers: [] },
+  devices: { workers: [], remoteTasks: [], counts: {}, newWorkerToken: null, tokenRevealed: false, taskDetails: {}, providers: [] },
   graphFilter: "all",
   graphSelected: null,
   taskDetails: {},
@@ -783,6 +792,7 @@ async function loadViewData(view) {
   } else if (view === "models") {
     await loadProviders();
     state.registry = await api("/api/registry");
+    state.registryModels = state.registry.models || [];
     state.runtimes = state.registry.runtimes || [];
   } else if (view === "integrations") {
     await loadProviders();
@@ -1494,10 +1504,20 @@ async function fetchConversation(id) {
   state.chat.messages = [];
   for (const m of data.messages || []) {
     if (m.role === "system") continue;
-    state.chat.history.push({ role: m.role, content: m.content });
+    if (m.role !== "error") {
+      state.chat.history.push({ role: m.role, content: m.content });
+    }
     const meta =
       m.role === "assistant" && m.provider && m.model ? `${m.provider} · ${m.model}` : undefined;
-    state.chat.messages.push({ role: m.role, content: m.content, meta });
+    state.chat.messages.push({
+      role: m.role,
+      content: m.content,
+      meta,
+      providerId: m.provider || null,
+      modelId: m.model || null,
+      createdAt: m.createdAt || null,
+      historical: true,
+    });
   }
 }
 
@@ -1708,6 +1728,23 @@ function chatConversationOptionsHtml() {
   return `<option value="" ${state.chat.activeConversationId ? "" : "selected"}>New conversation (not saved yet)</option>${items}`;
 }
 
+function chatErrorMetaText(m, idx, total) {
+  const effective = chatEffectiveProvider();
+  const registryModel = selectedChatRegistryModel();
+  const currentModelId = registryModel ? registryModel.modelId : effective?.model || null;
+  const ts = m.createdAt ? ` · ${formatDate(m.createdAt)}` : "";
+  const who = [m.providerLabel || m.providerId, m.modelId].filter(Boolean).join(" · ");
+  const isEarlierTurn =
+    Boolean(m.historical) ||
+    idx < total - 1 ||
+    (Boolean(effective && m.providerId) && m.providerId !== effective.id) ||
+    (Boolean(currentModelId && m.modelId) && m.modelId !== currentModelId);
+  if (!who) {
+    return `Earlier turn error · attribution unavailable${ts}`;
+  }
+  return `${isEarlierTurn ? "Earlier turn error" : "Request error"} · ${who}${ts}`;
+}
+
 function chatMessagesHtml() {
   if (state.chat.messages.length === 0) {
     return `
@@ -1716,102 +1753,142 @@ function chatMessagesHtml() {
         <p>Pick a provider above, check where your message will go, then send your first message. Conversations are saved automatically on this device.</p>
       </div>`;
   }
+  const total = state.chat.messages.length;
   return state.chat.messages
-    .map((m) => {
+    .map((m, idx) => {
+      const baseMeta = m.role === "error" ? chatErrorMetaText(m, idx, total) : m.meta;
       // Chat replies are generation only: no deterministic check or
       // independent reviewer runs on them, so say so instead of letting
       // the reply read as verified.
       const verificationNote =
         m.role === "assistant" && m.meta !== "thinking" ? " · verification: not run (not independently verified)" : "";
-      const displayMeta = m.meta ? `${m.meta}${verificationNote}` : verificationNote.replace(/^ · /, "");
+      const meta = baseMeta ? `${baseMeta}${verificationNote}` : verificationNote.replace(/^ · /, "");
       return `
       <div class="msg ${esc(m.role)}">
-        ${displayMeta ? `<span class="meta">${esc(displayMeta)}</span>` : ""}
+        ${meta ? `<span class="meta">${esc(meta)}</span>` : ""}
         <span>${esc(m.content)}</span>
       </div>`;
     })
     .join("");
 }
 
+function chatProviderReadinessListHtml() {
+  const active = chatEffectiveProvider();
+  return (state.providers || [])
+    .map((p) => {
+      const st = state.providerStatuses[p.id];
+      const badgeText = !p.enabled
+        ? "Disabled"
+        : !p.available && p.requiresApiKey
+          ? "Not configured"
+          : st
+            ? statusLabel(st.status)
+            : "Not checked";
+      const dotCls = !p.enabled
+        ? "muted"
+        : !p.available && p.requiresApiKey
+          ? "muted"
+          : statusDotClass(st?.status);
+      const isSelected = active && active.id === p.id;
+      return `
+        <div class="readiness-row ${isSelected ? "active" : ""}">
+          <span class="readiness-row-name"><span class="dot ${dotCls}" aria-hidden="true"></span>${esc(p.label)}</span>
+          <span class="small muted">${esc(badgeText)}</span>
+        </div>`;
+    })
+    .join("");
+}
+
 function renderChat() {
   viewRoot.innerHTML = `
-    <div class="chat-shell">
-      <div class="card chat-statusbar">
-        <div class="chat-status-main">
-          <span id="chatStatusDot" class="dot muted" aria-hidden="true"></span>
-          <span id="chatModelSummary" class="chat-model-summary">—</span>
-          <span id="statusBadge" class="status checking">Not checked</span>
-          <span id="chatDestination" class="pill">Local provider</span>
-        </div>
-        <div class="connection-actions">
-          <button id="testBtn" type="button" class="btn sm">Test Connection</button>
-          <button id="inferBtn" type="button" class="btn sm primary">Test Prompt</button>
-        </div>
-        <p id="chatNextStep" class="chat-next-step" hidden></p>
-      </div>
-
-      <div class="card">
-        <div class="chat-toolbar">
-          <label class="field-label" for="provider">Model provider</label>
-          <select id="provider" aria-label="Model provider">${chatProviderOptionsHtml()}</select>
-          <label class="field-label" for="chatRegistryModel">Registry model</label>
-          <select id="chatRegistryModel" aria-label="Registry model (optional)">${chatRegistryModelOptionsHtml()}</select>
-        </div>
-      </div>
-
-      <details class="advanced chat-details" id="chatDetails" ${state.chat.detailsOpen ? "open" : ""}>
-        <summary>Connection details</summary>
-        <div class="card connection">
-          <div class="connection-head">
-            <div>
-              <strong id="connTitle">Provider</strong>
-              <p id="connDescription" class="hint"></p>
-            </div>
+    <div class="chat-workspace">
+      <aside class="chat-side-panel" aria-label="Connections and readiness">
+        <div class="card chat-statusbar">
+          <div class="card-head" style="margin-bottom: 0.35rem">
+            <h3 class="card-title">Selected connection</h3>
           </div>
-          <dl class="connection-grid">
-            <div><dt>Model server address</dt><dd id="connUrl">—</dd></div>
-            <div><dt>Model name</dt><dd id="connModel">—</dd></div>
-            <div><dt>API key</dt><dd id="connKey">—</dd></div>
-          </dl>
-          <ul class="checks" id="chatChecks"></ul>
-          <p id="connMessage" class="conn-message"></p>
-          <p class="hint">
-            The model server address is the web address of the AI backend. Local Qwen usually uses
-            <code>http://127.0.0.1:8080/v1</code>; cloud providers use their own address. These values
-            come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
-            the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
-            sends a tiny real prompt to confirm the model can answer. Both checks and chat use the
-            selected registry model when one is chosen, otherwise the provider default model.
-          </p>
+          <div class="chat-status-main">
+            <span id="chatStatusDot" class="dot muted" aria-hidden="true"></span>
+            <span id="chatModelSummary" class="chat-model-summary">—</span>
+            <span id="statusBadge" class="status checking">Not checked</span>
+            <span id="chatDestination" class="pill">Local provider</span>
+          </div>
+          <p id="chatNextStep" class="chat-next-step" hidden></p>
+          <div class="connection-actions" style="margin-top: 0.45rem">
+            <button id="testBtn" type="button" class="btn sm">Test Connection</button>
+            <button id="inferBtn" type="button" class="btn sm primary">Test Prompt</button>
+          </div>
         </div>
-      </details>
 
-      <div class="chat-toolbar">
-        <label class="field-label" for="conversation">Conversation</label>
-        <select id="conversation" aria-label="Saved conversation">${chatConversationOptionsHtml()}</select>
-        <button id="newChat" type="button" class="btn">New chat</button>
-        <button id="deleteChat" type="button" class="btn danger">Delete</button>
+        <div class="card">
+          <div class="card-head" style="margin-bottom: 0.45rem">
+            <h3 class="card-title">Connection readiness</h3>
+          </div>
+          <p class="hint" style="margin-top: 0">Live provider status is independent from earlier errors in conversation history.</p>
+          <div id="chatProviderReadiness" class="readiness-list">${chatProviderReadinessListHtml()}</div>
+        </div>
+
+        <details class="advanced chat-details" id="chatDetails" ${state.chat.detailsOpen ? "open" : ""}>
+          <summary>Connection details</summary>
+          <div class="card connection">
+            <div class="connection-head">
+              <div>
+                <strong id="connTitle">Provider</strong>
+                <p id="connDescription" class="hint"></p>
+              </div>
+            </div>
+            <dl class="connection-grid">
+              <div><dt>Model server address</dt><dd id="connUrl">—</dd></div>
+              <div><dt>Model name</dt><dd id="connModel">—</dd></div>
+              <div><dt>API key</dt><dd id="connKey">—</dd></div>
+            </dl>
+            <ul class="checks" id="chatChecks"></ul>
+            <p id="connMessage" class="conn-message"></p>
+            <p class="hint">
+              These values come from the <code>.env</code> file next to the app. <strong>Test Connection</strong> checks
+              the address, credentials and model name without spending tokens; <strong>Test Prompt</strong>
+              sends a tiny real prompt to confirm the model can answer.
+            </p>
+          </div>
+        </details>
+      </aside>
+
+      <div class="chat-main-col">
+        <div class="card">
+          <div class="chat-toolbar">
+            <label class="field-label" for="provider">Model provider</label>
+            <select id="provider" aria-label="Model provider">${chatProviderOptionsHtml()}</select>
+            <label class="field-label" for="chatRegistryModel">Registry model</label>
+            <select id="chatRegistryModel" aria-label="Registry model (optional)">${chatRegistryModelOptionsHtml()}</select>
+          </div>
+          <div class="chat-toolbar" style="margin-top: 0.55rem; padding-top: 0.55rem; border-top: 1px solid var(--border)">
+            <label class="field-label" for="conversation">Conversation</label>
+            <select id="conversation" aria-label="Saved conversation">${chatConversationOptionsHtml()}</select>
+            <button id="newChat" type="button" class="btn sm">New chat</button>
+            <button id="deleteChat" type="button" class="btn sm danger">Delete</button>
+          </div>
+        </div>
+
+        <div id="messages" class="messages" aria-live="polite">${chatMessagesHtml()}</div>
+
+        <details class="advanced chat-options" id="chatOptions" ${state.chat.optionsOpen ? "open" : ""}>
+          <summary>Message options <span id="chatOptionsSummary" class="muted">· No extras selected</span></summary>
+          <div class="card chat-privacy">
+            <label class="check"><input type="checkbox" id="chatLocalOnly" ${state.chat.localOnly ? "checked" : ""}> Local only — only send to a provider on this device/network</label>
+            <label class="check"><input type="checkbox" id="chatPrivacyRestricted" ${state.chat.privacyRestricted ? "checked" : ""}> Privacy restricted — block remote/cloud providers</label>
+            <p class="hint">When either is on, ZenAgentic blocks the message before sending if the selected provider is not local. Nothing is spent on a blocked message.</p>
+          </div>
+          <div class="card" id="chatMemoryPanel">${chatMemoryPanelHtml()}</div>
+        </details>
+
+        <form id="composer" class="composer">
+          <label class="btn sm ghost" for="chatImageInput">Attach image</label>
+          <input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+          <span id="chatImageChip" class="hint"></span>
+          <textarea id="input" rows="2" placeholder="Message ZenAgentic… (Enter to send, Shift+Enter for new line)" aria-label="Message"></textarea>
+          <button id="send" type="submit" class="btn primary">Send</button>
+        </form>
       </div>
-
-      <div id="messages" class="messages" aria-live="polite">${chatMessagesHtml()}</div>
-
-      <details class="advanced chat-options" id="chatOptions" ${state.chat.optionsOpen ? "open" : ""}>
-        <summary>Message options <span id="chatOptionsSummary" class="muted">· No extras selected</span></summary>
-        <div class="card chat-privacy">
-          <label class="check"><input type="checkbox" id="chatLocalOnly" ${state.chat.localOnly ? "checked" : ""}> Local only — only send to a provider on this device/network</label>
-          <label class="check"><input type="checkbox" id="chatPrivacyRestricted" ${state.chat.privacyRestricted ? "checked" : ""}> Privacy restricted — block remote/cloud providers</label>
-          <p class="hint">When either is on, ZenAgentic blocks the message before sending if the selected provider is not local. Nothing is spent on a blocked message.</p>
-        </div>
-        <div class="card" id="chatMemoryPanel">${chatMemoryPanelHtml()}</div>
-      </details>
-
-      <form id="composer" class="composer">
-        <label class="btn sm ghost" for="chatImageInput">Attach image</label>
-        <input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
-        <span id="chatImageChip" class="hint"></span>
-        <textarea id="input" rows="2" placeholder="Send a message… (Enter to send, Shift+Enter for new line)" aria-label="Message"></textarea>
-        <button id="send" type="submit" class="btn primary">Send</button>
-      </form>
     </div>`;
 
   bindChatEvents();
@@ -1916,6 +1993,8 @@ function updateChatConnectionDom() {
     nextEl.textContent = next;
     nextEl.hidden = next === "";
   }
+  const readinessListEl = document.getElementById("chatProviderReadiness");
+  if (readinessListEl) readinessListEl.innerHTML = chatProviderReadinessListHtml();
   updateChatOptionsSummary();
   updateGlobalProviderBadge();
   updateSidebarStatus();
@@ -2019,6 +2098,11 @@ async function sendChatMessage() {
 
   let createdConversation = false;
   let failed = false;
+  const registryModelAtSend = selectedChatRegistryModel();
+  const effectiveTargetAtSend = chatEffectiveProvider() || provider;
+  const targetProviderId = effectiveTargetAtSend.id;
+  const targetProviderLabel = effectiveTargetAtSend.label || effectiveTargetAtSend.id;
+  const targetModelId = registryModelAtSend ? registryModelAtSend.modelId : effectiveTargetAtSend.model;
   try {
     if (!state.chat.activeConversationId) {
       const created = await api("/api/conversations", {
@@ -2030,7 +2114,7 @@ async function sendChatMessage() {
       await refreshChatConversations();
     }
 
-    const registryModel = selectedChatRegistryModel();
+    const registryModel = registryModelAtSend;
     const selectedMemoryIds = (state.chat.selectedMemoryIds || []).filter((id) => {
       const memory = (state.chat.memories || []).find((m) => m.id === id);
       return Boolean(memory && chatMemoryEligible(memory));
@@ -2088,7 +2172,14 @@ async function sendChatMessage() {
   } catch (err) {
     failed = true;
     state.chat.messages.pop();
-    state.chat.messages.push({ role: "error", content: `Error: ${err.message}` });
+    state.chat.messages.push({
+      role: "error",
+      content: `Error: ${err.message}`,
+      providerId: targetProviderId,
+      providerLabel: targetProviderLabel,
+      modelId: targetModelId,
+      createdAt: new Date().toISOString(),
+    });
     state.chat.history.pop();
     if (createdConversation && state.chat.activeConversationId) {
       await authFetch(`/api/conversations/${encodeURIComponent(state.chat.activeConversationId)}`, {
@@ -2124,6 +2215,7 @@ function bindChatEvents() {
     // A registry model belongs to one provider; clear it on provider change.
     state.chat.registryModelId = "";
     updateChatConnectionDom();
+    renderChatMessagesDom();
     refreshChatMemoryPanel();
     void runChatCheck("test");
   });
@@ -2137,6 +2229,7 @@ function bindChatEvents() {
         setSelectedProvider(model.providerId);
       }
       updateChatConnectionDom();
+      renderChatMessagesDom();
       refreshChatMemoryPanel();
       void runChatCheck("test");
     });
@@ -3346,10 +3439,12 @@ function renderAgents() {
   ).join("");
   const registryModelOptions = [
     `<option value="">None (use provider + override below)</option>`,
-    ...(state.registryModels || []).map(
-      (m) =>
-        `<option value="${esc(m.id)}" ${m.id === editing?.modelRegistryId ? "selected" : ""}>${esc(m.label)} (${esc(m.providerId)}/${esc(m.modelId)})${m.enabled ? "" : " (disabled)"}</option>`,
-    ),
+    ...(state.registryModels || [])
+      .filter((m) => m.enabled || m.id === editing?.modelRegistryId)
+      .map(
+        (m) =>
+          `<option value="${esc(m.id)}" ${m.id === editing?.modelRegistryId ? "selected" : ""}>${esc(m.label)} (${esc(m.providerId)}/${esc(m.modelId)})${m.enabled ? "" : " (disabled)"}</option>`,
+      ),
   ].join("");
   const runtimeOptions = [
     `<option value="">Default (runtime-opencode)</option>`,
@@ -3369,92 +3464,102 @@ function renderAgents() {
     .map(([k, v]) => `${k}=${v}`)
     .join(", ");
 
+  const initialRole = editing?.role || AGENT_ROLES[0];
+
   viewRoot.innerHTML = `
-    <div class="notice section">
-      <strong>Agents run via controlled task trees in Projects.</strong> Execution uses the OpenCode runtime (the default); edits and shell commands still need one-time approval in Coding Agent. Other runtimes below are stored configuration only — task execution is not implemented for them. OpenCode itself always runs its <code>build</code> agent; your profile shapes the prompt, permissions, model, memory scope and budgets around it.
+    <div class="notice info section">
+      <strong>Reusable agent profiles.</strong> Agents run via controlled task trees in Projects — choose what an agent helps with and which model it uses, then assign it to a task. File edits and shell commands still require approval.
     </div>
 
     <div class="card section">
-      <h3 class="card-title">${editing ? "Edit agent" : "New agent"}</h3>
+      <h3 class="card-title">${editing ? "Edit agent profile" : "New agent profile"}</h3>
       <form id="agentForm">
         <div class="form-grid">
           <div class="field">
             <label for="agentName">Name</label>
-            <input id="agentName" type="text" required maxlength="80" value="${esc(editing?.name || "")}" placeholder="e.g. Planner" />
+            <input id="agentName" type="text" required maxlength="80" value="${esc(editing?.name || "")}" placeholder="e.g. Research Assistant" />
           </div>
           <div class="field">
             <label for="agentRole">Role</label>
             <select id="agentRole">${roleOptions}</select>
+            <span class="hint" id="agentRoleHint">${esc(AGENT_ROLE_HINTS[initialRole] || "")}</span>
           </div>
           <div class="field">
-            <label for="agentPurpose">Purpose</label>
-            <input id="agentPurpose" type="text" maxlength="2000" value="${esc(editing?.purpose || "")}" placeholder="Short purpose of this agent" />
-          </div>
-          <div class="field">
-            <label for="agentRuntime">Execution runtime</label>
-            <select id="agentRuntime">${runtimeOptions}</select>
-            <span class="hint">Only the OpenCode runtime (default) executes task trees today.</span>
-          </div>
-          <div class="field">
-            <label for="agentProvider">Model provider / OpenCode provider</label>
-            <select id="agentProvider">${providerOptions}</select>
+            <label for="agentPurpose">What should this agent help with?</label>
+            <input id="agentPurpose" type="text" maxlength="2000" value="${esc(editing?.purpose || "")}" placeholder="e.g. Break down specs and review changes" />
           </div>
           <div class="field">
             <label for="agentRegistryModel">Registered model (optional)</label>
             <select id="agentRegistryModel">${registryModelOptions}</select>
-            <span class="hint">Selected registry model wins when the override below is empty. Choosing a registry model clears the override and sets its provider; execution pins it and fails if unavailable — never substitutes another model.</span>
+            <span class="hint">Pins a saved model and sets its provider. Fails clearly if unavailable — never substitutes another model.</span>
           </div>
           <div class="field">
-            <label for="agentModel">Model / OpenCode model id override</label>
-            <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="e.g. deepseek-v4.1-flash-free or leave empty" />
-            <span class="hint">A non-empty override takes precedence over a saved registry model; typing an override clears the registry selection.</span>
-          </div>
-          <div class="field">
-            <label for="agentMemoryAccess">Memory access</label>
-            <select id="agentMemoryAccess">
-              <option value="none" ${editing?.memoryAccess === "none" ? "selected" : ""}>None</option>
-              <option value="project" ${(!editing || editing.memoryAccess === "project") ? "selected" : ""}>Project-scoped (global + project only)</option>
-              <option value="all" ${editing?.memoryAccess === "all" ? "selected" : ""}>All allowed local memory (includes private)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="agentContextBudget">Context budget (tokens, optional)</label>
-            <input id="agentContextBudget" type="number" min="100" step="1" value="${editing?.contextBudget === null || editing?.contextBudget === undefined ? "" : esc(editing.contextBudget)}" placeholder="default 4000" />
-          </div>
-          <div class="field">
-            <label for="agentSpendingLimit">Spending limit USD (optional)</label>
-            <input id="agentSpendingLimit" type="number" min="0" step="0.0001" value="${editing?.spendingLimitUsd === null || editing?.spendingLimitUsd === undefined ? "" : esc(editing.spendingLimitUsd)}" placeholder="inherits global / task limit" />
-          </div>
-          <div class="field">
-            <label for="agentMaxConcurrency">Max concurrency</label>
-            <input id="agentMaxConcurrency" type="number" min="1" max="8" step="1" value="${esc(editing?.maxConcurrency ?? 1)}" />
-          </div>
-          <div class="field">
-            <label for="agentVerificationPolicy">Verification policy</label>
-            <select id="agentVerificationPolicy">${verificationOptions}</select>
-            <span class="hint">Stored assignment only — manual Coding Agent review uses enabled verification policies.</span>
+            <label for="agentProvider">Model provider</label>
+            <select id="agentProvider">${providerOptions}</select>
           </div>
         </div>
         <div class="field" style="margin-top: 0.65rem">
-          <label for="agentDescription">Description</label>
-          <textarea id="agentDescription" rows="2" maxlength="2000" placeholder="What does this agent do?">${esc(editing?.description || "")}</textarea>
+          <label for="agentInstructions">Standing instructions</label>
+          <textarea id="agentInstructions" rows="2" maxlength="10000" placeholder="Guidance, tone, or constraints for this agent">${esc(editing?.instructions || "")}</textarea>
         </div>
-        <div class="field" style="margin-top: 0.65rem">
-          <label for="agentInstructions">Instructions</label>
-          <textarea id="agentInstructions" rows="2" maxlength="10000" placeholder="Standing instructions for this agent">${esc(editing?.instructions || "")}</textarea>
-        </div>
-        <div class="field" style="margin-top: 0.65rem">
-          <label for="agentToolPermissions">Tool permissions (comma separated name=allow|ask|deny; can only narrow global policy)</label>
-          <input id="agentToolPermissions" type="text" maxlength="1000" value="${esc(toolPermissionsText)}" placeholder="e.g. edit=ask, shell=ask, edit=deny" />
-        </div>
-        <div class="field" style="margin-top: 0.65rem">
-          <label for="agentProjectIds">Allowed project ids (comma separated; empty = any project)</label>
-          <input id="agentProjectIds" type="text" maxlength="1000" value="${esc((editing?.projectIds || []).join(", "))}" placeholder="Optional project ids" />
-        </div>
-        <div class="field" style="margin-top: 0.65rem">
-          <label for="agentPermissions">Permission labels (descriptive only — enforcement is via Tool permissions)</label>
-          <input id="agentPermissions" type="text" maxlength="800" value="${esc((editing?.permissions || []).join(", "))}" placeholder="e.g. read, plan" />
-        </div>
+
+        <details class="advanced" id="agentAdvanced" style="margin-top: 0.85rem" ${state.agentsAdvancedOpen ? "open" : ""}>
+          <summary>Specialist, access &amp; runtime settings</summary>
+          <div class="form-grid" style="margin-top: 0.65rem">
+            <div class="field">
+              <label for="agentMemoryAccess">Memory access</label>
+              <select id="agentMemoryAccess">
+                <option value="none" ${editing?.memoryAccess === "none" ? "selected" : ""}>None</option>
+                <option value="project" ${(!editing || editing.memoryAccess === "project") ? "selected" : ""}>Project-scoped (global + project only)</option>
+                <option value="all" ${editing?.memoryAccess === "all" ? "selected" : ""}>All allowed local memory (includes private)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="agentContextBudget">Context budget (tokens, optional)</label>
+              <input id="agentContextBudget" type="number" min="100" step="1" value="${editing?.contextBudget === null || editing?.contextBudget === undefined ? "" : esc(editing.contextBudget)}" placeholder="default 4000" />
+            </div>
+            <div class="field">
+              <label for="agentSpendingLimit">Spending limit USD (optional)</label>
+              <input id="agentSpendingLimit" type="number" min="0" step="0.0001" value="${editing?.spendingLimitUsd === null || editing?.spendingLimitUsd === undefined ? "" : esc(editing.spendingLimitUsd)}" placeholder="inherits global / task limit" />
+            </div>
+            <div class="field">
+              <label for="agentMaxConcurrency">Max concurrency</label>
+              <input id="agentMaxConcurrency" type="number" min="1" max="8" step="1" value="${esc(editing?.maxConcurrency ?? 1)}" />
+            </div>
+            <div class="field">
+              <label for="agentVerificationPolicy">Verification policy</label>
+              <select id="agentVerificationPolicy">${verificationOptions}</select>
+              <span class="hint">Optional reviewer gate used during explicit task review when the policy is enabled.</span>
+            </div>
+            <div class="field">
+              <label for="agentModel">Model ID override (optional)</label>
+              <input id="agentModel" type="text" maxlength="120" value="${esc(editing?.model || "")}" placeholder="Leave empty to use registered or provider default" />
+              <span class="hint">A non-empty override takes precedence over a saved registry model; typing an override clears the registry selection.</span>
+            </div>
+            <div class="field">
+              <label for="agentRuntime">Execution runtime</label>
+              <select id="agentRuntime">${runtimeOptions}</select>
+              <span class="hint">Only the OpenCode runtime executes task trees today (OpenCode always runs its <code>build</code> agent; your profile shapes the prompt, permissions, model, memory scope and budgets around it). Other runtimes are stored configuration only.</span>
+            </div>
+          </div>
+          <div class="field" style="margin-top: 0.65rem">
+            <label for="agentDescription">Longer description (optional)</label>
+            <textarea id="agentDescription" rows="2" maxlength="2000" placeholder="Optional notes about when to pick this profile">${esc(editing?.description || "")}</textarea>
+          </div>
+          <div class="field" style="margin-top: 0.65rem">
+            <label for="agentToolPermissions">Tool permissions (comma separated name=allow|ask|deny; can only narrow global policy)</label>
+            <input id="agentToolPermissions" type="text" maxlength="1000" value="${esc(toolPermissionsText)}" placeholder="e.g. edit=ask, shell=ask, edit=deny" />
+          </div>
+          <div class="field" style="margin-top: 0.65rem">
+            <label for="agentProjectIds">Allowed project ids (comma separated; empty = any project)</label>
+            <input id="agentProjectIds" type="text" maxlength="1000" value="${esc((editing?.projectIds || []).join(", "))}" placeholder="Optional project ids" />
+          </div>
+          <div class="field" style="margin-top: 0.65rem">
+            <label for="agentPermissions">Permission labels (descriptive only — enforcement is via Tool permissions)</label>
+            <input id="agentPermissions" type="text" maxlength="800" value="${esc((editing?.permissions || []).join(", "))}" placeholder="e.g. read, plan" />
+          </div>
+        </details>
+
         <div class="form-actions">
           <button type="submit" class="btn primary">${editing ? "Save agent" : "Create agent"}</button>
           ${editing ? `<button type="button" class="btn ghost" id="cancelAgentEdit">Cancel</button>` : ""}
@@ -3465,21 +3570,24 @@ function renderAgents() {
     <div class="grid two-col">
       ${
         state.agents.length === 0
-          ? `<div class="card"><div class="empty-state"><strong>No agents defined</strong>Create an agent above.</div></div>`
+          ? `<div class="card"><div class="empty-state"><strong>No agents defined</strong>Create an agent profile above.</div></div>`
           : state.agents
-              .map(
-                (a) => `
+              .map((a) => {
+                const isExecutable = !a.runtime || a.runtime.kind === "opencode";
+                return `
           <div class="item-card">
             <div class="row spread">
               <span class="item-title">${esc(a.name)}</span>
-              <span class="badge-role">${esc(a.role)}</span>
+              <div class="row">
+                <span class="badge-role">${esc(a.role)}</span>
+                <span class="chip ${isExecutable ? "COMPLETED" : "PENDING"}">${isExecutable ? "Executable in Projects" : "Profile only"}</span>
+              </div>
             </div>
-            <div class="item-body">${esc(a.description || "No description")}</div>
+            <div class="item-body">${esc(a.purpose || a.description || "No purpose set")}</div>
             <dl class="kv">
-              <dt>Purpose</dt><dd>${esc(a.purpose || "—")}</dd>
-              <dt>Runtime</dt><dd>${a.runtime ? `${esc(a.runtime.name)} (${esc(a.runtime.kind)})` : "runtime-opencode (default)"}</dd>
-              <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
               <dt>Model</dt><dd>${agentModelLine(a)}</dd>
+              <dt>Provider</dt><dd>${esc(a.providerLabel || a.providerId)}</dd>
+              <dt>Runtime</dt><dd>${a.runtime ? `${esc(a.runtime.name)} (${esc(a.runtime.kind)})` : "Default (OpenCode)"}</dd>
               <dt>Memory</dt><dd>${esc(a.memoryAccess || "project")}${(a.projectIds || []).length > 0 ? ` · projects: ${esc(a.projectIds.join(", "))}` : " · any project"}</dd>
               <dt>Budgets</dt><dd>context: ${a.contextBudget === null || a.contextBudget === undefined ? "default 4000" : esc(a.contextBudget)} · spend: ${a.spendingLimitUsd === null || a.spendingLimitUsd === undefined ? "inherit" : "$" + esc(a.spendingLimitUsd)} · concurrency: ${esc(a.maxConcurrency ?? 1)}</dd>
               <dt>Tool permissions</dt><dd>${
@@ -3488,15 +3596,11 @@ function renderAgents() {
                   : `<span class="muted">inherit global</span>`
               }</dd>
               <dt>Verification</dt><dd>${a.verificationPolicyId ? `${esc(a.verificationPolicyId)} <span class="muted">(stored only — not wired to automatic verification or task review)</span>` : "none"}</dd>
-              <dt>Permission labels</dt><dd>${
-                a.permissions && a.permissions.length > 0
-                  ? a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")
-                  : `<span class="muted">none</span>`
-              } <span class="muted">(descriptive only — not enforced)</span></dd>
-              <dt>Execution</dt><dd class="muted">${a.runtime && a.runtime.kind !== "opencode"
-                ? "Configuration only — only the OpenCode runtime executes task trees; switch this agent to OpenCode/default to run it"
+              ${a.permissions && a.permissions.length > 0 ? `<dt>Permission labels</dt><dd>${a.permissions.map((p) => `<span class="tag">${esc(p)}</span>`).join(" ")} <span class="muted">(descriptive only — not enforced)</span></dd>` : ""}
+              <dt>Execution</dt><dd class="muted">${!isExecutable
+                ? "Profile only — this runtime does not execute task trees yet; switch runtime to Default (OpenCode) to run in Projects"
                 : a.modelSource === "registry"
-                  ? `Registry model pins execution when its provider is offered by OpenCode (fails clearly if disabled/unavailable, no substitute); otherwise it is chat/routing configuration and OpenCode execution falls back, recorded in task history`
+                  ? "Registry model pins execution when its provider is offered by OpenCode (fails clearly if disabled/unavailable, no substitute); otherwise it is chat/routing configuration and OpenCode execution falls back, recorded in task history"
                   : a.modelSource === "override"
                     ? "Model override applies at execution; it must be offered by OpenCode or the run fails (no substitute)"
                     : "No model pinned — execution picks a live free/default OpenCode model and records the choice in task history"}</dd>
@@ -3505,8 +3609,8 @@ function renderAgents() {
               <button type="button" class="btn sm" data-edit-agent="${esc(a.id)}">Edit</button>
               <button type="button" class="btn sm danger" data-delete-agent="${esc(a.id)}">Delete</button>
             </div>
-          </div>`,
-              )
+          </div>`;
+              })
               .join("")
       }
     </div>
@@ -3517,6 +3621,19 @@ function renderAgents() {
 
 function bindAgentsEvents() {
   const form = document.getElementById("agentForm");
+  const roleSelect = document.getElementById("agentRole");
+  const roleHint = document.getElementById("agentRoleHint");
+  if (roleSelect && roleHint) {
+    roleSelect.addEventListener("change", () => {
+      roleHint.textContent = AGENT_ROLE_HINTS[roleSelect.value] || "";
+    });
+  }
+  const agentAdvanced = document.getElementById("agentAdvanced");
+  if (agentAdvanced) {
+    agentAdvanced.addEventListener("toggle", () => {
+      state.agentsAdvancedOpen = agentAdvanced.open;
+    });
+  }
   const registrySelect = document.getElementById("agentRegistryModel");
   const providerSelect = document.getElementById("agentProvider");
   const modelInput = document.getElementById("agentModel");
@@ -3994,10 +4111,18 @@ function renderDevices() {
   const counts = d.counts || {};
   const online = workers.filter((w) => w.online).length;
   const tokenNotice = d.newWorkerToken
-    ? `<div class="section card"><h3 class="card-title">New worker token (shown once)</h3>
-       <p class="muted">Store it on the worker machine now (environment variable <code>ZENAGENTIC_WORKER_TOKEN</code>). It cannot be retrieved again; revoke and recreate the worker if lost.</p>
-       <code class="mono">${esc(d.newWorkerToken)}</code>
-       <div class="row"><button type="button" class="btn sm" id="dwDismissToken">Dismiss</button></div></div>`
+    ? `<div class="section card">
+        <div class="card-head">
+          <h3 class="card-title">New worker registration token (one-time)</h3>
+          <span class="pill warn">Shown once</span>
+        </div>
+        <p class="muted">Store it on the worker machine as <code>ZENAGENTIC_WORKER_TOKEN</code>. It stays hidden until you click Reveal and cannot be retrieved after dismissing.</p>
+        ${d.tokenRevealed ? `<code class="mono" id="dwTokenValue">${esc(d.newWorkerToken)}</code>` : `<p class="hint" id="dwTokenHidden">Token is hidden for safety. Click “Reveal one-time token” when ready to copy.</p>`}
+        <div class="row" style="margin-top: 0.5rem">
+          <button type="button" class="btn sm primary" id="dwRevealToken">${d.tokenRevealed ? "Hide token" : "Reveal one-time token"}</button>
+          <button type="button" class="btn sm" id="dwDismissToken">Dismiss</button>
+        </div>
+      </div>`
     : "";
   const workerRows = workers.length
     ? workers
@@ -4018,7 +4143,39 @@ function renderDevices() {
           </tr>`,
         )
         .join("")
-    : `<tr><td colspan="7" class="muted">No workers registered. Create one below or run <code>npm run worker</code> on another device after registering it here. Local execution is unaffected.</td></tr>`;
+    : `<tr><td colspan="7" class="muted">No workers registered yet. Register a device below to run remote tasks. Local execution is unaffected.</td></tr>`;
+  const workerMobileCards = workers.length
+    ? workers
+        .map(
+          (w) => `
+          <div class="item-card">
+            <div class="row spread">
+              <span class="item-title">${esc(w.name)}</span>
+              <div class="row">
+                <span class="pill ${w.online ? "ok" : ""}">${w.online ? "online" : "offline"}</span>
+                <span class="pill ${w.status === "active" ? "ok" : w.status === "revoked" ? "bad" : "warn"}">${esc(w.status)}</span>
+              </div>
+            </div>
+            <div class="item-meta">
+              <span class="mono">${esc(w.id)}</span>
+              <span>Last seen: ${w.lastSeenAt ? esc(formatDate(w.lastSeenAt)) : "never"}</span>
+            </div>
+            <div class="row" style="flex-wrap: wrap">
+              ${(w.capabilities || []).map((c) => `<span class="pill">${esc(c)}</span>`).join("") || '<span class="muted small">no capabilities</span>'}
+            </div>
+            <div class="item-meta">
+              <span>Network: ${esc(w.networkType || "none")}${w.networkAddress ? ` · ${esc(w.networkAddress)}` : ""}</span>
+              <span>Data: ${esc((w.dataClasses || []).join(", ") || "public only")}</span>
+              <span>Active tasks: ${esc(w.activeTaskCount || 0)} / ${esc(w.maxConcurrency || 1)}</span>
+            </div>
+            <div class="item-actions">
+              ${w.status === "pending" ? `<button type="button" class="btn sm primary" data-worker-approve="${esc(w.id)}">Approve</button>` : ""}
+              ${w.status !== "revoked" ? `<button type="button" class="btn sm danger" data-worker-revoke="${esc(w.id)}">Revoke</button>` : ""}
+            </div>
+          </div>`,
+        )
+        .join("")
+    : `<div class="empty-state"><strong>No workers registered</strong>Register a device below to run remote tasks. Local execution is unaffected.</div>`;
   const taskRows = tasks.length
     ? tasks
         .map((t) => {
@@ -4046,61 +4203,84 @@ function renderDevices() {
   viewRoot.innerHTML = `
     ${tokenNotice}
     <div class="section grid stats-grid">
-      <div class="stat"><div class="stat-label">Workers online</div><div class="stat-value">${formatTokens(online)} / ${formatTokens(workers.length)}</div><div class="stat-hint">Heartbeat within 90s; private-network membership alone grants nothing — per-worker tokens required</div></div>
-      <div class="stat"><div class="stat-label">Remote tasks</div><div class="stat-value">${formatTokens(tasks.length)}</div><div class="stat-hint">queued ${esc(counts.queued || 0)} · running ${esc((counts.running || 0) + (counts.leased || 0))} · uncertain ${esc(counts.uncertain || 0)} · completed ${esc(counts.completed || 0)}</div></div>
-      <div class="stat"><div class="stat-label">Private-remote inference</div><div class="stat-value">${formatTokens(privateProviders.length)}</div><div class="stat-hint">${privateProviders.length ? esc(privateProviders.map((p) => p.label).join(", ")) : "No private-remote (LAN/Tailscale GPU) providers configured"}</div></div>
+      <div class="stat"><div class="stat-label">Workers online</div><div class="stat-value">${formatTokens(online)} / ${formatTokens(workers.length)}</div><div class="stat-hint">Heartbeat within 90s · per-worker tokens required</div></div>
+      <div class="stat"><div class="stat-label">Queued &amp; remote tasks</div><div class="stat-value">${formatTokens(counts.queued || 0)} queued</div><div class="stat-hint">total ${formatTokens(tasks.length)} · running ${esc((counts.running || 0) + (counts.leased || 0))} · uncertain ${esc(counts.uncertain || 0)} · completed ${esc(counts.completed || 0)}</div></div>
+      <div class="stat"><div class="stat-label">Local execution</div><div class="stat-value" style="color: var(--ok)">Unaffected</div><div class="stat-hint">${privateProviders.length ? `Private-remote providers: ${esc(privateProviders.map((p) => p.label).join(", "))}` : "Tasks on this device always work regardless of remote worker status"}</div></div>
     </div>
 
     <div class="section card">
-      <h3 class="card-title">Remote workers</h3>
-      <div class="table-wrap"><table class="table">
-        <thead><tr><th>Worker</th><th>Status</th><th>Capabilities</th><th>Network</th><th>Last heartbeat</th><th>Resources</th><th></th></tr></thead>
-        <tbody>${workerRows}</tbody>
-      </table></div>
-      <p class="muted">Workers are least-privilege: they hold only their own token, cannot expand their capabilities, and report results as untrusted data. Revoked workers fail authentication immediately.</p>
+      <div class="card-head">
+        <h3 class="card-title">Remote workers</h3>
+        <span class="pill">${workers.length} registered</span>
+      </div>
+      <div class="devices-desktop-only">
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Worker</th><th>Status</th><th>Capabilities</th><th>Network</th><th>Last seen</th><th>Resources</th><th></th></tr></thead>
+          <tbody>${workerRows}</tbody>
+        </table></div>
+      </div>
+      <div class="devices-mobile-only">${workerMobileCards}</div>
+
+      <details class="collapsible-card">
+        <summary>+ Register a worker (admin)</summary>
+        <form id="dwCreateForm" class="form-grid" style="margin-top: 0.7rem">
+          <div class="field"><label for="dwName">Name</label><input id="dwName" type="text" required maxlength="120" placeholder="e.g. desktop-gpu or vps-orchestrator"></div>
+          <div class="field"><label for="dwNetworkType">Network type</label><select id="dwNetworkType"><option value="none">none / loopback</option><option value="tailscale">tailscale</option><option value="lan">lan</option><option value="other-private">other private</option></select></div>
+          <div class="field"><label for="dwNetworkAddress">Network address (MagicDNS/IP, informational)</label><input id="dwNetworkAddress" type="text" maxlength="500" placeholder="desktop.tailnet.ts.net"></div>
+          <div class="field"><label for="dwMaxConcurrency">Max concurrency</label><input id="dwMaxConcurrency" type="number" min="1" max="32" value="1"></div>
+          <fieldset><legend>Capabilities</legend>
+            ${["echo", "workspace-list", "workspace-read", "inference"].map((c) => `<label class="check"><input type="checkbox" class="dw-cap" value="${c}" ${c === "echo" ? "checked" : ""}> ${c}</label>`).join(" ")}
+          </fieldset>
+          <label class="check"><input type="checkbox" id="dwPrivateData"> Authorised for private-project data</label>
+          <button type="submit" class="btn primary">Create worker (generates one-time token)</button>
+        </form>
+        <p class="hint" style="margin-top: 0.5rem">On the worker device: <code>ZENAGENTIC_WORKER_ID=… ZENAGENTIC_WORKER_TOKEN=… npm run worker</code> (see <code>docs/DISTRIBUTED.md</code>).</p>
+      </details>
     </div>
 
-    <div class="section card">
-      <h3 class="card-title">Register a worker (admin)</h3>
-      <form id="dwCreateForm" class="form-grid">
-        <div class="field"><label for="dwName">Name</label><input id="dwName" type="text" required maxlength="120" placeholder="e.g. desktop-gpu or vps-orchestrator"></div>
-        <div class="field"><label for="dwNetworkType">Network type</label><select id="dwNetworkType"><option value="none">none / loopback</option><option value="tailscale">tailscale</option><option value="lan">lan</option><option value="other-private">other private</option></select></div>
-        <div class="field"><label for="dwNetworkAddress">Network address (MagicDNS/IP, informational)</label><input id="dwNetworkAddress" type="text" maxlength="500" placeholder="desktop.tailnet.ts.net"></div>
-        <div class="field"><label for="dwMaxConcurrency">Max concurrency</label><input id="dwMaxConcurrency" type="number" min="1" max="32" value="1"></div>
-        <fieldset><legend>Capabilities</legend>
-          ${["echo", "workspace-list", "workspace-read", "inference"].map((c) => `<label class="check"><input type="checkbox" class="dw-cap" value="${c}" ${c === "echo" ? "checked" : ""}> ${c}</label>`).join(" ")}
-        </fieldset>
-        <label class="check"><input type="checkbox" id="dwPrivateData"> Authorised for private-project data</label>
-        <button type="submit" class="btn primary">Create worker &amp; show token once</button>
-      </form>
-      <p class="muted">Then on the device: <code>ZENAGENTIC_WORKER_ID=… ZENAGENTIC_WORKER_TOKEN=… npm run worker</code> (see <code>docs/DISTRIBUTED.md</code>). Self-registration with an enrolment token creates a <em>pending</em> worker that needs approval above.</p>
-    </div>
+    <div class="grid two-col section">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Remote task queue</h3>
+          <span class="pill">${tasks.length} task(s)</span>
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Task</th><th>Status</th><th>Worker / attempts</th><th>Linked task</th><th>Result / error</th><th></th></tr></thead>
+          <tbody>${taskRows}</tbody>
+        </table></div>
+        <details class="collapsible-card">
+          <summary>+ Assign a remote task</summary>
+          <form id="rtCreateForm" class="form-grid" style="margin-top: 0.7rem">
+            <div class="field"><label for="rtKind">Kind</label><select id="rtKind"><option value="echo">echo</option><option value="workspace-list">workspace-list</option><option value="workspace-read">workspace-read</option><option value="inference">inference</option></select></div>
+            <div class="field"><label for="rtWorker">Worker</label><select id="rtWorker"><option value="">any authorised worker</option>${workers.filter((w) => w.status === "active").map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></div>
+            <div class="field"><label for="rtPayload">Payload (JSON)</label><textarea id="rtPayload" rows="3">{"text": "hello from mission control"}</textarea></div>
+            <div class="field"><label for="rtIdem">Idempotency key</label><input id="rtIdem" type="text" maxlength="200" placeholder="optional — resubmission returns the same task"></div>
+            <div class="field"><label for="rtTimeout">Timeout (ms)</label><input id="rtTimeout" type="number" min="1000" max="600000" placeholder="default"></div>
+            <div class="field"><label for="rtCost">Estimated cost USD</label><input id="rtCost" type="number" min="0" step="any" placeholder="unknown if empty"></div>
+            <label class="check"><input type="checkbox" id="rtPrivate"> Payload contains private/project data</label>
+            <label class="check"><input type="checkbox" id="rtAllowRemote"> I authorise sending this data remotely</label>
+            <button type="submit" class="btn primary">Queue remote task</button>
+          </form>
+        </details>
+      </div>
 
-    <div class="section card">
-      <h3 class="card-title">Assign a remote task</h3>
-      <form id="rtCreateForm" class="form-grid">
-        <div class="field"><label for="rtKind">Kind</label><select id="rtKind"><option value="echo">echo</option><option value="workspace-list">workspace-list</option><option value="workspace-read">workspace-read</option><option value="inference">inference</option></select></div>
-        <div class="field"><label for="rtWorker">Worker</label><select id="rtWorker"><option value="">any authorised worker</option>${workers.filter((w) => w.status === "active").map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select></div>
-        <div class="field"><label for="rtPayload">Payload (JSON)</label><textarea id="rtPayload" rows="3">{"text": "hello from mission control"}</textarea></div>
-        <div class="field"><label for="rtIdem">Idempotency key</label><input id="rtIdem" type="text" maxlength="200" placeholder="optional — resubmission returns the same task"></div>
-        <div class="field"><label for="rtTimeout">Timeout (ms)</label><input id="rtTimeout" type="number" min="1000" max="600000" placeholder="default"></div>
-        <div class="field"><label for="rtCost">Estimated cost USD</label><input id="rtCost" type="number" min="0" step="any" placeholder="unknown if empty"></div>
-        <label class="check"><input type="checkbox" id="rtPrivate"> Payload contains private/project data</label>
-        <label class="check"><input type="checkbox" id="rtAllowRemote"> I authorise sending this data remotely</label>
-        <button type="submit" class="btn primary">Queue remote task</button>
-      </form>
-      <p class="muted">Local-only/privacy-restricted project tasks cannot be assigned remotely. Execution location is explicit: the selected worker (or pool) must advertise the capability.</p>
-    </div>
-
-    <div class="section card">
-      <h3 class="card-title">Remote tasks</h3>
-      <div class="table-wrap"><table class="table">
-        <thead><tr><th>Task</th><th>Status</th><th>Worker / attempts</th><th>Linked task</th><th>Result / error</th><th></th></tr></thead>
-        <tbody>${taskRows}</tbody>
-      </table></div>
+      <div class="card">
+        <h3 class="card-title">Remote execution: privacy &amp; authorization</h3>
+        <div class="callout-info" style="margin-top: 0.5rem">
+          <strong>Network presence does not grant permission.</strong> Being online on a LAN or Tailscale network only means a device is reachable. A worker can run tasks only with its per-worker token and your explicit authorization.
+        </div>
+        <ul class="devices-policy-list">
+          <li><span>✓</span><span><strong>Least-privilege workers:</strong> each device holds only its own token and cannot expand its declared capabilities.</span></li>
+          <li><span>✓</span><span><strong>Explicit authorization:</strong> local-only or privacy-restricted tasks are never sent remotely without consent.</span></li>
+          <li><span>✓</span><span><strong>Uncertain tasks never silently rerun:</strong> if a worker disconnects mid-task, it parks as <em>uncertain</em> until you explicitly requeue or mark failed.</span></li>
+          <li><span>✓</span><span><strong>Local execution is unaffected:</strong> you can always run tasks locally on this device regardless of remote workers.</span></li>
+        </ul>
+      </div>
     </div>`;
+  const revealBtn = document.getElementById("dwRevealToken");
+  if (revealBtn) revealBtn.addEventListener("click", () => { d.tokenRevealed = !d.tokenRevealed; renderDevices(); });
   const dismiss = document.getElementById("dwDismissToken");
-  if (dismiss) dismiss.addEventListener("click", () => { d.newWorkerToken = null; renderDevices(); });
+  if (dismiss) dismiss.addEventListener("click", () => { d.newWorkerToken = null; d.tokenRevealed = false; renderDevices(); });
   document.querySelectorAll("[data-worker-approve]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
@@ -4215,31 +4395,53 @@ function renderSettings() {
     byModel: [],
   };
   const errors = state.errors?.errors || [];
+  const orch = state.registry?.orchestration || {
+    maxParallelSessions: 1,
+    defaultTimeoutMs: 120000,
+    spendingLimitUsd: null,
+    perTaskSpendingLimitUsd: null,
+    maxDelegationDepth: 2,
+  };
   viewRoot.innerHTML = `
     <div class="grid two-col">
       <div class="card">
-        <h3 class="card-title">Model providers (read-only summary)</h3>
-        <div class="stack">
-          ${state.providers
-            .map(
-              (p) => `
-            <div class="item-card">
-              <div class="row spread">
-                <span class="item-title">${esc(p.label)}</span>
-                <span class="pill"><span class="dot ${statusDotClass(state.providerStatuses[p.id]?.status)}"></span>${esc(state.providerStatuses[p.id] ? statusLabel(state.providerStatuses[p.id].status) : "Not checked")}</span>
-              </div>
-              <dl class="kv">
-                <dt>Provider id</dt><dd class="mono">${esc(p.id)}</dd>
-                <dt>Type</dt><dd>${esc(p.kind)} (${esc(p.category)})</dd>
-                <dt>Model server address</dt><dd class="mono">${esc(p.baseUrl)}</dd>
-                <dt>Model name</dt><dd class="mono">${esc(p.model)}</dd>
-                <dt>API key</dt><dd>${!p.requiresApiKey ? "Not needed (local)" : p.hasApiKey ? `Provided via ${esc(p.apiKeyEnv)}` : `Missing (${esc(p.apiKeyEnv)})`}</dd>
-              </dl>
-            </div>`,
-            )
-            .join("")}
+        <h3 class="card-title">Execution &amp; budget limits</h3>
+        <p class="hint">Enforced at task execution and model-request boundaries. Leave spending limits blank for no cap.</p>
+        <form id="orchForm" class="stack">
+          <div class="form-grid">
+            <div class="field">
+              <label for="orchMaxParallel">Max parallel coding sessions</label>
+              <input id="orchMaxParallel" type="number" min="1" max="32" step="1" value="${esc(orch.maxParallelSessions)}" />
+            </div>
+            <div class="field">
+              <label for="orchTimeoutMs">Default timeout (ms)</label>
+              <input id="orchTimeoutMs" type="number" min="100" max="86400000" step="1" value="${esc(orch.defaultTimeoutMs)}" />
+            </div>
+            <div class="field">
+              <label for="orchSpendingLimit">Aggregate spending limit USD (blank = none)</label>
+              <input id="orchSpendingLimit" type="number" min="0" step="0.0001" value="${orch.spendingLimitUsd === null || orch.spendingLimitUsd === undefined ? "" : esc(orch.spendingLimitUsd)}" />
+            </div>
+            <div class="field">
+              <label for="orchPerTaskLimit">Per-task spending limit USD (blank = none)</label>
+              <input id="orchPerTaskLimit" type="number" min="0" step="0.0001" value="${orch.perTaskSpendingLimitUsd === null || orch.perTaskSpendingLimitUsd === undefined ? "" : esc(orch.perTaskSpendingLimitUsd)}" />
+            </div>
+            <div class="field">
+              <label for="orchMaxDelegationDepth">Max delegation depth (0–10)</label>
+              <input id="orchMaxDelegationDepth" type="number" min="0" max="10" step="1" value="${esc(orch.maxDelegationDepth ?? 2)}" />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn sm primary">Save limits</button>
+          </div>
+        </form>
+        <div style="margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border)">
+          <strong class="small">Where other configuration lives</strong>
+          <p class="hint" style="margin: 0.25rem 0 0.5rem">Providers, API-key setup, models, and runtimes live in <strong>Models</strong>; OpenCode, MCP servers, and plugins live in <strong>Integrations</strong>.</p>
+          <div class="row">
+            <button type="button" class="btn sm" data-goto="models">Open Models</button>
+            <button type="button" class="btn sm" data-goto="integrations">Open Integrations</button>
+          </div>
         </div>
-        <p class="hint">Secrets are never shown in the browser. Edit <code>.env</code> next to the app and restart <code>npm start</code> to change providers, addresses or models.</p>
       </div>
 
       <div class="card">
@@ -4381,6 +4583,12 @@ function renderSettings() {
       toast(`Restore failed: ${err.message}`, "error");
     }
   });
+  viewRoot.querySelectorAll("[data-goto]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-goto");
+      if (target) navigate(target);
+    });
+  });
   bindRegistryEvents();
   const advancedDetails = viewRoot.querySelector("details.advanced");
   if (advancedDetails) {
@@ -4394,34 +4602,19 @@ function registrySectionHtml(registry) {
   if (!registry) {
     return `<div class="card section"><h3 class="card-title">Universal orchestration foundation</h3><p class="muted">Registry data unavailable.</p></div>`;
   }
-  const orch = registry.orchestration || {
-    maxParallelSessions: 1,
-    defaultTimeoutMs: 120000,
-    spendingLimitUsd: null,
-    perTaskSpendingLimitUsd: null,
-  };
   const providers = registry.providers || [];
   const models = registry.models || [];
   const runtimes = registry.runtimes || [];
   const tools = registry.tools || [];
   const policies = registry.verificationPolicies || [];
   const routes = registry.routingRules || [];
-  const integrations = registry.integrations || [];
   const agents = state.agents || [];
-  const providerOptions =
-    providers.length === 0
-      ? `<option value="">No providers</option>`
-      : providers
-          .map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`)
-          .join("");
+  const enabledModels = models.filter((m) => m.enabled);
   const modelOptions =
-    models.length === 0
-      ? `<option value="">No registry models</option>`
-      : models
-          .map(
-            (m) =>
-              `<option value="${esc(m.id)}">${esc(m.label)}${m.enabled ? "" : " (disabled)"}</option>`,
-          )
+    enabledModels.length === 0
+      ? `<option value="">No enabled registry models</option>`
+      : enabledModels
+          .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
           .join("");
   const agentOptions =
     agents.length === 0
@@ -4429,55 +4622,16 @@ function registrySectionHtml(registry) {
       : agents
           .map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.role)})</option>`)
           .join("");
-  const runtimeOptions = runtimes
-    .map((r) => `<option value="${esc(r.id)}">${esc(r.name)} (${esc(r.kind)})</option>`)
-    .join("");
-  const statusFor = (id) => state.providerStatuses[id] || null;
-  const formatNum = (v, suffix = "") =>
-    v === null || v === undefined ? "unknown" : `${Number(v).toFixed(2)}${suffix}`;
-  const modelCheckFor = (id) => (state.modelChecks || {})[id] || null;
 
   return `
     <div class="card section">
-      <h3 class="card-title">Universal orchestration foundation</h3>
+      <h3 class="card-title">Advanced policies, routing &amp; registry summary</h3>
       <p class="hint">
-        Separate registries hold providers/endpoints, models, runtimes, agents, tools/plugins/MCP, integrations and verification policies.
-        Controlled parent-child task orchestration through OpenCode and manual Coding Agent task review are implemented; automatic verification execution is <strong>not implemented yet</strong>.
-        Enforced today: provider/model/integration enable switches, concurrency limit, per-session timeout, aggregate and per-task spending limits,
-        tool/agent permission intersection, per-agent model assignment and privacy-scoped memory context.
+        Providers, models, and runtimes are managed in <strong>Models</strong>; OpenCode, MCP servers, and plugins are managed in <strong>Integrations</strong>.
+        Use this section for tool permissions, verification policies, deterministic task routing rules, and the relationship view.
       </p>
 
       <div class="grid two-col" style="margin-top: 0.75rem">
-        <div class="item-card">
-          <strong class="item-title">Execution and budget limits</strong>
-          <form id="orchForm" class="stack">
-            <div class="form-grid">
-              <div class="field">
-                <label for="orchMaxParallel">Max parallel coding sessions</label>
-                <input id="orchMaxParallel" type="number" min="1" max="32" step="1" value="${esc(orch.maxParallelSessions)}" />
-              </div>
-              <div class="field">
-                <label for="orchTimeoutMs">Default timeout (ms)</label>
-                <input id="orchTimeoutMs" type="number" min="100" max="86400000" step="1" value="${esc(orch.defaultTimeoutMs)}" />
-              </div>
-              <div class="field">
-                <label for="orchSpendingLimit">Aggregate spending limit USD (blank = none)</label>
-                <input id="orchSpendingLimit" type="number" min="0" step="0.0001" value="${orch.spendingLimitUsd === null || orch.spendingLimitUsd === undefined ? "" : esc(orch.spendingLimitUsd)}" />
-              </div>
-              <div class="field">
-                <label for="orchPerTaskLimit">Per-task spending limit USD (blank = none)</label>
-                <input id="orchPerTaskLimit" type="number" min="0" step="0.0001" value="${orch.perTaskSpendingLimitUsd === null || orch.perTaskSpendingLimitUsd === undefined ? "" : esc(orch.perTaskSpendingLimitUsd)}" />
-              </div>
-              <div class="field">
-                <label for="orchMaxDelegationDepth">Max delegation depth (0–10)</label>
-                <input id="orchMaxDelegationDepth" type="number" min="0" max="10" step="1" value="${esc(orch.maxDelegationDepth ?? 2)}" />
-              </div>
-            </div>
-            <div class="form-actions">
-              <button type="submit" class="btn sm primary">Save limits</button>
-            </div>
-          </form>
-        </div>
         <div class="item-card">
           <strong class="item-title">Registry summary</strong>
           <dl class="kv">
@@ -4491,132 +4645,10 @@ function registrySectionHtml(registry) {
             <dt>Agents</dt><dd>${agents.length}</dd>
           </dl>
         </div>
-      </div>
 
-      <div class="item-card" style="margin-top: 0.75rem">
-        <strong class="item-title">Provider registry (endpoints)</strong>
-        <p class="hint">Built-in providers are configured from .env and can be enabled/disabled here. Custom providers support OpenAI-compatible or Anthropic APIs (e.g. Ollama, self-hosted/rented GPU). API keys are never stored — only the environment variable name.</p>
-        <div class="stack">
-          ${providers
-            .map((p) => {
-              const st = statusFor(p.id);
-              return `
-            <div class="list-item">
-              <div class="row spread">
-                <span class="item-title">${esc(p.label)} <span class="pill">${esc(p.kind)}</span> <span class="pill">${esc(p.category)}</span></span>
-                <div class="row">
-                  <span class="chip ${p.enabled ? "COMPLETED" : "FAILED"}">${p.enabled ? "enabled" : "disabled"}</span>
-                  <button type="button" class="btn sm ${p.enabled ? "" : "ghost"}" data-toggle-provider="${esc(p.id)}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
-                  <button type="button" class="btn sm" data-check-provider="${esc(p.id)}">Check connection</button>
-                <button type="button" class="btn sm" data-discover-provider="${esc(p.id)}">Discover models</button>
-                </div>
-              </div>
-              <span class="item-meta">
-                <span class="mono">${esc(p.id)}</span>
-                <span class="mono">${esc(p.baseUrl)}</span>
-                <span>default model: ${esc(p.model)}</span>
-                <span>${p.isBuiltin ? "built-in (.env)" : "custom registry"}</span>
-                <span>${!p.requiresApiKey ? "no API key needed" : p.hasApiKey ? `API key via ${esc(p.apiKeyEnv)}` : `missing API key (${esc(p.apiKeyEnv || "not set")})`}</span>
-              </span>
-              ${st ? `<span class="item-meta"><span class="status ${esc(st.status)}">${esc(statusLabel(st.status))}</span><span>${esc(st.message || "")}</span></span>` : ""}
-              <div class="discovered-box" data-discovered-for="${esc(p.id)}">${discoveredHtmlFor(p.id)}</div>
-            </div>`;
-            })
-            .join("")}
-        </div>
-        <form id="providerForm" class="stack" style="margin-top: 0.6rem">
-          <div class="form-grid">
-            <div class="field"><label for="provLabel">Label</label><input id="provLabel" type="text" placeholder="e.g. Rented GPU Qwen" /></div>
-            <div class="field"><label for="provId">Id (optional)</label><input id="provId" type="text" placeholder="auto from label" /></div>
-            <div class="field"><label for="provKind">API type</label><select id="provKind"><option value="openai-compatible">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
-            <div class="field"><label for="provCategory">Category</label><select id="provCategory"><option value="cloud">Cloud / remote</option><option value="local">Local</option></select></div>
-            <div class="field"><label for="provBaseUrl">Base URL</label><input id="provBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1" /></div>
-            <div class="field"><label for="provModel">Default model id</label><input id="provModel" type="text" placeholder="qwen2.5:7b" /></div>
-            <div class="field"><label for="provApiKeyEnv">API key env var (optional)</label><input id="provApiKeyEnv" type="text" placeholder="MY_GPU_API_KEY" /></div>
-            <div class="field"><label for="provRequiresKey">Requires API key</label><select id="provRequiresKey"><option value="0">No</option><option value="1">Yes</option></select></div>
-            <div class="field"><label for="provRuntime">Runtime</label><select id="provRuntime"><option value="">None</option>${runtimeOptions}</select></div>
-            <div class="field"><label for="provDescription">Description</label><input id="provDescription" type="text" placeholder="Optional" /></div>
-          </div>
-          <div class="form-actions"><button type="submit" class="btn sm">Add provider</button></div>
-        </form>
-      </div>
-
-      <div class="item-card" style="margin-top: 0.75rem">
-        <strong class="item-title">Model registry</strong>
-        <p class="hint">Each model is individually configurable and enable/disable. Unknown limits, capabilities, prices and measurements stay explicitly unknown; nothing is inferred from names. "Check connection" only reads the provider model list and never runs inference.</p>
-        <div class="stack">
-          ${
-            models.length === 0
-              ? `<div class="empty-state">No models registered.</div>`
-              : models
-                  .map((m) => {
-                    const obs = m.observations || {};
-                    const check = modelCheckFor(m.id);
-                    return `
-              <div class="list-item">
-                <div class="row spread">
-                  <span class="item-title">${esc(m.label)}</span>
-                  <div class="row">
-                    <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
-                    <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
-                    <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
-                    <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
-                  </div>
-                </div>
-                <span class="item-meta">
-                  <span>${esc(m.provider?.label || m.providerId)}</span>
-                  <span class="pill">${esc(m.provider?.category || "unknown")}</span>
-                  <span class="mono">${esc(m.providerId)}/${esc(m.modelId)}</span>
-                  ${m.runtime ? `<span class="pill">${esc(m.runtime.kind)}: ${esc(m.runtime.name)}</span>` : `<span class="pill">no runtime</span>`}
-                  ${m.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
-                </span>
-                <span class="item-meta">
-                  <span>context: ${m.contextLimit === null ? "unknown" : formatTokens(m.contextLimit)}</span>
-                  <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
-                  <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
-                  <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
-                  <span>image input: ${m.supportsImageInput === null || m.supportsImageInput === undefined ? "unknown" : m.supportsImageInput ? "yes" : "no"}</span>
-                  ${capabilitySpanHtml("declared", m.capabilities)}
-                  ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
-                </span>
-                <span class="item-meta">
-                  <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
-                  <span>observed requests: ${formatTokens(obs.requests || 0)}</span>
-                  <span>failures: ${formatTokens(obs.failures || 0)}</span>
-                  <span>avg latency: ${formatNum(obs.avgLatencyMs, " ms")}</span>
-                  <span>avg throughput: ${formatNum(obs.avgThroughputTps, " tok/s")}</span>
-                  <span>unknown-cost requests: ${formatTokens(obs.unknownCostRequests || 0)}</span>
-                </span>
-                ${check ? `<span class="item-meta"><span class="status ${esc(check.status)}">${esc(statusLabel(check.status))}</span><span>${esc(check.message || "")}</span></span>` : ""}
-                <span class="item-meta"><span class="mono">${esc(m.id)}</span></span>
-              </div>`;
-                  })
-                  .join("")
-          }
-        </div>
-        <form id="modelForm" class="stack" style="margin-top: 0.6rem">
-          <div class="form-grid">
-            <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
-            <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
-            <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
-            <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
-            <div class="field"><label for="modelContextLimit">Context limit</label><input id="modelContextLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
-            <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
-            <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-            <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-            <div class="field"><label for="modelSupportsImage">Image input</label><select id="modelSupportsImage"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-            <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
-            <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
-            <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
-          </div>
-          <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
-        </form>
-      </div>
-
-      <div class="grid two-col" style="margin-top: 0.75rem">
         <div class="item-card">
-          <strong class="item-title">Tools, plugins &amp; MCP registry</strong>
-          <p class="hint">Each entry has its own enabled state, permissions and JSON configuration. Built-in toggles affect new coding sessions; plugin/MCP runtime execution is not wired to a runtime yet.</p>
+          <strong class="item-title">Tools, plugins &amp; MCP permissions</strong>
+          <p class="hint">Each entry has its own enabled state, permissions and JSON configuration. Built-in toggles affect new coding sessions; MCP execution is configured in Integrations.</p>
           <div class="stack">
             ${tools
               .map(
@@ -4644,30 +4676,6 @@ function registrySectionHtml(registry) {
               <div class="field"><label for="toolDescription">Description</label><input id="toolDescription" type="text" placeholder="Optional" /></div>
             </div>
             <div class="form-actions"><button type="submit" class="btn sm">Add tool / plugin</button></div>
-          </form>
-        </div>
-
-        <div class="item-card">
-          <strong class="item-title">Runtimes</strong>
-          <div class="stack">
-            ${runtimes
-              .map(
-                (r) => `
-              <div class="list-item">
-                <div class="row spread"><span class="item-title">${esc(r.name)}</span><span class="pill">${esc(r.kind)}</span></div>
-                <span class="item-meta"><span class="chip ${r.enabled ? "COMPLETED" : "FAILED"}">${r.enabled ? "enabled" : "disabled"}</span><span class="mono">${esc(r.address || "address not set")}</span></span>
-                <span class="item-meta"><span>${esc(r.notes || "")}</span></span>
-              </div>`,
-              )
-              .join("")}
-          </div>
-          <form id="runtimeForm" class="stack" style="margin-top: 0.6rem">
-            <div class="form-grid">
-              <div class="field"><label for="runtimeName">Name</label><input id="runtimeName" type="text" placeholder="e.g. Rented GPU" /></div>
-              <div class="field"><label for="runtimeKind">Kind</label><select id="runtimeKind"><option value="self-hosted-gpu">self-hosted-gpu</option><option value="local">local</option><option value="lan">lan</option><option value="cloud-api">cloud-api</option><option value="opencode">opencode</option></select></div>
-              <div class="field"><label for="runtimeAddress">Address</label><input id="runtimeAddress" type="text" placeholder="Optional URL/host" /></div>
-            </div>
-            <div class="form-actions"><button type="submit" class="btn sm">Add runtime</button></div>
           </form>
         </div>
       </div>
@@ -4708,64 +4716,6 @@ function registrySectionHtml(registry) {
               <div class="field"><label for="verificationRemote">Remote review</label><select id="verificationRemote"><option value="0">Not allowed</option><option value="1">Explicitly allowed</option></select></div>
             </div>
             <div class="form-actions"><button type="submit" class="btn sm">Add verification policy</button></div>
-          </form>
-        </div>
-
-        <div class="item-card">
-          <strong class="item-title">Unified integration registry</strong>
-          <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. OpenCode and MCP (stdio) have execution adapters; other kinds are discovery/test only and their switch only gates those checks.</p>
-          <div class="stack">
-            ${
-              integrations.length === 0
-                ? `<div class="empty-state">No integrations registered.</div>`
-                : integrations
-                    .map(
-                      (i) => `
-              <div class="list-item">
-                <div class="row spread">
-                  <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
-                  <div class="row">
-                    <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
-                    ${integrationExecutionChipHtml(i)}
-                    <button type="button" class="btn sm ${i.enabled ? "" : "ghost"}" data-toggle-integration="${esc(i.id)}" data-enabled="${i.enabled ? "1" : "0"}">${i.enabled ? "Disable" : "Enable"}</button>
-                    <button type="button" class="btn sm" data-test-integration="${esc(i.id)}">Test</button>
-                    ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
-                  </div>
-                </div>
-                <span class="item-meta">
-                  <span class="mono">${esc(i.id)}</span>
-                  <span>transport: ${esc(i.transport)}</span>
-                  <span>endpoint: ${esc(i.endpoint || "—")}</span>
-                  <span>command: ${esc(i.command || "—")}</span>
-                  <span>auth: ${esc(i.authType)}${i.authEnv ? ` (${esc(i.authEnv)})` : ""}</span>
-                  <span>capabilities: ${esc((i.capabilities || []).join(", ") || "none")}</span>
-                  <span>installed: ${i.installed ? "yes" : "no"}</span>
-                  <span>configured: ${i.configured ? "yes" : "no"}</span>
-                  <span>last state: ${esc(i.lastState || "unchecked")}</span>
-                  ${integrationExecutionLineHtml(i)}
-                </span>
-                ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
-                ${i.kind === "mcp" ? `<span class="item-meta"><input data-call-tool="${esc(i.id)}" type="text" placeholder="tool name" size="14" /> <input data-call-args="${esc(i.id)}" type="text" placeholder='{"text":"hi"}' size="20" /> <button type="button" class="btn sm" data-call-integration="${esc(i.id)}">Call tool</button></span>` : ""}
-              </div>`,
-                    )
-                    .join("")
-            }
-          </div>
-          <form id="integrationForm" class="stack" style="margin-top: 0.6rem">
-            <div class="form-grid">
-              <div class="field"><label for="integrationName">Name</label><input id="integrationName" type="text" placeholder="e.g. My MCP server" /></div>
-              <div class="field"><label for="integrationId">Id (optional)</label><input id="integrationId" type="text" placeholder="auto from name" /></div>
-              <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
-              <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
-              <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
-              <div class="field"><label for="integrationCommand">Command (MCP stdio / local executable)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
-              <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
-              <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
-              <div class="field"><label for="integrationPermissions">Tool permission</label><select id="integrationPermissions"><option value="">none (no execution)</option><option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option></select></div>
-              <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
-              <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
-            </div>
-            <div class="form-actions"><button type="submit" class="btn sm">Add integration</button></div>
           </form>
         </div>
 
@@ -5158,8 +5108,12 @@ function bindRegistryEvents() {
       const enabled = btn.getAttribute("data-enabled") !== "1";
       try {
         await api(`/api/registry/models/${encodeURIComponent(id)}`, { method: "PATCH", body: { enabled } });
+        if (!enabled && state.chat.registryModelId === id) {
+          state.chat.registryModelId = "";
+        }
         toast(`Model ${enabled ? "enabled" : "disabled"}`, "ok");
         await reloadCurrentView();
+        updateGlobalProviderBadge();
       } catch (err) {
         toast(err.message, "error");
       }
@@ -5234,13 +5188,32 @@ function bindRegistryEvents() {
 
   const providerForm = document.getElementById("providerForm");
   if (providerForm) {
+    const apiKeyEnvInput = document.getElementById("provApiKeyEnv");
+    const requiresKeySelect = document.getElementById("provRequiresKey");
+    if (apiKeyEnvInput && requiresKeySelect) {
+      apiKeyEnvInput.addEventListener("input", () => {
+        if (apiKeyEnvInput.value.trim()) requiresKeySelect.value = "1";
+      });
+    }
     providerForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const label = document.getElementById("provLabel").value.trim();
       const baseUrl = document.getElementById("provBaseUrl").value.trim();
       const model = document.getElementById("provModel").value.trim();
+      const apiKeyEnv = document.getElementById("provApiKeyEnv").value.trim();
       if (!label || !baseUrl || !model) {
         toast("Label, base URL and default model are required", "error");
+        return;
+      }
+      if (
+        apiKeyEnv &&
+        (/^(sk-|sk_|gsk_|AIza|xai-|hf_|Bearer\s)/i.test(apiKeyEnv) ||
+          !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv))
+      ) {
+        toast(
+          "Enter the environment variable NAME (e.g. MY_API_KEY), not the secret key itself. Put the actual key in .env and restart ZenAgentic.",
+          "error",
+        );
         return;
       }
       try {
@@ -5253,8 +5226,8 @@ function bindRegistryEvents() {
             category: document.getElementById("provCategory").value,
             baseUrl,
             model,
-            apiKeyEnv: document.getElementById("provApiKeyEnv").value.trim() || undefined,
-            requiresApiKey: document.getElementById("provRequiresKey").value === "1",
+            apiKeyEnv: apiKeyEnv || undefined,
+            requiresApiKey: document.getElementById("provRequiresKey").value === "1" || Boolean(apiKeyEnv),
             runtimeId: document.getElementById("provRuntime").value || null,
             description: document.getElementById("provDescription").value.trim(),
           },
@@ -6599,25 +6572,64 @@ function integrationExecutionLineHtml(i) {
   return `<span>execution: ${esc(info.status)}${info.message ? ` — ${esc(info.message)}` : ""}</span>`;
 }
 
+function integrationCategoryOf(i) {
+  if (i.kind === "opencode") return "execution";
+  if (i.kind === "mcp" || i.kind === "plugin" || i.kind === "local-executable") return "tools";
+  return "other";
+}
+
 function integrationRegistryCardHtml(registry) {
-  const integrations = (registry && registry.integrations) || [];
+  const allIntegrations = (registry && registry.integrations) || [];
+  const filter = state.integrationFilter || "all";
+  const q = (state.integrationSearch || "").trim().toLowerCase();
+  const integrations = allIntegrations.filter((i) => {
+    if (filter !== "all" && integrationCategoryOf(i) !== filter) return false;
+    if (!q) return true;
+    const hay = `${i.name} ${i.id} ${i.kind} ${i.transport} ${(i.capabilities || []).join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
+  const counts = {
+    all: allIntegrations.length,
+    tools: allIntegrations.filter((i) => integrationCategoryOf(i) === "tools").length,
+    execution: allIntegrations.filter((i) => integrationCategoryOf(i) === "execution").length,
+    other: allIntegrations.filter((i) => integrationCategoryOf(i) === "other").length,
+  };
   return `
     <div class="card section">
       <div class="card-head">
         <h3 class="card-title">Unified integration registry</h3>
-        <span class="pill">${integrations.length} integration(s)</span>
+        <span class="pill">${allIntegrations.length} registered</span>
       </div>
-      <p class="hint">MCP servers and tools, OpenCode, local executables/services, remote APIs, plugins and custom adapters. Installed, configured, enabled, connected, authenticated, available and failed states are tracked separately. Credentials are referenced by environment variable name only and never stored. OpenCode and MCP (stdio) have execution adapters; other kinds are discovery/test only and their switch only gates those checks.</p>
+      <div class="filter-tabs" role="tablist" aria-label="Integration categories">
+        <button type="button" class="filter-tab ${filter === "all" ? "active" : ""}" data-int-filter="all">All (${counts.all})</button>
+        <button type="button" class="filter-tab ${filter === "tools" ? "active" : ""}" data-int-filter="tools">Tools &amp; extensions (${counts.tools})</button>
+        <button type="button" class="filter-tab ${filter === "execution" ? "active" : ""}" data-int-filter="execution">Execution adapters (${counts.execution})</button>
+        <button type="button" class="filter-tab ${filter === "other" ? "active" : ""}" data-int-filter="other">APIs &amp; services (${counts.other})</button>
+      </div>
+      <div class="field" style="margin-bottom: 0.7rem">
+        <label for="integrationSearch">Search integrations</label>
+        <input id="integrationSearch" type="search" placeholder="Filter by name, kind, or capability…" value="${esc(state.integrationSearch || "")}" />
+      </div>
+      <div class="callout-warn">
+        <strong>Discovery does not mean permission to execute.</strong> Testing an MCP server or integration may discover tools and capabilities, but tools only run when enabled and explicitly granted permission (<code>allow</code>). OpenCode is one optional execution adapter; other kinds remain <strong>unavailable for tool execution</strong> (discovery/test only).
+      </div>
       <div class="stack">
         ${
           integrations.length === 0
-            ? `<div class="empty-state"><strong>No integrations registered</strong>Add one below.</div>`
+            ? `<div class="empty-state"><strong>No matching integrations</strong>${allIntegrations.length ? "Try clearing the filter or search query." : "Add an MCP server, plugin, or adapter below."}</div>`
             : integrations
-                .map(
-                  (i) => `
+                .map((i) => {
+                  const permEffect = i.permissions && i.permissions.effect ? i.permissions.effect : "none";
+                  const purpose =
+                    i.id === "opencode"
+                      ? "Optional execution adapter for running coding tasks."
+                      : i.kind === "mcp"
+                        ? "MCP tool server (stdio/http) for structured workspace tools."
+                        : `${i.kind} integration (discovery/test only unless adapter is supported).`;
+                  return `
           <div class="list-item">
             <div class="row spread">
-              <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind)}</span></span>
+              <span class="item-title">${esc(i.name)} <span class="pill">${esc(i.kind === "opencode" ? "Execution adapter" : i.kind)}</span> <span class="pill">permission: ${esc(permEffect)}</span></span>
               <div class="row">
                 <span class="chip ${i.enabled ? "COMPLETED" : "FAILED"}">${i.enabled ? "enabled" : "disabled"}</span>
                 ${integrationExecutionChipHtml(i)}
@@ -6626,41 +6638,48 @@ function integrationRegistryCardHtml(registry) {
                 ${i.id !== "opencode" ? `<button type="button" class="btn sm danger" data-delete-integration="${esc(i.id)}">Delete</button>` : ""}
               </div>
             </div>
-            <span class="item-meta">
-              <span class="mono">${esc(i.id)}</span>
-              <span>transport: ${esc(i.transport)}</span>
-              <span>endpoint: ${esc(i.endpoint || "—")}</span>
-              <span>command: ${esc(i.command || "—")}</span>
-              <span>auth: ${esc(i.authType)}${i.authEnv ? ` (${esc(i.authEnv)})` : ""}</span>
-              <span>capabilities: ${esc((i.capabilities || []).join(", ") || "none")}</span>
-              <span>installed: ${i.installed ? "yes" : "no"}</span>
-              <span>configured: ${i.configured ? "yes" : "no"}</span>
-              <span>last state: ${esc(i.lastState || "unchecked")}</span>
-              ${integrationExecutionLineHtml(i)}
-            </span>
-            ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
-            ${i.kind === "mcp" ? `<span class="item-meta"><input data-call-tool="${esc(i.id)}" type="text" placeholder="tool name" size="14" /> <input data-call-args="${esc(i.id)}" type="text" placeholder='{"text":"hi"}' size="20" /> <button type="button" class="btn sm" data-call-integration="${esc(i.id)}">Call tool</button></span>` : ""}
-          </div>`,
-                )
+            <div class="small muted">${esc(purpose)}</div>
+            <details class="collapsible-card" style="margin-top: 0.35rem; padding: 0.45rem 0.65rem">
+              <summary>Connection &amp; configuration details</summary>
+              <span class="item-meta" style="margin-top: 0.4rem">
+                <span class="mono">${esc(i.id)}</span>
+                <span>transport: ${esc(i.transport)}</span>
+                <span>endpoint: ${esc(i.endpoint || "—")}</span>
+                <span>command: ${esc(i.command || "—")}</span>
+                <span>auth: ${esc(i.authType)}${i.authEnv ? ` (${esc(i.authEnv)})` : ""}</span>
+                <span>capabilities: ${esc((i.capabilities || []).join(", ") || "none")}</span>
+                <span>installed: ${i.installed ? "yes" : "no"}</span>
+                <span>configured: ${i.configured ? "yes" : "no"}</span>
+                <span>last state: ${esc(i.lastState || "unchecked")}</span>
+                ${integrationExecutionLineHtml(i)}
+              </span>
+              ${i.lastMessage ? `<span class="item-meta"><span>${esc(i.lastMessage)}</span><span>${i.lastCheckedAt ? esc(formatDate(i.lastCheckedAt)) : ""}</span></span>` : ""}
+              ${i.kind === "mcp" ? `<span class="item-meta" style="margin-top: 0.35rem"><input data-call-tool="${esc(i.id)}" type="text" placeholder="tool name" size="14" /> <input data-call-args="${esc(i.id)}" type="text" placeholder='{"text":"hi"}' size="20" /> <button type="button" class="btn sm" data-call-integration="${esc(i.id)}">Call tool</button></span>` : ""}
+            </details>
+          </div>`;
+                })
                 .join("")
         }
       </div>
-      <form id="integrationForm" class="stack" style="margin-top: 0.7rem">
-        <div class="form-grid">
-          <div class="field"><label for="integrationName">Name</label><input id="integrationName" type="text" placeholder="e.g. My MCP server" /></div>
-          <div class="field"><label for="integrationId">Id (optional)</label><input id="integrationId" type="text" placeholder="auto from name" /></div>
-          <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
-          <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
-          <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
-          <div class="field"><label for="integrationCommand">Command (MCP stdio / local executable)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
-          <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
-          <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
-          <div class="field"><label for="integrationPermissions">Tool permission</label><select id="integrationPermissions"><option value="">none (no execution)</option><option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option></select></div>
-          <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
-          <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
-        </div>
-        <div class="form-actions"><button type="submit" class="btn sm">Add integration</button></div>
-      </form>
+      <details class="collapsible-card">
+        <summary>+ Add integration</summary>
+        <form id="integrationForm" class="stack" style="margin-top: 0.7rem">
+          <div class="form-grid">
+            <div class="field"><label for="integrationName">Name</label><input id="integrationName" type="text" placeholder="e.g. My MCP server" /></div>
+            <div class="field"><label for="integrationId">Id (optional)</label><input id="integrationId" type="text" placeholder="auto from name" /></div>
+            <div class="field"><label for="integrationKind">Kind</label><select id="integrationKind"><option value="mcp">mcp</option><option value="plugin">plugin</option><option value="remote-api">remote-api</option><option value="local-executable">local-executable</option><option value="service">service</option><option value="custom">custom</option><option value="opencode">opencode</option></select></div>
+            <div class="field"><label for="integrationTransport">Transport</label><input id="integrationTransport" type="text" value="http" /></div>
+            <div class="field"><label for="integrationEndpoint">Endpoint URL (optional)</label><input id="integrationEndpoint" type="text" placeholder="http://127.0.0.1:..." /></div>
+            <div class="field"><label for="integrationCommand">Command (MCP stdio / local executable)</label><input id="integrationCommand" type="text" placeholder="/path/to/executable" /></div>
+            <div class="field"><label for="integrationAuthType">Auth type</label><input id="integrationAuthType" type="text" value="none" /></div>
+            <div class="field"><label for="integrationAuthEnv">Auth env var (name only)</label><input id="integrationAuthEnv" type="text" placeholder="MY_API_KEY" /></div>
+            <div class="field"><label for="integrationPermissions">Tool permission</label><select id="integrationPermissions"><option value="">none (no execution)</option><option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option></select></div>
+            <div class="field"><label for="integrationCapabilities">Capabilities</label><input id="integrationCapabilities" type="text" placeholder="tools, chat, coding" /></div>
+            <div class="field"><label for="integrationProviderId">Linked providerId (optional)</label><input id="integrationProviderId" type="text" placeholder="provider registry id" /></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm primary">Add integration</button></div>
+        </form>
+      </details>
     </div>`;
 }
 
@@ -6711,12 +6730,23 @@ function modelManagementHtml(registry) {
     .map((r) => `<option value="${esc(r.id)}">${esc(r.name)} (${esc(r.kind)})</option>`)
     .join("");
   return `
+    <div class="status-legend" aria-label="Model and provider status legend">
+      <span class="status-legend-item"><span class="dot muted" aria-hidden="true"></span><strong>Listed</strong> saved profile</span>
+      <span class="status-legend-item"><span class="dot checking" aria-hidden="true"></span><strong>Enabled</strong> allowed for selection</span>
+      <span class="status-legend-item"><span class="dot ok" aria-hidden="true"></span><strong>Configured</strong> credentials / endpoint set</span>
+      <span class="status-legend-item"><span class="dot ok" aria-hidden="true"></span><strong>Reachable</strong> connection check passed</span>
+      <span class="status-legend-item"><span class="dot warn" aria-hidden="true"></span><strong>Discovered locally</strong> reported by local server</span>
+    </div>
+
     <div class="card section">
       <div class="card-head">
         <h3 class="card-title">Provider registry (endpoints)</h3>
         <span class="pill">${providers.length} provider(s)</span>
       </div>
-      <p class="hint">Built-ins come from .env (toggle only); custom providers persist here. Keys are env-var references only, never stored. “Discover models” lists what the endpoint itself reports — nothing is guessed from names.</p>
+      <div class="notice info" style="margin-bottom: 0.7rem">
+        <strong>How API keys work:</strong> ZenAgentic never stores secret keys in the browser or database. Put keys in your local <code>.env</code> file (e.g. <code>OPENAI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>, <code>CLAUDE_API_KEY</code> or <code>ANTHROPIC_API_KEY</code>) and restart the server. Custom providers below only take the <em>environment variable name</em>.
+      </div>
+      <p class="hint">Built-ins come from .env (toggle only); custom providers persist here. “Discover models” lists what the endpoint itself reports — nothing is guessed from names.</p>
       <div class="field" style="margin-bottom: 0.6rem"><label for="discoveredSearch">Search discovered models</label><input id="discoveredSearch" type="search" placeholder="Filter by model id…" value="${esc(state.discoveredSearch || "")}" /></div>
       <div class="stack">
         ${providers
@@ -6753,30 +6783,33 @@ function modelManagementHtml(registry) {
           })
           .join("")}
       </div>
-      <form id="providerForm" class="stack" style="margin-top: 0.7rem">
-        <div class="form-grid">
-          <div class="field"><label for="provLabel">Label</label><input id="provLabel" type="text" placeholder="e.g. Rented GPU Qwen" /></div>
-          <div class="field"><label for="provId">Id (optional)</label><input id="provId" type="text" placeholder="auto from label" /></div>
-          <div class="field"><label for="provKind">API type</label><select id="provKind"><option value="openai-compatible">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
-          <div class="field"><label for="provCategory">Category</label><select id="provCategory"><option value="cloud">Cloud / remote</option><option value="local">Local</option></select></div>
-          <div class="field"><label for="provBaseUrl">Base URL</label><input id="provBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1" /></div>
-          <div class="field"><label for="provModel">Default model id</label><input id="provModel" type="text" placeholder="qwen2.5:7b" /></div>
-          <div class="field"><label for="provApiKeyEnv">API key env var (optional)</label><input id="provApiKeyEnv" type="text" placeholder="MY_GPU_API_KEY" /></div>
-          <div class="field"><label for="provRequiresKey">Requires API key</label><select id="provRequiresKey"><option value="0">No</option><option value="1">Yes</option></select></div>
-          <div class="field"><label for="provRuntime">Runtime</label><select id="provRuntime"><option value="">None</option>${runtimeOptions}</select></div>
-          <div class="field"><label for="provDescription">Description</label><input id="provDescription" type="text" placeholder="Optional" /></div>
-        </div>
-        <div class="form-actions"><button type="submit" class="btn sm">Add provider</button></div>
-      </form>
+      <details class="collapsible-card">
+        <summary>+ Add provider</summary>
+        <form id="providerForm" class="stack" style="margin-top: 0.7rem">
+          <div class="form-grid">
+            <div class="field"><label for="provLabel">Label</label><input id="provLabel" type="text" placeholder="e.g. Rented GPU Qwen" /></div>
+            <div class="field"><label for="provId">Id (optional)</label><input id="provId" type="text" placeholder="auto from label" /></div>
+            <div class="field"><label for="provKind">API type</label><select id="provKind"><option value="openai-compatible">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
+            <div class="field"><label for="provCategory">Category</label><select id="provCategory"><option value="cloud">Cloud / remote</option><option value="local">Local</option></select></div>
+            <div class="field"><label for="provBaseUrl">Base URL</label><input id="provBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1" /></div>
+            <div class="field"><label for="provModel">Default model id</label><input id="provModel" type="text" placeholder="qwen2.5:7b" /></div>
+            <div class="field"><label for="provApiKeyEnv">API key env var (optional)</label><input id="provApiKeyEnv" type="text" placeholder="MY_GPU_API_KEY" /><span class="hint">Env variable name only — never paste the secret key here.</span></div>
+            <div class="field"><label for="provRequiresKey">Requires API key</label><select id="provRequiresKey"><option value="0">No</option><option value="1">Yes</option></select></div>
+            <div class="field"><label for="provRuntime">Runtime</label><select id="provRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+            <div class="field"><label for="provDescription">Description</label><input id="provDescription" type="text" placeholder="Optional" /></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm primary">Add provider</button></div>
+        </form>
+      </details>
     </div>
 
     <div class="card section">
       <div class="card-head">
-        <h3 class="card-title">Model registry</h3>
+        <h3 class="card-title">Model registry (profiles)</h3>
         <span class="pill">${models.length} model(s)</span>
       </div>
-      <p class="hint">Unknown limits/prices stay unknown. "Check connection" only lists the provider's models — no inference, no cost.</p>
-      <div class="stack">
+      <p class="hint">Enable/Disable controls whether this profile can be selected in ZenAgentic — it does not prove credentials are set or a local model is present. "Check connection" only lists the provider's models — no inference, no cost.</p>
+      <div class="model-profile-list">
         ${
           models.length === 0
             ? `<div class="empty-state"><strong>No model profiles yet</strong>Add a model below.</div>`
@@ -6784,66 +6817,95 @@ function modelManagementHtml(registry) {
                 .map((m) => {
                   const obs = m.observations || {};
                   const check = modelCheckFor(m.id);
+                  const prov = providers.find((p) => p.id === m.providerId) || m.provider || null;
+                  const provCheck = check || statusFor(m.providerId);
+                  const isLocal = prov?.category === "local";
+                  const providerConfigText = !prov
+                    ? "provider: unknown"
+                    : prov.requiresApiKey
+                      ? prov.hasApiKey
+                        ? `provider: credentials configured (${prov.apiKeyEnv || "env"})`
+                        : `provider: missing ${prov.apiKeyEnv || "API key"}`
+                      : "provider: local endpoint (no key required)";
+                  const reachableText = !provCheck
+                    ? "reachable: not checked"
+                    : provCheck.connected
+                      ? "reachable: yes"
+                      : provCheck.status === "unconfigured"
+                        ? "reachable: not checked (unconfigured)"
+                        : `reachable: no (${statusLabel(provCheck.status)})`;
+                  let localModelText = "";
+                  if (isLocal) {
+                    const disc = (state.discovered || {})[m.providerId];
+                    const reportedInDisc =
+                      disc && Array.isArray(disc.models) && disc.models.some((dm) => dm.id === m.modelId);
+                    const checkedDisc =
+                      disc && Array.isArray(disc.models) && !disc.error && disc.status !== "disconnected";
+                    if ((check && check.modelAvailable === true) || reportedInDisc) {
+                      localModelText = "local server: model reported";
+                    } else if ((check && check.modelAvailable === false) || checkedDisc) {
+                      localModelText = "local server: model not reported";
+                    } else {
+                      localModelText = "local server: not checked (preset profile)";
+                    }
+                  }
                   return `
-            <div class="list-item">
-              <div class="row spread">
+            <div class="model-profile-row">
+              <div class="model-profile-col">
                 <span class="item-title">${esc(m.label)}</span>
-                <div class="row">
-                  <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "enabled" : "disabled"}</span>
-                  <span class="chip ${m.verifiedCapabilities && m.verifiedCapabilities.chat ? "COMPLETED" : ""}">inference-ready: ${m.verifiedCapabilities && m.verifiedCapabilities.chat ? "verified" : "not tested"}</span>
-                  <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
-                  <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
-                  <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
-                </div>
+                <span class="small muted mono">${esc(m.providerId)}/${esc(m.modelId)}</span>
               </div>
-              <span class="item-meta">
-                <span>${esc(m.provider?.label || m.providerId)}</span>
-                <span class="pill">${esc(m.provider?.category || "unknown")}</span>
-                <span class="mono">${esc(m.providerId)}/${esc(m.modelId)}</span>
+              <div class="model-profile-col">
+                <span class="small">${esc(providerConfigText)}</span>
+                <span class="small muted">${esc(reachableText)}</span>
+              </div>
+              <div class="model-profile-col">
+                <span class="small">${localModelText ? esc(localModelText) : esc(prov?.category === "cloud" ? "cloud API (remote after connection)" : "availability not checked")}</span>
+                <span class="small muted">inference-ready: ${m.verifiedCapabilities && m.verifiedCapabilities.chat ? "verified" : "not tested"}</span>
+              </div>
+              <div class="model-profile-actions">
+                <span class="chip ${m.enabled ? "COMPLETED" : "FAILED"}">${m.enabled ? "profile: enabled" : "profile: disabled"}</span>
+                <button type="button" class="btn sm ${m.enabled ? "" : "ghost"}" data-toggle-model="${esc(m.id)}" data-enabled="${m.enabled ? "1" : "0"}">${m.enabled ? "Disable" : "Enable"}</button>
+                <button type="button" class="btn sm" data-check-model="${esc(m.id)}">Check connection</button>
+                <button type="button" class="btn sm danger" data-delete-model="${esc(m.id)}">Delete</button>
+              </div>
+              <div class="model-profile-extra">
+                <span class="pill">${esc(prov?.category || "unknown")}</span>
                 <span class="pill">${m.runtime ? esc(m.runtime.kind + ": " + m.runtime.name) : "no runtime"}</span>
                 ${(m.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
-              </span>
-              <span class="item-meta">
                 <span>context: ${m.contextLimit === null ? "unknown" : formatTokens(m.contextLimit)}</span>
-                <span>output: ${m.outputLimit === null ? "unknown" : formatTokens(m.outputLimit)}</span>
                 <span>tools: ${m.supportsTools === null ? "unknown" : m.supportsTools ? "yes" : "no"}</span>
-                <span>structured output: ${m.supportsStructuredOutput === null ? "unknown" : m.supportsStructuredOutput ? "yes" : "no"}</span>
-                <span>image input: ${m.supportsImageInput === null || m.supportsImageInput === undefined ? "unknown" : m.supportsImageInput ? "yes" : "no"}</span>
+                <span>image: ${m.supportsImageInput === null || m.supportsImageInput === undefined ? "unknown" : m.supportsImageInput ? "yes" : "no"}</span>
                 ${capabilitySpanHtml("declared", m.capabilities)}
-                ${formatCapabilityMap(m.verifiedCapabilities) ? `<span>verified: ${esc(formatCapabilityMap(m.verifiedCapabilities))}${m.lastVerifiedAt ? ` @ ${esc(formatDate(m.lastVerifiedAt))}` : ""}</span>` : ""}
-              </span>
-              <span class="item-meta">
-                <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M} in / ${m.price.outputPer1M} out per 1M (${esc(m.price.source)})` : "unknown"}</span>
-                <span>observed requests: ${formatTokens(obs.requests || 0)}</span>
-                <span>failures: ${formatTokens(obs.failures || 0)}</span>
-                <span>avg latency: ${obs.avgLatencyMs === null || obs.avgLatencyMs === undefined ? "unknown" : `${Number(obs.avgLatencyMs).toFixed(1)} ms`}</span>
-                <span>avg throughput: ${obs.avgThroughputTps === null || obs.avgThroughputTps === undefined ? "unknown" : `${Number(obs.avgThroughputTps).toFixed(1)} tok/s`}</span>
-                <span>unknown-cost requests: ${formatTokens(obs.unknownCostRequests || 0)}</span>
-              </span>
-              ${check ? `<span class="item-meta"><span class="status ${esc(check.status)}">${esc(statusLabel(check.status))}</span><span>${esc(check.message || "")}</span></span>` : ""}
-              <span class="item-meta"><span class="mono">${esc(m.id)}</span></span>
+                <span>price: ${m.price ? `${esc(m.price.currency)} ${m.price.inputPer1M}/${m.price.outputPer1M} per 1M` : "unknown"}</span>
+                <span>requests: ${formatTokens(obs.requests || 0)}</span>
+                ${check ? `<span class="status ${esc(check.status)}">${esc(statusLabel(check.status))}</span><span>${esc(check.message || "")}</span>` : ""}
+              </div>
             </div>`;
                 })
                 .join("")
         }
       </div>
-      <form id="modelForm" class="stack" style="margin-top: 0.7rem">
-        <div class="form-grid">
-          <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
-          <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
-          <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
-          <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
-          <div class="field"><label for="modelContextLimit">Context limit</label><input id="modelContextLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
-          <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
-          <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-          <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-          <div class="field"><label for="modelSupportsImage">Image input</label><select id="modelSupportsImage"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
-          <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
-          <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
-          <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
-        </div>
-        <div class="form-actions"><button type="submit" class="btn sm">Add model</button></div>
-      </form>
+      <details class="collapsible-card">
+        <summary>+ Add model profile</summary>
+        <form id="modelForm" class="stack" style="margin-top: 0.7rem">
+          <div class="form-grid">
+            <div class="field"><label for="modelProvider">Provider</label><select id="modelProvider">${providerOptions}</select></div>
+            <div class="field"><label for="modelModelId">Model id</label><input id="modelModelId" type="text" placeholder="e.g. qwen2.5-7b" /></div>
+            <div class="field"><label for="modelLabel">Label</label><input id="modelLabel" type="text" placeholder="Optional" /></div>
+            <div class="field"><label for="modelTags">Tags</label><input id="modelTags" type="text" placeholder="open-weight, abliterated" /></div>
+            <div class="field"><label for="modelContextLimit">Context limit</label><input id="modelContextLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+            <div class="field"><label for="modelOutputLimit">Output limit</label><input id="modelOutputLimit" type="number" min="1" step="1" placeholder="unknown" /></div>
+            <div class="field"><label for="modelSupportsTools">Tool calling</label><select id="modelSupportsTools"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelSupportsStructured">Structured output</label><select id="modelSupportsStructured"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelSupportsImage">Image input</label><select id="modelSupportsImage"><option value="">unknown</option><option value="1">supported</option><option value="0">not supported</option></select></div>
+            <div class="field"><label for="modelInputPrice">Input $/1M</label><input id="modelInputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+            <div class="field"><label for="modelOutputPrice">Output $/1M</label><input id="modelOutputPrice" type="number" min="0" step="0.0001" placeholder="unknown" /></div>
+            <div class="field"><label for="modelRuntime">Runtime</label><select id="modelRuntime"><option value="">None</option>${runtimeOptions}</select></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm primary">Add model</button></div>
+        </form>
+      </details>
     </div>
 
     <div class="card section">
@@ -6863,40 +6925,40 @@ function modelManagementHtml(registry) {
           )
           .join("")}
       </div>
-      <form id="runtimeForm" class="stack" style="margin-top: 0.7rem">
-        <div class="form-grid">
-          <div class="field"><label for="runtimeName">Name</label><input id="runtimeName" type="text" placeholder="e.g. Rented GPU" /></div>
-          <div class="field"><label for="runtimeKind">Kind</label><select id="runtimeKind"><option value="self-hosted-gpu">self-hosted-gpu</option><option value="local">local</option><option value="lan">lan</option><option value="cloud-api">cloud-api</option><option value="opencode">opencode</option></select></div>
-          <div class="field"><label for="runtimeAddress">Address</label><input id="runtimeAddress" type="text" placeholder="Optional URL/host" /></div>
-        </div>
-        <div class="form-actions"><button type="submit" class="btn sm">Add runtime</button></div>
-      </form>
+      <details class="collapsible-card">
+        <summary>+ Add runtime</summary>
+        <form id="runtimeForm" class="stack" style="margin-top: 0.7rem">
+          <div class="form-grid">
+            <div class="field"><label for="runtimeName">Name</label><input id="runtimeName" type="text" placeholder="e.g. Rented GPU" /></div>
+            <div class="field"><label for="runtimeKind">Kind</label><select id="runtimeKind"><option value="self-hosted-gpu">self-hosted-gpu</option><option value="local">local</option><option value="lan">lan</option><option value="cloud-api">cloud-api</option><option value="opencode">opencode</option></select></div>
+            <div class="field"><label for="runtimeAddress">Address</label><input id="runtimeAddress" type="text" placeholder="Optional URL/host" /></div>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn sm primary">Add runtime</button></div>
+        </form>
+      </details>
     </div>`;
 }
 
 function renderModelsView() {
   const registry = state.registry || {};
   viewRoot.innerHTML = `
-    <div class="notice info section">
-      <strong>Model management.</strong> Disabling a provider or model blocks new requests (configuration is kept). Connection checks never spend tokens.
-    </div>
     ${modelManagementHtml(registry)}
-    <div class="card section">
-      <div class="card-head"><h3 class="card-title">OpenCode models (live discovery)</h3></div>
-      <p class="hint">Lists chat models your running OpenCode service reports for a workspace. Selection happens in Coding Agent; nothing here is downloaded or inferred.</p>
+    <details class="collapsible-card section">
+      <summary>Optional: OpenCode live model discovery</summary>
+      <p class="hint" style="margin-top: 0.5rem">Lists chat models your running OpenCode adapter reports for a workspace. Selection happens in Coding Agent; nothing here is downloaded or inferred.</p>
       <div class="form-grid">
         <div class="field"><label for="ocDirectory">Workspace directory</label><input id="ocDirectory" type="text" placeholder="e.g. /path/to/workspace" /></div>
       </div>
       <div class="form-actions"><button type="button" class="btn sm primary" id="ocDiscoverBtn">Discover OpenCode models</button></div>
       <div id="ocDiscoveredResults" style="margin-top: 0.6rem"><span class="hint">Not discovered yet.</span></div>
-    </div>
+    </details>
     <div class="card section">
       <div class="card-head"><h3 class="card-title">Related controls</h3></div>
-      <p class="hint">Task routing policies, orchestration limits (max parallel sessions, delegation depth, spending limits), verification policies and backup are in <strong>Settings</strong>. OpenCode models are listed live in <strong>Coding Agent</strong>.</p>
+      <p class="hint">Task routing policies, execution &amp; spending limits, verification policies, and backups live in <strong>Settings</strong>. Optional adapters and MCP servers live in <strong>Integrations</strong>.</p>
       <div class="form-actions">
         <button type="button" class="btn sm" data-goto="settings">Open Settings</button>
-        <button type="button" class="btn sm" data-goto="coding">Open Coding Agent</button>
         <button type="button" class="btn sm" data-goto="integrations">Open Integrations</button>
+        <button type="button" class="btn sm" data-goto="coding">Open Coding Agent</button>
       </div>
     </div>`;
   bindRegistryEvents();
@@ -6935,12 +6997,35 @@ function renderModelsView() {
 function renderIntegrationsView() {
   const registry = state.registry || {};
   viewRoot.innerHTML = `
-    <div class="notice info section">
-      <strong>Integration registry.</strong> States distinguish installed, configured, enabled, connected, authenticated, available and failed. OpenCode has a real execution adapter (its enable switch blocks coding/tool requests when disabled), and MCP over stdio now executes for real: Test performs an MCP handshake + tools/list, and Call runs a discovered tool only when the integration is enabled and its permission effect is explicitly <strong>allow</strong>. Plugin, local-executable, service, remote-api and custom entries remain <strong>unavailable for tool execution</strong> — discovery/test only.
-    </div>
     ${integrationRegistryCardHtml(registry)}
-    ${relationshipGraphCardHtml()}
+    <details class="advanced section">
+      <summary>System relationship map (diagnostics)</summary>
+      ${relationshipGraphCardHtml()}
+    </details>
   `;
+  viewRoot.querySelectorAll("[data-int-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.integrationFilter = btn.getAttribute("data-int-filter") || "all";
+      renderIntegrationsView();
+    });
+  });
+  const searchEl = document.getElementById("integrationSearch");
+  if (searchEl) {
+    searchEl.addEventListener("input", () => {
+      state.integrationSearch = searchEl.value;
+      const pos = searchEl.selectionStart ?? searchEl.value.length;
+      renderIntegrationsView();
+      const restored = document.getElementById("integrationSearch");
+      if (restored) {
+        restored.focus();
+        try {
+          restored.setSelectionRange(pos, pos);
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+  }
   bindRegistryEvents();
   renderRelationshipGraph();
 }
