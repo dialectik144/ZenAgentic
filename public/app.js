@@ -1663,7 +1663,7 @@ function chatMemoryPanelHtml() {
             <span class="row spread">
               <span class="item-title">${esc(m.title)}</span>
               <span class="row">
-                <span class="chip">${esc(m.visibility || "private")}</span>
+                <span class="chip">${esc(m.visibility || "private")}</span>${m.kind ? `<span class="chip" title="Epistemic kind">${esc(m.kind)}</span>` : ""}
                 <span class="small muted">${m.projectName ? `Project: ${esc(m.projectName)}` : "No project"}</span>
               </span>
             </span>
@@ -2147,10 +2147,13 @@ async function sendChatMessage() {
     const imageNote = data.imageDestination
       ? ` · image → ${data.imageDestination.providerId}/${data.imageDestination.modelId} (${data.imageDestination.locationClass})`
       : "";
+    const historyNote = data.historyOmitted
+      ? ` · earlier history bounded (${data.historyOmitted.count} message(s) omitted from this request; saved conversation unchanged)`
+      : "";
     state.chat.messages[state.chat.messages.length - 1] = {
       role: "assistant",
       content: data.reply,
-      meta: `${data.provider} · ${data.model}${memoryNote}${retryNote}${imageNote}`,
+      meta: `${data.provider} · ${data.model}${memoryNote}${retryNote}${imageNote}${historyNote}`,
     };
     state.chat.history.push({ role: "assistant", content: data.reply });
     const statusKey = providerStatusKey(provider.id, registryModel?.id);
@@ -3808,6 +3811,17 @@ function renderMemory() {
               <option value="global" ${editing?.visibility === "global" ? "selected" : ""}>Global (shared context)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="memoryKind">Kind (what sort of claim this is)</label>
+            <select id="memoryKind">
+              <option value="" ${!editing?.kind ? "selected" : ""}>Unspecified</option>
+              ${["user_statement", "external_fact", "agent_observation", "task_outcome", "summary", "hypothesis", "procedure"].map((k) => `<option value="${k}" ${editing?.kind === k ? "selected" : ""}>${k}</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="memoryDerivedFrom">Derived from (optional, for summaries)</label>
+            <input id="memoryDerivedFrom" type="text" maxlength="240" value="${esc(editing?.derivedFrom || "")}" placeholder="e.g. the source note this summarises" />
+          </div>
         </div>
         <div class="form-actions">
           <button type="submit" class="btn primary">${editing ? "Save note" : "Save note"}</button>
@@ -3833,7 +3847,7 @@ function renderMemory() {
             </div>
             <div class="item-body">${esc(m.content)}</div>
             <div class="item-meta small muted">
-              <span class="chip">${esc(m.visibility || "private")}</span>
+              <span class="chip">${esc(m.visibility || "private")}</span>${m.kind ? `<span class="chip" title="Epistemic kind">${esc(m.kind)}</span>` : ""}
               ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
               <span>Source: ${esc(m.source || "not specified")}</span>
               <span>Updated ${esc(formatDate(m.updatedAt))}</span>
@@ -3868,7 +3882,7 @@ function renderMemory() {
                 </div>
                 <div class="item-body">${esc(m.content)}</div>
                 <div class="item-meta small muted">
-                  <span class="chip">${esc(m.visibility || "private")}</span>
+                  <span class="chip">${esc(m.visibility || "private")}</span>${m.kind ? `<span class="chip" title="Epistemic kind">${esc(m.kind)}</span>` : ""}
                   ${m.stale ? `<span class="chip REVIEW" title="Not updated in over 90 days">stale</span>` : ""}
                   ${(m.conflictingWith || []).length ? `<span class="chip FAILED" title="Similar title, different content">conflicting</span>` : ""}
                   ${m.projectName ? `<span>Project: ${esc(m.projectName)}</span>` : `<span>No project</span>`}
@@ -3914,6 +3928,8 @@ function bindMemoryEvents() {
       source: document.getElementById("memorySource").value.trim(),
       projectId: document.getElementById("memoryProject").value || null,
       visibility: document.getElementById("memoryVisibility").value,
+      kind: document.getElementById("memoryKind")?.value || null,
+      derivedFrom: document.getElementById("memoryDerivedFrom")?.value.trim() || "",
     };
     try {
       if (state.editing.memoryId) {

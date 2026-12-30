@@ -261,6 +261,28 @@ export function isMemoryVisibility(value: unknown): value is MemoryVisibility {
 
 export type MemoryStatus = "active" | "proposed";
 
+/**
+ * Epistemic kind of a memory note: what sort of claim it is, kept distinct
+ * from its approval status. `null` (legacy/unspecified) is honest unknown —
+ * kinds are never inferred from content. `hypothesis` notes are retrieved
+ * labelled unconfirmed; `summary` notes may name `derivedFrom` so repeated
+ * summaries of one source cannot masquerade as independent corroboration.
+ */
+export const MEMORY_KINDS = [
+  "user_statement",
+  "external_fact",
+  "agent_observation",
+  "task_outcome",
+  "summary",
+  "hypothesis",
+  "procedure",
+] as const;
+export type MemoryKind = (typeof MEMORY_KINDS)[number];
+
+export function isMemoryKind(value: unknown): value is MemoryKind {
+  return typeof value === "string" && (MEMORY_KINDS as readonly string[]).includes(value);
+}
+
 export interface Memory {
   id: string;
   title: string;
@@ -272,6 +294,10 @@ export interface Memory {
   visibility: MemoryVisibility;
   /** Proposed memories are reviewable drafts only — never retrieved until approved. */
   status: MemoryStatus;
+  /** Epistemic kind, or null when unspecified/legacy (never inferred). */
+  kind: MemoryKind | null;
+  /** Provenance link for derived material (e.g. the source note a summary came from); "" when none. */
+  derivedFrom: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -981,6 +1007,8 @@ export class ConversationStore {
         project_id TEXT,
         visibility TEXT NOT NULL DEFAULT 'private',
         status TEXT NOT NULL DEFAULT 'active',
+        kind TEXT,
+        derived_from TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
@@ -1333,6 +1361,8 @@ export class ConversationStore {
     this.ensureColumn("error_records", "model", "TEXT");
     this.ensureColumn("memories", "visibility", "TEXT NOT NULL DEFAULT 'private'");
     this.ensureColumn("memories", "status", "TEXT NOT NULL DEFAULT 'active'");
+    this.ensureColumn("memories", "kind", "TEXT");
+    this.ensureColumn("memories", "derived_from", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("coding_sessions", "timeout_ms", "INTEGER NOT NULL DEFAULT 120000");
     this.ensureColumn("coding_sessions", "run_started_at", "TEXT");
     this.ensureColumn("coding_sessions", "review_json", "TEXT NOT NULL DEFAULT 'null'");
@@ -2659,6 +2689,8 @@ export class ConversationStore {
     project_name: string | null;
     visibility: MemoryVisibility;
     status: string | null;
+    kind: string | null;
+    derived_from: string | null;
     created_at: string;
     updated_at: string;
   }): Memory {
@@ -2672,6 +2704,8 @@ export class ConversationStore {
       projectName: row.project_name,
       visibility: row.visibility,
       status: row.status === "proposed" ? "proposed" : "active",
+      kind: isMemoryKind(row.kind) ? row.kind : null,
+      derivedFrom: row.derived_from ?? "",
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -2679,7 +2713,7 @@ export class ConversationStore {
 
   private static MEMORY_SELECT = `
     SELECT m.id, m.title, m.content, m.tags, m.source, m.project_id, p.name AS project_name,
-           m.visibility, m.status, m.created_at, m.updated_at
+           m.visibility, m.status, m.kind, m.derived_from, m.created_at, m.updated_at
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
   `;
@@ -2723,6 +2757,8 @@ export class ConversationStore {
     projectId?: string | null;
     visibility?: MemoryVisibility;
     status?: MemoryStatus;
+    kind?: MemoryKind | null;
+    derivedFrom?: string;
     createdAt?: string;
     updatedAt?: string;
   }): Memory {
@@ -2737,8 +2773,8 @@ export class ConversationStore {
       input.visibility ?? (input.projectId ? "project" : "private");
     this.db
       .prepare(
-        `INSERT INTO memories (id, title, content, tags, source, project_id, visibility, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO memories (id, title, content, tags, source, project_id, visibility, status, kind, derived_from, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2749,6 +2785,8 @@ export class ConversationStore {
         input.projectId ?? null,
         visibility,
         input.status ?? "active",
+        input.kind ?? null,
+        input.derivedFrom ?? "",
         input.createdAt ?? now,
         input.updatedAt ?? input.createdAt ?? now,
       );
@@ -2765,6 +2803,8 @@ export class ConversationStore {
       projectId?: string | null;
       visibility?: MemoryVisibility;
       status?: MemoryStatus;
+      kind?: MemoryKind | null;
+      derivedFrom?: string;
     },
   ): Memory | null {
     const existing = this.getMemory(id);
@@ -2777,7 +2817,7 @@ export class ConversationStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, visibility = ?, status = ?, updated_at = ?
+        `UPDATE memories SET title = ?, content = ?, tags = ?, source = ?, project_id = ?, visibility = ?, status = ?, kind = ?, derived_from = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2788,6 +2828,8 @@ export class ConversationStore {
         changes.projectId !== undefined ? changes.projectId : existing.projectId,
         changes.visibility ?? existing.visibility,
         changes.status ?? existing.status,
+        changes.kind !== undefined ? changes.kind : existing.kind,
+        changes.derivedFrom ?? existing.derivedFrom,
         now,
         id,
       );
@@ -5251,12 +5293,13 @@ export class ConversationStore {
       if (memories) {
         const stmt = this.db.prepare(
           `INSERT OR IGNORE INTO memories
-             (id, title, content, tags, source, project_id, visibility, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, title, content, tags, source, project_id, visibility, status, kind, derived_from, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const row of memories) {
           const now = new Date().toISOString();
           const visibility = isMemoryVisibility(row.visibility) ? row.visibility : "private";
+          const kind = isMemoryKind(row.kind) ? row.kind : null;
           counts.memories += Number(
             stmt.run(
               importText(row, "id", "memories"),
@@ -5267,6 +5310,8 @@ export class ConversationStore {
               importOptText(row.projectId),
               visibility,
               row.status === "proposed" || row.status === "active" ? row.status : "active",
+              kind,
+              importTextOr(row.derivedFrom, ""),
               importTextOr(row.createdAt, now),
               importTextOr(row.updatedAt, now),
             ).changes,
