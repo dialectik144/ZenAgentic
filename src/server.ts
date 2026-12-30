@@ -2625,12 +2625,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
     originTaskId: string,
     rule: string,
     failedScript: string | null,
+    opts: { adoptedAt?: string } = {},
   ): ProposalEvaluation {
     const others = store
       .listTasks()
       .filter((t) => t.id !== originTaskId && t.executionSessionId)
       .slice(0, 100);
     let supporting = 0;
+    let postAdoptionRecurring = 0;
     for (const other of others) {
       const summary = summarizeTaskVerification(other);
       let recurring = false;
@@ -2643,7 +2645,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       } else if (rule === "user-correction") {
         recurring = (store.getTask(other.id)?.history ?? []).some((h) => h.type === "user_corrected");
       }
-      if (recurring) supporting += 1;
+      if (recurring) {
+        supporting += 1;
+        if (opts.adoptedAt && other.createdAt >= opts.adoptedAt) postAdoptionRecurring += 1;
+      }
     }
     const scanned = others.length;
     const verdict: ProposalEvaluation["verdict"] =
@@ -2662,7 +2667,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       nonRecurringTasks: scanned - supporting,
       tasksScanned: scanned,
       verdict,
-      summary: summaryText,
+      summary: opts.adoptedAt
+        ? `${summaryText} Post-adoption recurrence: ${postAdoptionRecurring} task(s) created since adoption (${opts.adoptedAt}).`
+        : summaryText,
+      ...(opts.adoptedAt ? { adoptedAt: opts.adoptedAt, postAdoptionRecurringTasks: postAdoptionRecurring } : {}),
     };
   }
 
@@ -2683,6 +2691,21 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       (existing.playbookHash === currentHash ||
         (existing.status === "approved" && existing.savedHash === currentHash))
     ) {
+      if (existing.status === "approved") {
+        // Outcome tracking: re-evaluate against current held-out tasks so
+        // post-adoption recurrence is visible (threshold frozen at first
+        // re-evaluation via evaluation.adoptedAt).
+        const threshold = existing.evaluation?.adoptedAt ?? existing.updatedAt;
+        const nowSummary = summarizeTaskVerification(task);
+        const refreshed = evaluatePlaybookProposal(
+          taskId,
+          existing.rule,
+          nowSummary.checks.find((c) => c.status === "failed")?.script ?? null,
+          { adoptedAt: threshold },
+        );
+        const updated = store.updatePlaybookProposal(existing.id, { evaluation: refreshed }) ?? existing;
+        return { proposal: updated, reason: "" };
+      }
       return { proposal: existing, reason: "" };
     }
     const summary = summarizeTaskVerification(task);
@@ -4200,17 +4223,28 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         );
         return { ok: false, error: `Task timed out after ${storedNow.timeoutMs} ms`, failureClass: "timeout" };
       }
-      // Stall guard: observable progress = status/message/token movement.
-      // `waiting_approval` is legitimate human waiting and never stalls;
-      // a running session with no observable change for a quarter of its
-      // timeout (clamped 3s–120s) is interrupted with a stall diagnosis
-      // instead of burning the whole timeout.
+      // Stall guard: observable progress = status/message/token/tool-state
+      // movement. `waiting_approval` is legitimate human waiting and never
+      // stalls; neither does a session with a tool currently running (a
+      // long tool call changes no message/token fields — the session
+      // timeout still bounds it). A running session with no observable
+      // change for a quarter of its timeout (clamped 3s–120s) is
+      // interrupted with a stall diagnosis instead of burning it all.
+      const toolStates = rawMessages.flatMap((m) => {
+        const parts = Array.isArray(asRecord(m).content) ? (asRecord(m).content as unknown[]) : [];
+        return parts
+          .map((p) => asRecord(p))
+          .filter((p) => p.type === "tool")
+          .map((p) => `${String(p.name ?? "tool")}:${String(asRecord(p.state).status ?? "unknown")}`);
+      });
+      const hasRunningTool = toolStates.some((s) => s.endsWith(":running"));
       const progressKey = JSON.stringify([
         status,
         rawMessages.length,
         (sessionInfo as Record<string, unknown>).tokens ?? (sessionInfo as Record<string, unknown>).totalTokens ?? (sessionInfo as Record<string, unknown>).cost ?? "",
+        toolStates.join(",").slice(0, 500),
       ]);
-      if (status === "waiting_approval" || progressKey !== lastProgressKey) {
+      if (status === "waiting_approval" || hasRunningTool || progressKey !== lastProgressKey) {
         lastProgressKey = progressKey;
         lastProgressAt = Date.now();
       } else if (Date.now() - lastProgressAt >= stallWindowMs(storedNow.timeoutMs)) {
@@ -5691,6 +5725,8 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         executionFailed: 0,
         measuredOutcomes: 0,
         passRate: null,
+        verifiedSuccessRate: null,
+        avgCostPerVerifiedSuccessUsd: null,
         mixedOutcomes: false,
         reportedCostUsd: null,
         estimatedCostUsd: null,
@@ -7211,7 +7247,9 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         }
         // A user edit to the result/success contract of an already-executed
         // task is a correction: record it as evidence for playbook-gap
-        // analysis (never silently applied to any playbook).
+        // analysis (never silently applied to any playbook). The event
+        // preserves old -> new values so the original contract remains
+        // auditable after the overwrite.
         if (
           prePatchTask?.executionSessionId &&
           (changes.result !== undefined || changes.successCondition !== undefined || changes.successChecks !== undefined)
@@ -7221,7 +7259,26 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
             changes.successCondition !== undefined ? "successCondition" : null,
             changes.successChecks !== undefined ? "successChecks" : null,
           ].filter(Boolean);
-          store.addTaskEvent(id, "user_corrected", `User corrected ${fields.join(", ")} after execution.`);
+          const previews: string[] = [];
+          const preview = (v: string) => (v.length > 120 ? `${v.slice(0, 120)}…` : v);
+          if (changes.successChecks !== undefined) {
+            previews.push(
+              `successChecks [${prePatchTask.successChecks.join(", ") || "none"}] -> [${changes.successChecks.join(", ") || "none"}]`,
+            );
+          }
+          if (changes.successCondition !== undefined) {
+            previews.push(
+              `successCondition "${preview(prePatchTask.successCondition || "(none)")}" -> "${preview(changes.successCondition || "(none)")}"`,
+            );
+          }
+          if (changes.result !== undefined) {
+            previews.push(`result replaced (was ${prePatchTask.result.length} chars)`);
+          }
+          store.addTaskEvent(
+            id,
+            "user_corrected",
+            `User corrected ${fields.join(", ")} after execution.${previews.length > 0 ? ` ${previews.join("; ")}.` : ""}`,
+          );
           updated = store.getTask(id)!;
         }
         if (clarificationAnswer !== null && prePatchTask?.clarificationStatus === "proposed") {
@@ -8925,6 +8982,14 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const selection = resolveReviewer(opts.preferredPolicyId ?? null);
       if (!selection.configured) {
         throw new ProviderError(selection.message, 400);
+      }
+      // Independence is model-level, not just policy-level: the producing
+      // model cannot certify its own work.
+      if (selection.providerId === stored.providerId && selection.modelId === stored.modelId) {
+        throw new ProviderError(
+          `Reviewer model "${selection.providerId}/${selection.modelId}" is the same model that produced this session's work; independent review requires a different model. Configure a different reviewer model in the verification policy.`,
+          400,
+        );
       }
       // Bind the verdict to the exact task contract + policy evaluated, so
       // completion later can tell a contract drift since the review.

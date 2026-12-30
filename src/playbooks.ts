@@ -77,8 +77,51 @@ export function parsePlaybook(id: string, content: string): PlaybookInfo {
   };
 }
 
+// Metadata cache keyed by a stat-only signature of the library tree
+// (relative path + mtime + size per .md file). Discovery otherwise re-reads
+// and re-parses every playbook on each list/suggest/validation call.
+// A content edit that preserves mtime+size exactly can serve stale metadata
+// until mtime moves — bounded staleness, never stale *contents* (execution
+// always re-reads the selected file through the symlink-safe resolver).
+const discoveryCache = new Map<string, { signature: string; found: PlaybookInfo[] }>();
+
+export function clearPlaybookDiscoveryCache(): void {
+  discoveryCache.clear();
+}
+
+function playbookTreeSignature(dir: string): string {
+  const parts: string[] = [];
+  const walk = (current: string, depth: number): void => {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+        try {
+          const st = statSync(full);
+          parts.push(`${relative(dir, full).split(sep).join("/")}:${st.mtimeMs}:${st.size}`);
+        } catch {
+          parts.push(`${entry.name}:unreadable`);
+        }
+      }
+    }
+  };
+  walk(dir, 0);
+  return parts.join("\n");
+}
+
 export function discoverPlaybooks(dir: string): PlaybookInfo[] {
   if (!dir || !existsSync(dir)) return [];
+  const signature = playbookTreeSignature(dir);
+  const cached = discoveryCache.get(dir);
+  if (cached && cached.signature === signature) return [...cached.found];
   const found: PlaybookInfo[] = [];
   const walk = (current: string, depth: number): void => {
     if (depth > 3 || found.length >= MAX_PLAYBOOKS) return;
@@ -104,7 +147,9 @@ export function discoverPlaybooks(dir: string): PlaybookInfo[] {
     }
   };
   walk(dir, 0);
-  return found.sort((a, b) => a.title.localeCompare(b.title));
+  const sorted = found.sort((a, b) => a.title.localeCompare(b.title));
+  discoveryCache.set(dir, { signature, found: sorted });
+  return [...sorted];
 }
 
 function resolveInside(baseDir: string, candidate: string): string | null {
@@ -378,7 +423,27 @@ export function removeProposalFromContent(
   input: { line: string; changelogEntry: string },
 ): { content: string; removedLine: boolean; removedChangelog: boolean } | null {
   const lines = content.split("\n");
-  const lineIdx = lines.indexOf(input.line);
+  // Prefer the Proof section (where applyProposalToContent inserted the
+  // line) so an identical line elsewhere in the file is never removed by
+  // mistake; fall back to the first occurrence anywhere.
+  const proofStart = lines.findIndex((l) => l.trim().toLowerCase() === "## proof");
+  let lineIdx = -1;
+  if (proofStart >= 0) {
+    let proofEnd = lines.length;
+    for (let i = proofStart + 1; i < lines.length; i += 1) {
+      if (/^##\s/.test(lines[i]!)) {
+        proofEnd = i;
+        break;
+      }
+    }
+    for (let i = proofStart + 1; i < proofEnd; i += 1) {
+      if (lines[i] === input.line) {
+        lineIdx = i;
+        break;
+      }
+    }
+  }
+  if (lineIdx < 0) lineIdx = lines.indexOf(input.line);
   if (lineIdx < 0) return null;
   lines.splice(lineIdx, 1);
   const changelogIdx = lines.indexOf(input.changelogEntry);

@@ -372,6 +372,21 @@ test("playbook proposals Phase 5: held-out evaluation stamps recurrence; approve
     assert.equal(approved.status, 200, approved.text);
     const savedContent = readFileSync(gapPath, "utf8");
     assert.ok(savedContent.includes(proposal.proposedLine));
+
+    // Outcome tracking: a new task created AFTER adoption with the same
+    // failure mode is counted as post-adoption recurrence on re-fetch.
+    const postAdoption = await req(base, "POST", "/api/tasks", { title: "Post adoption failing task", successChecks: ["test"] });
+    assert.equal(postAdoption.status, 201, postAdoption.text);
+    seedSession(store, postAdoption.data.id as string, "ses-eval-postadoption", {
+      checks: [checkResult("test", "failed")],
+      checksStatus: "failed",
+      checksRanAt: new Date().toISOString(),
+      changedFiles: [],
+    });
+    const refetched = (await req(base, "GET", `/api/tasks/${originId}/playbook-proposal`)).data.proposal;
+    assert.equal(refetched.status, "approved");
+    assert.ok(refetched.evaluation?.adoptedAt, "re-evaluation stamps adoptedAt");
+    assert.equal(refetched.evaluation?.postAdoptionRecurringTasks, 1);
     appendFileSync(gapPath, "- external edit after approval\n");
     const blockedRollback = await req(base, "POST", `/api/playbooks/proposals/${proposal.id}/rollback`);
     assert.equal(blockedRollback.status, 409, blockedRollback.text);

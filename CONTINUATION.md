@@ -5,9 +5,21 @@ Last updated: 2026-12-30
 ## Verified current state
 
 - **Branch:** `master`
-- **HEAD:** `1301567` (Phase 5 evaluation+rollback) at the start of the latest pass; the final audit commit below supersedes it. The full agent-system audit at `audit/AGENT_SYSTEM_AUDIT_2026-12-30.md` was finalised and committed this pass at the user's request (it replaces the earlier parked draft; historical audits remain untouched).
+- **HEAD:** `3e21ad2` (final audit) at the start of the latest pass; the audit-remediation commit below supersedes it. The full agent-system audit at `audit/AGENT_SYSTEM_AUDIT_2026-12-30.md` carries a §7 remediation addendum for the fixes in that commit.
 - **GitHub/CI state:** GitHub Actions run **`52613313315` on `f4e40ab`: SUCCESS, 6/6**, **`52614637028` on `eedb879`: SUCCESS, 6/6**, and **`52650809038` on `4248e26`: SUCCESS, 6/6** (Ubuntu + Windows × Node 22/24/26). Green CI verifies the automated suite on hosted runners only — it does **not** verify physical Windows 11 execution, live browser/accessibility rendering, live Windows OpenCode discovery, or real Windows `.cmd`/`.bat` MCP launch, none of which is claimed.
 - **Running process:** ZenAgentic was restarted at the user's request for browser testing at `http://127.0.0.1:3000/` (same port/data dir; OpenCode untouched) and currently serves the `4248e26` build; restart onto the verification-integrity build to exercise the new gate. `PLAYBOOK_DIR` is not configured in it (`configured:false`).
+
+## Audit remediation fixes (2026-12-30)
+
+- **Reviewer≠producer:** `performSessionModelReview` refuses (400, before any reviewer call) when reviewer provider+model equals the producing session's.
+- **Contract history:** `user_corrected` events now include old → new values for `successChecks`/`successCondition` (120-char previews) and result-replacement size, so original criteria remain auditable after overwrite.
+- **Stall guard:** running-tool state counts as progress (resets window; tool-state transitions in progress key) — long tool calls no longer false-positive; session timeout still bounds hung tools.
+- **Chat bounding:** most recent omitted system message is preserved after the omission marker (middle constraints survive bounding); counts exclude it.
+- **Rollback:** `removeProposalFromContent` preferentially removes the Proof-section occurrence of the proposed line.
+- **Adopted-lesson tracking:** fetching an approved proposal re-evaluates held-out recurrence with frozen `adoptedAt` and `postAdoptionRecurringTasks`, stamped back via `updatePlaybookProposal`.
+- **Metrics:** routing evidence summaries gain `verifiedSuccessRate` (verifiedPass/all runs) and `avgCostPerVerifiedSuccessUsd` ((reported+estimated)/verifiedPass, null when none).
+- **Playbook cache:** `discoverPlaybooks` caches metadata by stat-only tree signature (path+mtime+size); `clearPlaybookDiscoveryCache()` exported. Bounded staleness only for mtime+size-preserving edits; execution content always re-reads via the symlink-safe resolver.
+- **Checks:** new `test/audit-remediation.test.ts` (6 tests incl. same-model refusal, old-value events, running-tool completion past the stall window, store metrics) + Phase 5 post-adoption assertion; full `npm test` **189/189 pass**, typecheck pass. Audit §7 addendum records the same. Still open: project budget scope, difficulty routing, temporal memory fields, `POST /api/verify`, causal adopted-lesson outcomes, live-path verification.
 
 ## Final agent-system audit (2026-12-30, post-implementation)
 

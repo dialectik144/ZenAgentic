@@ -223,6 +223,9 @@ export interface ProposalEvaluation {
   tasksScanned: number;
   verdict: "supported" | "single-case" | "no-independent-cases";
   summary: string;
+  /** When set (re-evaluations of approved proposals), recurrence counted only from adopted tasks created at/after this time. */
+  adoptedAt?: string;
+  postAdoptionRecurringTasks?: number;
 }
 
 export interface PlaybookProposal {
@@ -383,6 +386,10 @@ export interface RoutingOutcomeSummary {
   executionFailed: number;
   measuredOutcomes: number;
   passRate: number | null;
+  /** verifiedPass / all runs (blocked, cancelled and unverified stay in the denominator). */
+  verifiedSuccessRate: number | null;
+  /** (reported + estimated cost over counted runs) / verifiedPass; null when no verified pass. */
+  avgCostPerVerifiedSuccessUsd: number | null;
   mixedOutcomes: boolean;
   reportedCostUsd: number | null;
   estimatedCostUsd: number | null;
@@ -4125,6 +4132,11 @@ export class ConversationStore {
           executionFailed: acc.executionFailed,
           measuredOutcomes,
           passRate: measuredOutcomes > 0 ? acc.verifiedPass / measuredOutcomes : null,
+          verifiedSuccessRate: acc.runs > 0 ? acc.verifiedPass / acc.runs : null,
+          avgCostPerVerifiedSuccessUsd:
+            acc.verifiedPass > 0
+              ? ((acc.reportedCostUsd ?? 0) + (acc.estimatedCostUsd ?? 0)) / acc.verifiedPass
+              : null,
           mixedOutcomes: acc.verifiedPass > 0 && acc.checkFailed > 0,
           reportedCostUsd: acc.reportedCostUsd,
           estimatedCostUsd: acc.estimatedCostUsd,

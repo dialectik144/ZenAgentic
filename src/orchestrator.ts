@@ -227,14 +227,26 @@ export function boundChatHistory(
     tailChars += len;
   }
   const kept = new Set([...head, ...tail]);
-  const omitted = messages.filter((m) => !kept.has(m));
+  let omitted = messages.filter((m) => !kept.has(m));
   if (omitted.length === 0) return { messages, omittedCount: 0, omittedChars: 0 };
+  // Preserve the most recent system guidance even when it falls in the
+  // omitted middle (constraints are exactly what bounding must not drop);
+  // it is re-inserted after the marker and excluded from omission counts.
+  const omittedSystems = omitted.filter((m) => m.role === "system");
+  const preservedSystem = omittedSystems.length > 0 ? omittedSystems[omittedSystems.length - 1]! : null;
+  if (preservedSystem) {
+    omitted = omitted.filter((m) => m !== preservedSystem);
+  }
   const omittedChars = omitted.reduce((n, m) => n + m.content.length, 0);
   const marker: ChatMessage = {
     role: "system",
     content: `[${omitted.length} earlier chat message(s), ${omittedChars} chars, omitted to bound context; the full saved conversation is unchanged.]`,
   };
-  return { messages: [...head, marker, ...tail], omittedCount: omitted.length, omittedChars };
+  return {
+    messages: [...head, marker, ...(preservedSystem ? [preservedSystem] : []), ...tail],
+    omittedCount: omitted.length,
+    omittedChars,
+  };
 }
 
 export function buildDelegatedTaskPrompt(input: {

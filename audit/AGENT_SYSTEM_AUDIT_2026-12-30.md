@@ -67,3 +67,18 @@ Live provider/OpenCode inference, physical Windows 11, live browser/accessibilit
 ## 6. Verdict against the ultimate standard (§23)
 
 Demonstrably improved and fixture-proven: trustworthy completion (no false completion paths found in project tasks), shared tree budgets, typed failure handling with stall interruption, bounded/epistemically-labelled context, measured coding latency feeding advisory routing, and a proposal→evaluate→approve→rollback learning loop that cannot self-certify. Still unknown: live model behaviour, long-tool stall false-positive rate in practice, and every metric in §17 that needs ground truth or live trials. Nothing in this audit awards a score or claims the full programme complete — the items in §4 are the honest remainder.
+
+## 7. Remediation addendum (2026-12-30, same day — post-audit fixes)
+
+The §4 findings were remediated immediately after this audit (tests: `test/audit-remediation.test.ts`, extended `test/playbook-proposals.test.ts`; full suite 189/189):
+
+- **Reviewer≠producer:** `performSessionModelReview` refuses (400) when reviewer provider+model equals the producing session's — model-level independence enforced.
+- **Contract history:** `user_corrected` events now preserve old → new values for `successChecks`/`successCondition` (truncated previews) and result replacement size.
+- **Stall false-positive (§3.1):** a running tool (`state.status === "running"` in message parts) counts as progress and resets the stall window; tool-state transitions are part of the progress key. Session timeout still bounds hung tools.
+- **Chat bounding (§3.3):** the most recent omitted system message is preserved and re-inserted after the omission marker (constraints survive bounding).
+- **Rollback scoping (§3.5):** removal prefers the Proof-section occurrence of the proposed line.
+- **Adopted-lesson tracking (§4/P2):** fetching an approved proposal re-evaluates held-out recurrence with a frozen `adoptedAt` and `postAdoptionRecurringTasks` count, stamped back onto the record.
+- **Metrics (§4/P3):** routing evidence now exposes `verifiedSuccessRate` (over all runs) and `avgCostPerVerifiedSuccessUsd` (reported+estimated over verified passes) with defined denominators.
+- **Playbook cache (§4/P3):** `discoverPlaybooks` caches metadata keyed by a stat-only tree signature (path+mtime+size); explicit `clearPlaybookDiscoveryCache()` exported. Bounded staleness only for edits preserving mtime+size.
+
+Still open after remediation: project-scoped budgets, difficulty-adjusted/dispatch-time routing, temporal-validity memory fields, `POST /api/verify` + auto triggers, causal outcome tracking of adopted lessons (post-adoption recurrence is counted; benefit/harm on unseen cases remains unmeasured), and all live-path verification (provider/Windows/browser) from §5.
