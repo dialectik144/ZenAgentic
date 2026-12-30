@@ -1906,6 +1906,12 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
       const dOut = Math.max(0, totalOut - stored.recordedOutputTokens);
       const dCost = Math.max(0, totalCost - stored.recordedCostUsd);
       if (dIn > 0 || dOut > 0 || dCost > 0) {
+        // Latency = wall-clock from prompt start (runStartedAt, reset on each
+        // prompt) to ZenAgentic observing the terminal state. It therefore
+        // includes any approval waiting and poll/observation delay; sessions
+        // without a recorded start (legacy) stay honestly null.
+        const startedMs = stored.runStartedAt ? Date.parse(stored.runStartedAt) : NaN;
+        const latencyMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : null;
         store.recordUsage({
           requestId: randomUUID(),
           taskId: stored.id,
@@ -1917,8 +1923,11 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
           totalTokens: dIn + dOut,
           reportedCostUsd: dCost,
           costSource: "reported",
-          latencyMs: null,
-          throughputTps: null,
+          latencyMs,
+          throughputTps:
+            latencyMs !== null && latencyMs > 0 && dOut > 0
+              ? Math.round((dOut / (latencyMs / 1000)) * 100) / 100
+              : null,
         });
         store.updateCodingSession(stored.id, {
           recordedInputTokens: totalIn,
@@ -4044,6 +4053,10 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         `OpenCode session ${sessionId} started (agent ${agent.name})`,
       );
       await client.prompt(sessionId, prompt);
+      store.updateCodingSession(sessionId, {
+        status: "running",
+        runStartedAt: new Date().toISOString(),
+      });
     } catch (err) {
       budgetTracker.release(pendingKey);
       if (sessionId) budgetTracker.release(`coding-${sessionId}`);
@@ -5586,7 +5599,7 @@ export function createApp(config: AppConfig, options: AppOptions = {}): Server {
         usageByModel,
         usageScope: "global-all-projects (usage events carry no task type/project)",
         unavailable: [
-          "Coding-session latency is not recorded (latency_ms is null for opencode-coding-agent usage); latency evidence comes from chat/review usage only.",
+          "Coding-session latency is wall-clock from prompt start to ZenAgentic observing completion (includes approval waiting and poll delay); sessions without a recorded prompt start keep latency missing.",
           "Chat/review usage carries no task type or project, so its latency/cost aggregates are global, not per task type.",
           ...(projectId ? ["Project filter applies to task outcomes; usage aggregates above remain global."] : []),
         ],

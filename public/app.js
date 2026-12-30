@@ -2587,6 +2587,7 @@ function renderProjects() {
             </div>
           </div>
           <p class="hint" id="taskAgentModelLine"></p>
+          <p class="hint" id="taskRoutingHint"></p>
           <p class="hint" id="taskToolScopeLine"></p>
           <details>
             <summary>Advanced options (workspace, budget, context)</summary>
@@ -2950,11 +2951,44 @@ function bindProjectsEvents() {
     });
   });
 
+  let routingHintCacheKey = "";
   const updateTaskAgentLines = () => {
     const modelLine = document.getElementById("taskAgentModelLine");
+    const routingHint = document.getElementById("taskRoutingHint");
     const toolLine = document.getElementById("taskToolScopeLine");
     const agentSelect = document.getElementById("taskAgent");
     const agent = agentSelect ? state.agents.find((a) => a.id === agentSelect.value) : null;
+    // Advisory only: recorded-evidence recommendation for this project,
+    // shown only when a model has >=3 measured outcomes. It never changes
+    // the agent/model selection — assign it yourself if you agree.
+    if (routingHint) {
+      const projectSelect = document.getElementById("taskProject");
+      const cacheKey = `${agent?.id || ""}|${projectSelect?.value || ""}`;
+      if (cacheKey !== routingHintCacheKey) {
+        routingHintCacheKey = cacheKey;
+        routingHint.textContent = "";
+        if (agent) {
+          const qs = new URLSearchParams({ taskType: "coding" });
+          if (projectSelect?.value) qs.set("projectId", projectSelect.value);
+          api(`/api/routing/recommendations?${qs.toString()}`)
+            .then((data) => {
+              if (document.getElementById("taskRoutingHint") !== routingHint) return;
+              if (routingHintCacheKey !== cacheKey) return;
+              const rec = data?.recommended;
+              if (data?.state === "recommendation" && rec) {
+                const lat =
+                  rec.usageAvgLatencyMs !== null && rec.usageAvgLatencyMs !== undefined
+                    ? ` · avg latency ${Math.round(rec.usageAvgLatencyMs)}ms (chat/review usage)`
+                    : "";
+                routingHint.textContent = `Recorded evidence (${rec.measuredOutcomes} measured outcomes): ${rec.label} (${rec.providerId}/${rec.modelId}) passed ${rec.verifiedPass}/${rec.measuredOutcomes} measured checks${lat}. Advisory only — not applied unless you assign that model to the agent/routing rule.`;
+              }
+            })
+            .catch(() => {
+              /* advisory hint is optional; failures stay silent */
+            });
+        }
+      }
+    }
     if (modelLine) {
       if (!agent) {
         modelLine.textContent =
@@ -2985,6 +3019,10 @@ function bindProjectsEvents() {
   if (taskAgentSelect) {
     taskAgentSelect.addEventListener("change", updateTaskAgentLines);
     updateTaskAgentLines();
+  }
+  const taskProjectSelect = document.getElementById("taskProject");
+  if (taskProjectSelect) {
+    taskProjectSelect.addEventListener("change", updateTaskAgentLines);
   }
 
   const taskForm = document.getElementById("taskForm");
